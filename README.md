@@ -1,30 +1,33 @@
-# qtgmc-hip — Standalone ROCm/HIP GPU Deinterlacer
+# qtgmc-hip — Standalone GPU Deinterlacer (AMD ROCm/HIP & NVIDIA CUDA)
 
-High-performance, standalone ROCm/HIP C++ reimplementation of the **QTGMC** motion-compensated deinterlacing pipeline, engineered for modern AMD GPUs (tested on Radeon RX 9070 XT / RDNA 4 `gfx1201`, ROCm 7.x).
+High-performance, standalone GPU C++ reimplementation of the **QTGMC** motion-compensated deinterlacing pipeline, supporting both **AMD ROCm/HIP** (RDNA 1–4, tested on Radeon RX 9070 XT / `gfx1201`) and **NVIDIA CUDA** (SM 7.5+ Turing through Blackwell).
 
 ## Highlights
 
-- **100% VRAM-Resident 4-Stage Sliding-Window Ring Buffer:** Every frame stays in GPU memory across `Bob/EDI → Prefilter/Pyramid → Motion Estimation → TR1/Post → TR2/Final`; zero per-filter PCIe round-trips.
-- **Overlapped Async DMA:** Dedicated HIP transfer stream (`transfer_stream_`) + double-buffered pinned host memory overlaps H2D/D2H transfers with GPU compute.
-- **Wavefront-32 Hierarchical GPU Motion Estimation:** 4-level Gaussian pyramid coarse-to-fine search, register-cached reference blocks, parallel Red-Black checkerboard spatial regularization, LDS-tiled HPEL/QPEL subpixel refinement, optional chroma SAD, and zero-sync device-side scene-change detection (`ThSCD1`/`ThSCD2`).
-- **Modernized 32-bit Float Internal Pipeline:** Native support for `yuv420p`, `yuv422p`, `yuv444p` in **8-bit, 10-bit, and 16-bit**.
+- **100% VRAM-Resident Sliding-Window Ring Buffer:** Every frame stays in GPU memory across `Bob/EDI → Prefilter/Pyramid → Motion Estimation → TR1/Post → TR2/Final`; zero per-filter PCIe round-trips.
+- **Overlapped Async DMA:** Dedicated transfer stream (`transfer_stream_`) + double-buffered pinned host memory overlaps H2D and D2H transfers with GPU compute.
+- **Wavefront-32 / Warp-32 Hierarchical GPU Motion Estimation:** 4-level Gaussian pyramid coarse-to-fine search, register-cached reference blocks, in-place Red-Black checkerboard spatial regularization, LDS-tiled HPEL/QPEL subpixel refinement, optional `RefineMotion` (`--refine-motion`) half-block recalculation, optional chroma SAD, and zero-sync device-side scene-change detection (`ThSCD1`/`ThSCD2`).
+- **Modernized 32-bit Float Internal Pipeline:** Native support for `yuv420p`, `yuv422p`, `yuv444p` in **8-bit, 10-bit, and 16-bit**, preserving color range/primaries/transfer/matrix and SAR metadata.
 - **All 11 Standard QTGMC Presets:** `Placebo`, `VerySlow`, `Slower` (default), `Slow`, `Medium`, `Fast`, `Faster`, `VeryFast`, `SuperFast`, `UltraFast`, `Draft`.
 - **Multiple Spatial Interpolators (`--edi`):**
-  - `EDI` (default): Built-in GPU Multi-Angle Edge-Directed Cubic interpolator (29 half-pixel angles, 4-row coherence, zero external weight files required).
-  - `NNEDI3`: Native HIP NNEDI3 neural network kernel when `--nnedi3-weights /path/to/nnedi3_weights.bin` is provided.
+  - `NNEDI3` (default when `nnedi3_weights.bin` is found): Native GPU NNEDI3 neural network kernel (`znedi3`-accurate prescreener + predictor).
+  - `BWDIF+NNEDI3` / `BWDIF+EDI`: Hybrid 4-field BWDIF with GPU NNEDI3/EDI spatial fallback (`cqtgmc.py` style).
+  - `EDI`: Built-in GPU Structure-Tensor Multi-Angle Edge-Directed Cubic interpolator (zero external weight files required).
   - `BWDIF`: Authentic 4-field Bob Weaver Deinterlacing Filter on GPU.
   - `Yadif`: 4-field spatial-temporal Yadif (+ `RepYadif` on `UltraFast`).
   - `Bob`: Exact field-aligned Catmull-Rom Bob (`sh_Bob(0, 0.5)`).
 - **GPU Noise Processing (`--ez-denoise`, `--ez-keep-grain`, `--denoiser`):**
-  - `fft3d` & `dfttest`: Zero-atomic fused LDS `16×16×T` 3D-FFT / 3D-DFT Wiener filter (`T = 1, 3, 5`) with exact raised-cosine 50% overlap partition of unity.
-  - `nlmeans`: GPU 3D spatiotemporal Non-Local Means (`KNLMeansCL` equivalent).
+  - `fft3d` & `dfttest`: Zero-atomic fused LDS `16×16×T` 3D-FFT / 3D-DFT Wiener filter (`T = 1, 3, 5`) with precomputed twiddles and exact raised-cosine 50% overlap partition of unity.
+  - `nlmeans`: LDS-tiled GPU 3D spatiotemporal Non-Local Means (`KNLMeansCL` equivalent).
   - Full QTGMC noise bypass/grain workflow: `--denoise-mc` (motion-compensated temporal denoising), `--chroma-noise`, `--grain-restore`, `--noise-restore`, `--stabilize-noise`, `--show-noise`.
 - **M_QTGMC Shared-Pyramid Multi-Pass ME Fusion (`--me-fusion`, `--fusion-mode`):**
   - Computes `Bob`, `EDI/NNEDI3`, `TR0/Rep0`, denoising, and search pyramids (`PP` & `NoPP`) **once per field** and shares them across `2×` (`low`), `4×` (`medium` = `M_QTGMC`), or `8×` (`high` = `M_QTGMC_high`) motion-estimation branches (`bs=8`/`bs=16` × `PP`/`NoPP` × `TrueMotion`).
   - Single-pass GPU pixel fusion supporting `mostdiff` (`M_QTGMC smode=0`), `median` (`M_QTGMC smode=1`), and `adaptive` (outlier-rejected consensus).
 - **Direct FFmpeg & Y4M Pipe I/O:** Reads/writes `.mkv`, `.mp4`, `.mov`, `.ts`, `.m2ts`, `.mpg`, `.y4m`, or stdin/stdout (`-`) directly.
 
-## Build (All-RDNA Fat Binary + RDNA 4 Native)
+## Build
+
+### AMD ROCm / HIP (All-RDNA Fat Binary + RDNA 4 Native)
 
 By default, CMake builds a single fat binary supporting **all RDNA 1 / 2 / 3 / 4 GPUs** (`gfx10-1-generic`, `gfx10-3-generic`, `gfx11-generic`, `gfx12-generic`) plus explicit `gfx1201` (RX 9070 / 9070 XT) native scheduling:
 
@@ -34,6 +37,17 @@ cmake --build build -j
 ```
 
 *(For faster single-GPU local builds, override with `-DCMAKE_HIP_ARCHITECTURES=gfx1201` or your GPU's target ISA.)*
+
+### NVIDIA CUDA
+
+Build natively with `nvcc` (zero ROCm dependency; covers Turing `75` through Hopper/Blackwell `90-virtual`):
+
+```bash
+cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DQTGMC_BACKEND=CUDA
+cmake --build build-cuda -j
+```
+
+*(Override with `-DCMAKE_CUDA_ARCHITECTURES=native` or your GPU's compute capability, e.g. `89`.)*
 
 ## Usage
 
