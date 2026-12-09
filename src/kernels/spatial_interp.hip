@@ -915,6 +915,7 @@ void launch_nnedi3(const GpuPlane& src_interlaced, GpuPlane& dst,
                            weights.d_bias[0],
                            weights.qual > 1 ? weights.d_bias[1] : weights.d_bias[0],
                            weights.xdia, weights.ydia, weights.num_neurons, weights.qual);
+        QTGMC_CHECK_KERNEL();
     }
 }
 

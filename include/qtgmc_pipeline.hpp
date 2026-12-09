@@ -57,9 +57,6 @@ private:
         int64_t field_idx = -1;
         int     parity    = 0;   // 0 = top field, 1 = bottom field
 
-        // Raw source interlaced frame for SourceMatch / Lossless / BWDIF / Yadif
-        GpuFrame src_interlaced;
-
         // Stage A outputs (computed once per field)
         GpuFrame bobbed;
         GpuFrame edi;
@@ -93,6 +90,21 @@ private:
         int64_t m = idx % ring_size_;
         return static_cast<int>(m < 0 ? m + ring_size_ : m);
     }
+
+    GpuFrame& src_frame_of(int64_t field_idx) {
+        int64_t frame_idx = field_idx >> 1;
+        int64_t m = frame_idx % src_ring_size_;
+        return src_frames_[static_cast<size_t>(m < 0 ? m + src_ring_size_ : m)];
+    }
+
+    const GpuFrame& src_frame_of(int64_t field_idx) const {
+        int64_t frame_idx = field_idx >> 1;
+        int64_t m = frame_idx % src_ring_size_;
+        return src_frames_[static_cast<size_t>(m < 0 ? m + src_ring_size_ : m)];
+    }
+
+    void destroy() noexcept;
+    void drain_d2h_slot(int buf, const OutputCallback* on_output);
 
     int64_t clamp_field_idx(int64_t idx, int64_t total_fields) const {
         if (idx < 0) return 0;
@@ -146,6 +158,10 @@ private:
     PinnedHostFrame h_out_[2];
     hipEvent_t      ev_h2d_done_[2]    = {nullptr, nullptr};
     hipEvent_t      ev_unpack_done_[2] = {nullptr, nullptr};
+    hipEvent_t      ev_pack_done_[2]   = {nullptr, nullptr};
+    hipEvent_t      ev_d2h_done_[2]    = {nullptr, nullptr};
+    bool            d2h_pending_[2]    = {false, false};
+    int64_t         d2h_field_idx_[2]  = {-1, -1};
     int             io_buf_idx_ = 0;
 
     // Scratch buffers for intermediate per-field computations
@@ -175,9 +191,11 @@ private:
     MotionField          branch_b_vec_16_[MAX_MV_RADIUS];
     MotionField          branch_f_vec_16_[MAX_MV_RADIUS];
 
-    // Ring buffer
-    int ring_size_ = 0;
+    // Ring buffer + shared per-interlaced-frame source pool (halves src_interlaced VRAM)
+    int ring_size_     = 0;
+    int src_ring_size_ = 0;
     std::vector<FieldSlot> ring_;
+    std::vector<GpuFrame>  src_frames_;
 
     // Progress cursors (field indices)
     int64_t next_field_in_   = 0;

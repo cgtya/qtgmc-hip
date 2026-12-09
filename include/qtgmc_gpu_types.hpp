@@ -17,6 +17,8 @@
         }                                                                                \
     } while (0)
 
+#define QTGMC_CHECK_KERNEL() HIP_CHECK(hipGetLastError())
+
 namespace qtgmc {
 
 // Single 2D float32 plane in VRAM with 256-byte row alignment for optimal RDNA4 coalescing

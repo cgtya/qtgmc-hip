@@ -331,8 +331,11 @@ int main(int argc, char** argv) {
         auto writer = VideoWriter::open(output_path, out_fmt, codec_name, crf);
         QtgmcPipeline pipe(in_fmt, params, profile);
 
-        PinnedHostFrame host_in;
-        host_in.alloc(in_fmt);
+        struct ScopedPinnedFrame {
+            PinnedHostFrame frame;
+            ~ScopedPinnedFrame() { frame.free(); }
+        } host_in;
+        host_in.frame.alloc(in_fmt);
 
         auto t0 = std::chrono::steady_clock::now();
         int64_t in_frames  = 0;
@@ -342,8 +345,8 @@ int main(int argc, char** argv) {
             writer->write_frame(out_frame);
         };
 
-        while (reader->read_frame(host_in)) {
-            pipe.push_interlaced_frame(host_in, on_out);
+        while (reader->read_frame(host_in.frame)) {
+            pipe.push_interlaced_frame(host_in.frame, on_out);
             in_frames++;
             if ((in_frames % 50) == 0) {
                 auto now = std::chrono::steady_clock::now();
@@ -363,8 +366,6 @@ int main(int argc, char** argv) {
         st.ms_total_wall = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (in_frames >= 50) std::cerr << "\n";
         print_profile(st, profile);
-
-        host_in.free();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "[Error] " << e.what() << "\n";

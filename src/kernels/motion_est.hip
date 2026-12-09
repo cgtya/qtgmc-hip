@@ -988,6 +988,7 @@ void launch_motion_estimate(const GpuPlane& curr_y, const GpuPyramid& curr_pyr,
                            out_mv.bx, out_mv.by, params.subpel,
                            params.chroma_motion, params.th_scd1,
                            out_mv.d_mvs, out_mv.d_bad_blocks);
+        QTGMC_CHECK_KERNEL();
     }
 }
 
@@ -1212,6 +1213,7 @@ void launch_motion_recalculate(const GpuPlane& curr_y, const GpuPyramid& curr_py
                        fine_mv.bx, fine_mv.by, params.subpel,
                        params.chroma_motion, params.th_scd1,
                        fine_mv.d_mvs, fine_mv.d_bad_blocks);
+    QTGMC_CHECK_KERNEL();
 }
 
 } // namespace kernels

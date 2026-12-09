@@ -85,6 +85,7 @@ std::vector<MeBranchSpec> get_fusion_branches(MeFusionPreset preset) {
 
 QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, bool enable_profiling)
     : fmt_(fmt), proc_fmt_(fmt), params_(params), profiling_(enable_profiling) {
+    try {
     params_.resolve();
     fusion_branches_ = params_.fusion_branch_count();
     border_pad_y_    = params_.border ? 4 : 0;
@@ -116,6 +117,8 @@ QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, 
         h_out_[i].alloc(fmt_);
         HIP_CHECK(hipEventCreateWithFlags(&ev_h2d_done_[i], hipEventDisableTiming));
         HIP_CHECK(hipEventCreateWithFlags(&ev_unpack_done_[i], hipEventDisableTiming));
+        HIP_CHECK(hipEventCreateWithFlags(&ev_pack_done_[i], hipEventDisableTiming));
+        HIP_CHECK(hipEventCreateWithFlags(&ev_d2h_done_[i], hipEventDisableTiming));
         HIP_CHECK(hipEventRecord(ev_unpack_done_[i], compute_stream_));
     }
 
@@ -172,14 +175,30 @@ QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, 
         }
     }
 
-    // Safe ring buffer capacity preventing any slot aliasing across Stages A..D
-    int b_lookahead = std::max({params_.tr0, params_.noise_tr, 2});
-    ring_size_ = 2 * (b_lookahead + params_.max_tr + params_.tr2) + 12;
+    // Tight, exact ring buffer capacity (cuts VRAM ~45-50% while preventing all slot aliasing)
+    const bool edi_needs_neighbors =
+        (params_.edi_mode == EdiMode::BWDIF || params_.edi_mode == EdiMode::Yadif ||
+         params_.edi_mode == EdiMode::BwdifNnedi3 || params_.edi_mode == EdiMode::BwdifEdi);
+    const int b_lookahead = std::max({
+        params_.tr0,
+        edi_needs_neighbors ? 2 : 0,
+        (use_noise && !params_.denoise_mc) ? params_.noise_tr : 0
+    });
+    const bool need_mc_clean = (params_.noise_process == 1 && params_.denoise_mc);
+    const int pipeline_depth = b_lookahead + (need_mc_clean ? 2 : 1) * params_.max_tr + params_.tr2;
+    const int back_ref       = std::max({params_.tr2, params_.max_tr, b_lookahead});
+    ring_size_     = pipeline_depth + back_ref + 4;
+    src_ring_size_ = (ring_size_ + 1) / 2 + 2;
+
     ring_.resize(static_cast<size_t>(ring_size_));
+    src_frames_.resize(static_cast<size_t>(src_ring_size_));
+
+    for (int i = 0; i < src_ring_size_; ++i) {
+        src_frames_[static_cast<size_t>(i)].alloc(proc_fmt_);
+    }
 
     for (int i = 0; i < ring_size_; ++i) {
         FieldSlot& s = ring_[static_cast<size_t>(i)];
-        s.src_interlaced.alloc(proc_fmt_);
         s.bobbed.alloc(proc_fmt_);
         s.edi.alloc(proc_fmt_);
         if (use_noise) {
@@ -203,14 +222,20 @@ QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, 
             s.f_vec[r].alloc(proc_fmt_.width, proc_fmt_.height, slot_bs, slot_ov);
         }
     }
+    } catch (...) {
+        destroy();
+        throw;
+    }
 }
 
-QtgmcPipeline::~QtgmcPipeline() {
+void QtgmcPipeline::destroy() noexcept {
     if (compute_stream_)  (void)hipStreamSynchronize(compute_stream_);
     if (transfer_stream_) (void)hipStreamSynchronize(transfer_stream_);
 
+    for (auto& sf : src_frames_) sf.free();
+    src_frames_.clear();
+
     for (auto& s : ring_) {
-        s.src_interlaced.free();
         s.bobbed.free();
         s.edi.free();
         s.edi_clean.free();
@@ -228,6 +253,7 @@ QtgmcPipeline::~QtgmcPipeline() {
             s.f_vec[r].free();
         }
     }
+    ring_.clear();
 
     for (int b = 0; b < MAX_FUSION_BRANCHES; ++b) fusion_cands_[b].free();
     fusion_tmin_.free();
@@ -258,12 +284,18 @@ QtgmcPipeline::~QtgmcPipeline() {
         d_raw_in_[i].free();
         d_raw_out_[i].free();
         h_out_[i].free();
-        if (ev_h2d_done_[i])    (void)hipEventDestroy(ev_h2d_done_[i]);
-        if (ev_unpack_done_[i]) (void)hipEventDestroy(ev_unpack_done_[i]);
+        if (ev_h2d_done_[i])    { (void)hipEventDestroy(ev_h2d_done_[i]);    ev_h2d_done_[i]    = nullptr; }
+        if (ev_unpack_done_[i]) { (void)hipEventDestroy(ev_unpack_done_[i]); ev_unpack_done_[i] = nullptr; }
+        if (ev_pack_done_[i])   { (void)hipEventDestroy(ev_pack_done_[i]);   ev_pack_done_[i]   = nullptr; }
+        if (ev_d2h_done_[i])    { (void)hipEventDestroy(ev_d2h_done_[i]);    ev_d2h_done_[i]    = nullptr; }
     }
 
-    if (compute_stream_)  (void)hipStreamDestroy(compute_stream_);
-    if (transfer_stream_) (void)hipStreamDestroy(transfer_stream_);
+    if (compute_stream_)  { (void)hipStreamDestroy(compute_stream_);  compute_stream_  = nullptr; }
+    if (transfer_stream_) { (void)hipStreamDestroy(transfer_stream_); transfer_stream_ = nullptr; }
+}
+
+QtgmcPipeline::~QtgmcPipeline() {
+    destroy();
 }
 
 void QtgmcPipeline::push_interlaced_frame(const PinnedHostFrame& host_in,
@@ -300,10 +332,33 @@ void QtgmcPipeline::push_interlaced_frame(const PinnedHostFrame& host_in,
     advance_pipeline(next_field_in_ - 1, false, &on_output);
 }
 
+void QtgmcPipeline::drain_d2h_slot(int buf, const OutputCallback* on_output) {
+    if (!d2h_pending_[buf]) return;
+    HIP_CHECK(hipEventSynchronize(ev_d2h_done_[buf]));
+    d2h_pending_[buf] = false;
+    int64_t fidx = d2h_field_idx_[buf];
+    d2h_field_idx_[buf] = -1;
+    if (on_output && *on_output) {
+        (*on_output)(h_out_[buf], fidx);
+    }
+}
+
 void QtgmcPipeline::flush(const OutputCallback& on_output) {
     if (next_field_in_ == 0) return;
     advance_pipeline(next_field_in_ - 1, true, &on_output);
+    // Drain any in-flight async D2H output frames in chronological field order
+    if (d2h_pending_[0] && d2h_pending_[1]) {
+        int first  = (d2h_field_idx_[0] < d2h_field_idx_[1]) ? 0 : 1;
+        int second = first ^ 1;
+        drain_d2h_slot(first, &on_output);
+        drain_d2h_slot(second, &on_output);
+    } else if (d2h_pending_[0]) {
+        drain_d2h_slot(0, &on_output);
+    } else if (d2h_pending_[1]) {
+        drain_d2h_slot(1, &on_output);
+    }
     HIP_CHECK(hipStreamSynchronize(compute_stream_));
+    HIP_CHECK(hipStreamSynchronize(transfer_stream_));
 }
 
 void QtgmcPipeline::advance_pipeline(int64_t max_valid_field, bool flushing,
@@ -378,23 +433,29 @@ void QtgmcPipeline::run_stage_a(int64_t field_idx, int parity, const GpuFrame& u
 
     GpuTimer t(compute_stream_, profiling_, stats_.ms_spatial_edi);
 
+    GpuFrame& src_interlaced = src_frame_of(field_idx);
+    const bool first_field_of_frame = ((field_idx & 1) == 0);
+
     for (int p = 0; p < 3; ++p) {
-        kernels::launch_copy_plane(uploaded_frame.planes[p], slot.src_interlaced.planes[p], compute_stream_);
-        kernels::launch_bob_catmull_rom(slot.src_interlaced.planes[p], slot.bobbed.planes[p],
+        if (first_field_of_frame) {
+            kernels::launch_copy_plane(uploaded_frame.planes[p], src_interlaced.planes[p], compute_stream_);
+        }
+        kernels::launch_bob_catmull_rom(src_interlaced.planes[p], slot.bobbed.planes[p],
                                         parity, compute_stream_);
 
         if (params_.edi_mode == EdiMode::Bob) {
             kernels::launch_copy_plane(slot.bobbed.planes[p], slot.edi.planes[p], compute_stream_);
         } else if (params_.edi_mode == EdiMode::EDI || params_.edi_mode == EdiMode::BwdifEdi) {
             int max_angle = (p == 0) ? 7 : 4;
-            kernels::launch_edi_directional(slot.src_interlaced.planes[p], slot.edi.planes[p],
+            kernels::launch_edi_directional(src_interlaced.planes[p], slot.edi.planes[p],
                                             parity, max_angle, compute_stream_);
         } else if (params_.edi_mode == EdiMode::NNEDI3 || params_.edi_mode == EdiMode::BwdifNnedi3) {
-            kernels::launch_nnedi3(slot.src_interlaced.planes[p], slot.edi.planes[p],
+            kernels::launch_nnedi3(src_interlaced.planes[p], slot.edi.planes[p],
                                    parity, nnedi3_weights_, nnedi3_ws_, compute_stream_);
         }
     }
 
+    QTGMC_CHECK_KERNEL();
     slot.stage_a_done = true;
 }
 
@@ -502,6 +563,7 @@ void QtgmcPipeline::run_field_denoise(int64_t field_idx, int64_t total_fields, b
                                  slot.noise_raw.planes[p], compute_stream_);
     }
 
+    QTGMC_CHECK_KERNEL();
     if (params_.noise_process == 1) {
         slot.edi_clean_done = true;
     }
@@ -519,38 +581,39 @@ void QtgmcPipeline::run_stage_b(int64_t field_idx, int64_t max_valid_field) {
     if (params_.edi_mode == EdiMode::BWDIF || params_.edi_mode == EdiMode::Yadif ||
         params_.edi_mode == EdiMode::BwdifNnedi3 || params_.edi_mode == EdiMode::BwdifEdi) {
         GpuTimer t(compute_stream_, profiling_, stats_.ms_spatial_edi);
-        FieldSlot& prev2_s = ring_[static_cast<size_t>(slot_of(clamp_field_idx(field_idx - 2, total_fields)))];
-        FieldSlot& prev1_s = ring_[static_cast<size_t>(slot_of(clamp_field_idx(field_idx - 1, total_fields)))];
-        FieldSlot& next1_s = ring_[static_cast<size_t>(slot_of(clamp_field_idx(field_idx + 1, total_fields)))];
-        FieldSlot& next2_s = ring_[static_cast<size_t>(slot_of(clamp_field_idx(field_idx + 2, total_fields)))];
+        const GpuFrame& prev2_src = src_frame_of(clamp_field_idx(field_idx - 2, total_fields));
+        const GpuFrame& prev1_src = src_frame_of(clamp_field_idx(field_idx - 1, total_fields));
+        const GpuFrame& curr_src  = src_frame_of(field_idx);
+        const GpuFrame& next1_src = src_frame_of(clamp_field_idx(field_idx + 1, total_fields));
+        const GpuFrame& next2_src = src_frame_of(clamp_field_idx(field_idx + 2, total_fields));
 
         const bool is_hybrid = (params_.edi_mode == EdiMode::BwdifNnedi3 ||
                                 params_.edi_mode == EdiMode::BwdifEdi);
         for (int p = 0; p < 3; ++p) {
             if (params_.edi_mode == EdiMode::BWDIF) {
-                kernels::launch_bwdif(prev2_s.src_interlaced.planes[p],
-                                      prev1_s.src_interlaced.planes[p],
-                                      slot.src_interlaced.planes[p],
-                                      next1_s.src_interlaced.planes[p],
-                                      next2_s.src_interlaced.planes[p],
+                kernels::launch_bwdif(prev2_src.planes[p],
+                                      prev1_src.planes[p],
+                                      curr_src.planes[p],
+                                      next1_src.planes[p],
+                                      next2_src.planes[p],
                                       slot.edi.planes[p], slot.parity, compute_stream_, nullptr);
             } else if (is_hybrid) {
                 // Stage A already placed GPU NNEDI3 (or EDI) spatial estimate in slot.edi
-                kernels::launch_bwdif(prev2_s.src_interlaced.planes[p],
-                                      prev1_s.src_interlaced.planes[p],
-                                      slot.src_interlaced.planes[p],
-                                      next1_s.src_interlaced.planes[p],
-                                      next2_s.src_interlaced.planes[p],
+                kernels::launch_bwdif(prev2_src.planes[p],
+                                      prev1_src.planes[p],
+                                      curr_src.planes[p],
+                                      next1_src.planes[p],
+                                      next2_src.planes[p],
                                       scratch_a_.planes[p], slot.parity, compute_stream_,
                                       &slot.edi.planes[p]);
                 kernels::launch_copy_plane(scratch_a_.planes[p], slot.edi.planes[p], compute_stream_);
             } else {
                 bool rep_yadif = (params_.preset == Preset::UltraFast);
-                kernels::launch_yadif(prev2_s.src_interlaced.planes[p],
-                                      prev1_s.src_interlaced.planes[p],
-                                      slot.src_interlaced.planes[p],
-                                      next1_s.src_interlaced.planes[p],
-                                      next2_s.src_interlaced.planes[p],
+                kernels::launch_yadif(prev2_src.planes[p],
+                                      prev1_src.planes[p],
+                                      curr_src.planes[p],
+                                      next1_src.planes[p],
+                                      next2_src.planes[p],
                                       &slot.bobbed.planes[p],
                                       slot.edi.planes[p], slot.parity, rep_yadif, compute_stream_);
             }
@@ -616,6 +679,7 @@ void QtgmcPipeline::run_stage_b(int64_t field_idx, int64_t max_valid_field) {
         run_field_denoise(field_idx, total_fields, false);
     }
 
+    QTGMC_CHECK_KERNEL();
     slot.stage_b_done = true;
 }
 
@@ -692,12 +756,13 @@ void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fie
         }
 
         // Optional SourceMatch (1=basic, 2=refined with MatchEnhance, 3=twice refined)
+        const GpuFrame& src_interlaced = src_frame_of(field_idx);
         if (params_.source_match >= 1) {
             constexpr float S = 0.5f;
             float err_adj = (params_.tr1 == 0) ? 1.0f :
                             (params_.tr1 == 1) ? (2.0f / (1.0f + S)) :
                                                  (8.0f / (3.0f + 5.0f * S));
-            kernels::launch_source_match_update(slot.src_interlaced.planes[p],
+            kernels::launch_source_match_update(src_interlaced.planes[p],
                                                 scratch_b_.planes[p],
                                                 scratch_c_.planes[p],
                                                 slot.parity, err_adj, compute_stream_);
@@ -725,17 +790,17 @@ void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fie
                     kernels::launch_copy_plane(scratch_b_.planes[p], scratch_c_.planes[p], compute_stream_);
                 }
                 if (params_.source_match == 2) {
-                    kernels::launch_source_match_refine(slot.src_interlaced.planes[p],
+                    kernels::launch_source_match_refine(src_interlaced.planes[p],
                                                         scratch_c_.planes[p],
                                                         scratch_b_.planes[p],
                                                         slot.parity, 0.75f, compute_stream_);
                 } else {
                     // Stage 3: twice-refined residual match
-                    kernels::launch_source_match_refine(slot.src_interlaced.planes[p],
+                    kernels::launch_source_match_refine(src_interlaced.planes[p],
                                                         scratch_c_.planes[p],
                                                         scratch_d_.planes[p],
                                                         slot.parity, 0.75f, compute_stream_);
-                    kernels::launch_source_match_refine(slot.src_interlaced.planes[p],
+                    kernels::launch_source_match_refine(src_interlaced.planes[p],
                                                         scratch_d_.planes[p],
                                                         scratch_b_.planes[p],
                                                         slot.parity, 0.50f, compute_stream_);
@@ -745,7 +810,7 @@ void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fie
 
         // Optional Lossless == 2
         if (params_.lossless == 2) {
-            kernels::launch_make_lossless(scratch_b_.planes[p], slot.src_interlaced.planes[p],
+            kernels::launch_make_lossless(scratch_b_.planes[p], src_interlaced.planes[p],
                                           scratch_c_.planes[p], scratch_d_.planes[p],
                                           slot.parity, compute_stream_);
             kernels::launch_copy_plane(scratch_c_.planes[p], scratch_b_.planes[p], compute_stream_);
@@ -873,6 +938,7 @@ void QtgmcPipeline::run_stage_c1(int64_t field_idx, int64_t max_valid_field) {
     const int64_t total_fields = max_valid_field + 1;
     run_primary_me(field_idx, total_fields);
     run_field_denoise(field_idx, total_fields, true);
+    QTGMC_CHECK_KERNEL();
     slot.stage_c1_done = true;
 }
 
@@ -1028,6 +1094,7 @@ void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
         }
     }
 
+    QTGMC_CHECK_KERNEL();
     slot.stage_c_done = true;
 }
 
@@ -1114,7 +1181,7 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
 
                 // 4. Optional Lossless == 1 -> scratch_b_
                 if (params_.lossless == 1) {
-                    kernels::launch_make_lossless(scratch_a_.planes[p], slot.src_interlaced.planes[p],
+                    kernels::launch_make_lossless(scratch_a_.planes[p], src_frame_of(field_idx).planes[p],
                                                   scratch_b_.planes[p], scratch_d_.planes[p],
                                                   slot.parity, compute_stream_);
                 } else {
@@ -1133,26 +1200,36 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
         }
     }
 
-    // 6. Pack float32 -> raw format & download to pinned host frame
-    int out_buf = static_cast<int>(stats_.frames_output & 1);
+    // 6. Pack float32 -> raw format & overlapped async D2H on dedicated transfer_stream_
+    int out_buf  = static_cast<int>(stats_.frames_output & 1);
+    int prev_buf = out_buf ^ 1;
+    // Ensure out_buf is free before compute_stream_ overwrites d_raw_out_[out_buf]
+    if (d2h_pending_[out_buf]) {
+        drain_d2h_slot(out_buf, on_output);
+    }
     {
         GpuTimer t(compute_stream_, profiling_, stats_.ms_pack_d2h);
         kernels::launch_pack_from_float(scratch_b_, d_raw_out_[out_buf], fmt_, compute_stream_, border_pad_y_);
         if (on_output && *on_output) {
+            HIP_CHECK(hipEventRecord(ev_pack_done_[out_buf], compute_stream_));
+            HIP_CHECK(hipStreamWaitEvent(transfer_stream_, ev_pack_done_[out_buf], 0));
             for (int p = 0; p < 3; ++p) {
                 size_t row_bytes = static_cast<size_t>(h_out_[out_buf].width[p]) * fmt_.bytes_per_sample();
                 HIP_CHECK(hipMemcpy2DAsync(h_out_[out_buf].ptr[p], h_out_[out_buf].stride[p],
                                            d_raw_out_[out_buf].ptr[p], d_raw_out_[out_buf].stride[p],
                                            row_bytes, h_out_[out_buf].height[p],
-                                           hipMemcpyDeviceToHost, compute_stream_));
+                                           hipMemcpyDeviceToHost, transfer_stream_));
             }
-            HIP_CHECK(hipStreamSynchronize(compute_stream_));
+            HIP_CHECK(hipEventRecord(ev_d2h_done_[out_buf], transfer_stream_));
+            d2h_pending_[out_buf]   = true;
+            d2h_field_idx_[out_buf] = field_idx;
         }
     }
 
     stats_.frames_output++;
-    if (on_output && *on_output) {
-        (*on_output)(h_out_[out_buf], field_idx);
+    // Deliver previous frame while current frame's D2H & next frame's GPU compute overlap!
+    if (d2h_pending_[prev_buf]) {
+        drain_d2h_slot(prev_buf, on_output);
     }
 }
 
