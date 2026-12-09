@@ -20,6 +20,13 @@ __device__ __forceinline__ float catmull_rom_4_dn(float p0, float p1, float p2, 
 
 __device__ __forceinline__ float sample_bicubic_dn(const float* __restrict__ p, int s,
                                                    int w, int h, float fx, float fy) {
+    if (!isfinite(fx) || !isfinite(fy)) {
+        fx = 0.0f;
+        fy = 0.0f;
+    } else {
+        fx = fminf(fmaxf(fx, -1.0f), static_cast<float>(w));
+        fy = fminf(fmaxf(fy, -1.0f), static_cast<float>(h));
+    }
     int x0 = static_cast<int>(floorf(fx));
     int y0 = static_cast<int>(floorf(fy));
     float tx = fx - static_cast<float>(x0);
@@ -53,39 +60,39 @@ void mcompensate_kernel(const float* __restrict__ curr_fb, int sc,
                         const float* __restrict__ ref,     int sr,
                         const MotionVector* __restrict__ mvs,
                         const int* __restrict__ d_bad_blocks,
-                        int bx_cnt, int by_cnt, int step, int th_scd2,
-                        float cx_scale, float cy_scale,
+                        int bx_cnt, int by_cnt, int bs, int step, int th_scd2,
+                        float cx_scale, float cy_scale, bool clamp_output,
                         float* __restrict__ dst, int sd, int w, int h) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
     int total_blks = bx_cnt * by_cnt;
-    if (*d_bad_blocks * 255 > total_blks * th_scd2) {
+    if (static_cast<int64_t>(*d_bad_blocks) * 255 >
+        static_cast<int64_t>(total_blks) * static_cast<int64_t>(th_scd2)) {
         dst[y * sd + x] = curr_fb[y * sc + x];
         return;
     }
 
+    // Select nearest block center (eliminates overlap/2 spatial shift)
     float lx = (static_cast<float>(x) + 0.5f) / cx_scale - 0.5f;
     float ly = (static_cast<float>(y) + 0.5f) / cy_scale - 0.5f;
-    int bx = clamp_i(static_cast<int>(floorf(lx)) / step, 0, bx_cnt - 1);
-    int by = clamp_i(static_cast<int>(floorf(ly)) / step, 0, by_cnt - 1);
+    float half_ov = 0.5f * static_cast<float>(bs - step);
+    int bx = clamp_i(static_cast<int>(floorf((lx - half_ov) / static_cast<float>(step))), 0, bx_cnt - 1);
+    int by = clamp_i(static_cast<int>(floorf((ly - half_ov) / static_cast<float>(step))), 0, by_cnt - 1);
 
     MotionVector mv = mvs[by * bx_cnt + bx];
-    dst[y * sd + x] = sample_bicubic_dn(ref, sr, w, h,
-                                        fmaf(mv.dx, cx_scale, static_cast<float>(x)),
-                                        fmaf(mv.dy, cy_scale, static_cast<float>(y)));
+    float v = sample_bicubic_dn(ref, sr, w, h,
+                                fmaf(mv.dx, cx_scale, static_cast<float>(x)),
+                                fmaf(mv.dy, cy_scale, static_cast<float>(y)));
+    dst[y * sd + x] = clamp_output ? fminf(fmaxf(v, 0.0f), 255.0f) : v;
 }
 
 // ============================================================================
 // 2. Fused LDS 16x16xT 3D-FFT / DFTTest Wiener Denoiser
-//    - Zero global intermediate buffers, zero atomics (4 disjoint 50%-overlap
-//      parity grids with exact raised-cosine partition of unity!)
-//    - Works across RDNA 1/2/3/4 with zero bank conflicts (+1 padded LDS stride)
-//    - frames[0] is ALWAYS center frame t=0:
-//        T=1: [f(0)]
-//        T=3: [f(0), f(+1), f(-1)]
-//        T=5: [f(0), f(+1), f(+2), f(-2), f(-1)]
+//    - Zero global intermediate buffers, zero atomics, zero redundant w_acc plane
+//      (4 disjoint 50%-overlap parity grids with exact raised-cosine partition of unity!)
+//    - Precomputed constexpr FFT/DFT twiddle & sqrt-Hann tables (zero __sincosf!)
 // ============================================================================
 struct FrameStack5 {
     const float* ptr[5];
@@ -96,18 +103,35 @@ __device__ __forceinline__ int bitrev4(int i) {
     return ((i & 1) << 3) | ((i & 2) << 1) | ((i & 4) >> 1) | ((i & 8) >> 3);
 }
 
-// Periodic Hann analysis/synthesis window sqrt(0.5 - 0.5*cos(2*pi*(i+0.5)/16))
-// Partition of unity: w_ana(i)*w_syn(i) + w_ana(i+8)*w_syn(i+8) == 1.0 EXACTLY!
+// Exact sin(pi*(i+0.5)/16) == sqrt(0.5 - 0.5*cos(2*pi*(i+0.5)/16)):
+// Partition of unity: w(i)^2 + w(i+8)^2 == sin^2(theta) + cos^2(theta) == 1.0 EXACTLY!
 __device__ __forceinline__ float sqrt_hann16(int i) {
-    float h = 0.5f - 0.5f * __cosf(6.28318530718f * (static_cast<float>(i) + 0.5f) * 0.0625f);
-    return sqrtf(fmaxf(h, 1e-7f));
+    static constexpr float TBL[16] = {
+        0.0980171403f, 0.2902846773f, 0.4713967368f, 0.6343932842f,
+        0.7730104534f, 0.8819212643f, 0.9569403357f, 0.9951847267f,
+        0.9951847267f, 0.9569403357f, 0.8819212643f, 0.7730104534f,
+        0.6343932842f, 0.4713967368f, 0.2902846773f, 0.0980171403f
+    };
+    return TBL[i];
+}
+
+__device__ __forceinline__ void fft16_twiddle(int idx, float dir, float& c, float& s) {
+    static constexpr float RE[8] = {
+         1.0000000000f,  0.9238795325f,  0.7071067812f,  0.3826834324f,
+         0.0000000000f, -0.3826834324f, -0.7071067812f, -0.9238795325f
+    };
+    static constexpr float IM[8] = {
+         0.0000000000f,  0.3826834324f,  0.7071067812f,  0.9238795325f,
+         1.0000000000f,  0.9238795325f,  0.7071067812f,  0.3826834324f
+    };
+    c = RE[idx];
+    s = dir * IM[idx];
 }
 
 // In-place 16-point Radix-2 DIT FFT along stride-1 or stride-17 line in LDS
 // dir = -1.0f for forward FFT, +1.0f for inverse FFT
 __device__ __forceinline__ void fft16_lds_row(float re_row[17], float im_row[17],
                                               int tid, float dir) {
-    // Bit-reversal permutation
     int br = bitrev4(tid);
     float r_in = re_row[br];
     float i_in = im_row[br];
@@ -116,12 +140,10 @@ __device__ __forceinline__ void fft16_lds_row(float re_row[17], float im_row[17]
     im_row[tid] = i_in;
     __syncthreads();
 
-    // 4 Radix-2 butterfly stages (half_m = 1, 2, 4, 8)
     #pragma unroll
     for (int stage = 0; stage < 4; ++stage) {
-        int half_m = 1 << stage;
-        int m      = half_m << 1;
-        int j      = tid & (half_m - 1);
+        int half_m  = 1 << stage;
+        int j       = tid & (half_m - 1);
         int partner = tid ^ half_m;
         bool is_top = (tid < partner);
 
@@ -131,18 +153,15 @@ __device__ __forceinline__ void fft16_lds_row(float re_row[17], float im_row[17]
         float b_im = im_row[partner];
         __syncthreads();
 
-        float angle = dir * 6.28318530718f * static_cast<float>(j) / static_cast<float>(m);
         float c, s;
-        __sincosf(angle, &s, &c);
+        fft16_twiddle(j << (3 - stage), dir, c, s);
 
         if (is_top) {
-            // top = a + W * b
             float tb_re = c * b_re - s * b_im;
             float tb_im = s * b_re + c * b_im;
             re_row[tid] = a_re + tb_re;
             im_row[tid] = a_im + tb_im;
         } else {
-            // bot = b_top - W * a_bot (here partner is top, tid is bot)
             float ta_re = c * a_re - s * a_im;
             float ta_im = s * a_re + c * a_im;
             re_row[tid] = b_re - ta_re;
@@ -165,7 +184,6 @@ __device__ __forceinline__ void fft16_lds_col(float re_mat[16][17], float im_mat
     #pragma unroll
     for (int stage = 0; stage < 4; ++stage) {
         int half_m  = 1 << stage;
-        int m       = half_m << 1;
         int j       = tid & (half_m - 1);
         int partner = tid ^ half_m;
         bool is_top = (tid < partner);
@@ -176,9 +194,8 @@ __device__ __forceinline__ void fft16_lds_col(float re_mat[16][17], float im_mat
         float b_im = im_mat[partner][col];
         __syncthreads();
 
-        float angle = dir * 6.28318530718f * static_cast<float>(j) / static_cast<float>(m);
         float c, s;
-        __sincosf(angle, &s, &c);
+        fft16_twiddle(j << (3 - stage), dir, c, s);
 
         if (is_top) {
             float tb_re = c * b_re - s * b_im;
@@ -200,8 +217,7 @@ __global__ QTGMC_LAUNCH_BOUNDS_2D
 void denoise_fft3d_tile_kernel(FrameStack5 stack, int w, int h,
                                int off_x, int off_y, int pass_idx,
                                float sigma, bool dfttest_mode,
-                               float* __restrict__ dst, int ds,
-                               float* __restrict__ w_acc, int ws) {
+                               float* __restrict__ dst, int ds) {
     // Zero-bank-conflict padded LDS for T frames of 16x16 complex values
     __shared__ float s_re[T][16][17];
     __shared__ float s_im[T][16][17];
@@ -237,8 +253,8 @@ void denoise_fft3d_tile_kernel(FrameStack5 stack, int w, int h,
         in_im[t] = s_im[t][ly][lx];
     }
 
-    // Window energy for 16x16 sqrt-Hann window = 64.0; temporal energy factor = T
-    // Calibrated to match QTGMC's FFT3DFilter / dfttest(sigma=Sigma*4) effective strength
+    // Window energy for 16x16 sqrt-Hann window = 64.0; temporal energy factor = T;
+    // extra 2.0f factor accounts for complex-spectrum 2-DOF Wiener noise floor matching QTGMC FFT3D/dfttest
     const float eff_sigma  = dfttest_mode ? (sigma * 3.2f) : (sigma * 2.5f);
     const float noise_psd  = 64.0f * static_cast<float>(T) * (eff_sigma * eff_sigma) * 2.0f;
     const bool  is_spatial_dc = (lx == 0 && ly == 0);
@@ -256,21 +272,25 @@ void denoise_fft3d_tile_kernel(FrameStack5 stack, int w, int h,
         out_re = in_re[0] * gain;
         out_im = in_im[0] * gain;
     } else {
-        // Forward T-point DFT across temporal bins k = 0..T-1, shrink, sum into center frame n=0
+        // Exact precomputed T-point temporal DFT twiddles exp(-i * 2*pi * r / T)
+        static constexpr float T3_RE[3] = { 1.0f, -0.5f, -0.5f };
+        static constexpr float T3_IM[3] = { 0.0f, -0.8660254038f, 0.8660254038f };
+        static constexpr float T5_RE[5] = { 1.0f,  0.3090169944f, -0.8090169944f, -0.8090169944f, 0.3090169944f };
+        static constexpr float T5_IM[5] = { 0.0f, -0.9510565163f, -0.5877852523f,  0.5877852523f, 0.9510565163f };
+
         #pragma unroll
         for (int k = 0; k < T; ++k) {
             float fk_re = 0.0f, fk_im = 0.0f;
             #pragma unroll
             for (int n = 0; n < T; ++n) {
-                float ang = -6.28318530718f * static_cast<float>(k * n) / static_cast<float>(T);
-                float c, s;
-                __sincosf(ang, &s, &c);
+                int r = (k * n) % T;
+                float c = (T == 3) ? T3_RE[r] : T5_RE[r];
+                float s = (T == 3) ? T3_IM[r] : T5_IM[r];
                 fk_re = fmaf(c, in_re[n], fmaf(-s, in_im[n], fk_re));
                 fk_im = fmaf(s, in_re[n], fmaf( c, in_im[n], fk_im));
             }
             float psd  = fk_re * fk_re + fk_im * fk_im;
             float gain = 1.0f;
-            // Preserve DC bin (u=0, v=0, k=0) untouched so brightness/chroma never drifts
             if (!(is_spatial_dc && k == 0) && sigma > 0.0f) {
                 float ratio = fmaxf(0.0f, (psd - noise_psd) / (psd + 1e-6f));
                 gain = dfttest_mode ? (ratio * sqrtf(ratio)) : ratio;
@@ -292,58 +312,64 @@ void denoise_fft3d_tile_kernel(FrameStack5 stack, int w, int h,
     fft16_lds_row(s_re[0][ly], s_im[0][ly], lx, +1.0f);
 
     if (gx >= 0 && gx < w && gy >= 0 && gy < h) {
-        // Normalize 16x16 IFFT (1/256) and apply synthesis window
+        // Exact partition of unity across all 4 passes: sum of win_1d^2 == 1.0 at every pixel!
         float val = s_re[0][ly][lx] * (1.0f / 256.0f) * win_1d;
-        float w2  = win_1d * win_1d;
         int idx_d = gy * ds + gx;
-        int idx_w = gy * ws + gx;
 
         if (pass_idx == 0) {
-            dst[idx_d]   = val;
-            w_acc[idx_w] = w2;
+            dst[idx_d] = val;
         } else {
             float new_v = dst[idx_d] + val;
-            float new_w = w_acc[idx_w] + w2;
-            if (pass_idx == 3) {
-                dst[idx_d] = fminf(fmaxf(new_v / fmaxf(new_w, 1e-6f), 0.0f), 255.0f);
-            } else {
-                dst[idx_d]   = new_v;
-                w_acc[idx_w] = new_w;
-            }
+            dst[idx_d] = (pass_idx == 3) ? fminf(fmaxf(new_v, 0.0f), 255.0f) : new_v;
         }
     }
 }
 
 // ============================================================================
-// 3. GPU 3D Spatiotemporal Non-Local Means (KNLMeansCL equivalent)
+// 3. GPU 3D Spatiotemporal Non-Local Means (LDS-tiled: 16x16 block + 3px halo)
 //    - Spatial search radius a=2 (5x5), patch radius s=1 (3x3), temporal T=1/3/5
-//    - RDNA 4 uses packed __half2 patch-row difference accumulation
+//    - LDS tiling cuts global loads from up to 1125/pixel down to ~1.9/pixel/frame!
 // ============================================================================
 __global__ QTGMC_LAUNCH_BOUNDS_2D
 void denoise_nlmeans_kernel(FrameStack5 stack, int num_frames,
                             int w, int h, float sigma,
                             float* __restrict__ dst, int ds) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= w || y >= h) return;
+    // 16x16 tile + 3px halo on all sides (a=2 + s=1) = 22x22 floats (1.9 KB LDS)
+    __shared__ float s_tile[22][22];
 
-    const float* c_ptr = stack.ptr[0];
-    const int    c_str = stack.stride[0];
+    const int lx  = threadIdx.x; // 0..15
+    const int ly  = threadIdx.y; // 0..15
+    const int tid = ly * 16 + lx;
+    const int bx0 = blockIdx.x * 16;
+    const int by0 = blockIdx.y * 16;
+    const int x   = bx0 + lx;
+    const int y   = by0 + ly;
 
-    // Load 3x3 center patch into registers ONCE
+    auto load_tile = [&](const float* ptr, int str) {
+        for (int idx = tid; idx < 22 * 22; idx += 256) {
+            int ty = idx / 22;
+            int tx = idx - ty * 22;
+            int gx = clamp_i(bx0 + tx - 3, 0, w - 1);
+            int gy = clamp_i(by0 + ty - 3, 0, h - 1);
+            s_tile[ty][tx] = ptr[gy * str + gx];
+        }
+        __syncthreads();
+    };
+
+    // Load center frame tile & cache 3x3 center patch in registers
+    load_tile(stack.ptr[0], stack.stride[0]);
     float cp[9];
-    int k = 0;
-    #pragma unroll
-    for (int py = -1; py <= 1; ++py) {
-        int yy = clamp_i(y + py, 0, h - 1);
-        const float* row = c_ptr + yy * c_str;
+    {
+        int k = 0;
         #pragma unroll
-        for (int px = -1; px <= 1; ++px) {
-            cp[k++] = row[clamp_i(x + px, 0, w - 1)];
+        for (int py = -1; py <= 1; ++py) {
+            #pragma unroll
+            for (int px = -1; px <= 1; ++px) {
+                cp[k++] = s_tile[ly + 3 + py][lx + 3 + px];
+            }
         }
     }
 
-    // Standard NLM bandwidth calibrated to QTGMC sigma scale
     const float h_param = fmaxf(sigma * 2.4f, 0.25f);
     const float inv_h2  = -1.0f / (9.0f * h_param * h_param);
 
@@ -352,36 +378,40 @@ void denoise_nlmeans_kernel(FrameStack5 stack, int num_frames,
     float w_max = 0.0f;
 
     for (int t = 0; t < num_frames; ++t) {
-        const float* r_ptr = stack.ptr[t];
-        const int    r_str = stack.stride[t];
+        if (t > 0) {
+            __syncthreads();
+            load_tile(stack.ptr[t], stack.stride[t]);
+        }
 
-        for (int dy = -2; dy <= 2; ++dy) {
-            for (int dx = -2; dx <= 2; ++dx) {
-                if (t == 0 && dx == 0 && dy == 0) continue;
+        if (x < w && y < h) {
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    if (t == 0 && dx == 0 && dy == 0) continue;
 
-                float dist2 = 0.0f;
-                int idx = 0;
-                #pragma unroll
-                for (int py = -1; py <= 1; ++py) {
-                    int ry = clamp_i(y + dy + py, 0, h - 1);
-                    const float* rrow = r_ptr + ry * r_str;
+                    float dist2 = 0.0f;
+                    int idx = 0;
+                    const int cy = ly + 3 + dy;
+                    const int cx = lx + 3 + dx;
                     #pragma unroll
-                    for (int px = -1; px <= 1; ++px) {
-                        float d = cp[idx++] - rrow[clamp_i(x + dx + px, 0, w - 1)];
-                        dist2 = fmaf(d, d, dist2);
+                    for (int py = -1; py <= 1; ++py) {
+                        #pragma unroll
+                        for (int px = -1; px <= 1; ++px) {
+                            float d = cp[idx++] - s_tile[cy + py][cx + px];
+                            dist2 = fmaf(d, d, dist2);
+                        }
                     }
-                }
 
-                float wt = __expf(dist2 * inv_h2);
-                w_max = fmaxf(w_max, wt);
-                float rv = r_ptr[clamp_i(y + dy, 0, h - 1) * r_str + clamp_i(x + dx, 0, w - 1)];
-                v_sum = fmaf(wt, rv, v_sum);
-                w_sum += wt;
+                    float wt = __expf(dist2 * inv_h2);
+                    w_max = fmaxf(w_max, wt);
+                    v_sum = fmaf(wt, s_tile[cy][cx], v_sum);
+                    w_sum += wt;
+                }
             }
         }
     }
 
-    // Center pixel receives w_max (standard NLM self-weight prevents over-anchoring on noisy pixels)
+    if (x >= w || y >= h) return;
+
     float w_self = fmaxf(w_max, 0.05f);
     v_sum = fmaf(w_self, cp[4], v_sum);
     w_sum += w_self;
@@ -438,7 +468,11 @@ void show_noise_kernel(const float* __restrict__ noise, int sn,
 void launch_mcompensate(const GpuPlane& curr_fallback, const GpuPlane& ref,
                         const MotionField& mv, int th_scd2,
                         float chroma_scale_x, float chroma_scale_y,
-                        GpuPlane& dst, hipStream_t stream) {
+                        GpuPlane& dst, hipStream_t stream, bool clamp_output) {
+    if (!mv.d_mvs || !mv.d_bad_blocks || mv.bx <= 0 || mv.by <= 0) {
+        launch_copy_plane(curr_fallback, dst, stream);
+        return;
+    }
     int step = mv.block_size - mv.overlap;
     dim3 block(32, 8);
     dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
@@ -446,22 +480,23 @@ void launch_mcompensate(const GpuPlane& curr_fallback, const GpuPlane& ref,
                        curr_fallback.ptr, curr_fallback.stride,
                        ref.ptr, ref.stride,
                        mv.d_mvs, mv.d_bad_blocks,
-                       mv.bx, mv.by, step, th_scd2,
-                       chroma_scale_x, chroma_scale_y,
+                       mv.bx, mv.by, mv.block_size, step, th_scd2,
+                       chroma_scale_x, chroma_scale_y, clamp_output,
                        dst.ptr, dst.stride, dst.width, dst.height);
 }
 
 void launch_denoise_fft3d(const GpuPlane* const* frames, int num_frames,
                           float sigma, bool dfttest_mode,
-                          GpuPlane& dst, GpuPlane& w_acc, hipStream_t stream) {
+                          GpuPlane& dst, hipStream_t stream) {
+    if (num_frames <= 0) return;
+    int n = (num_frames >= 5) ? 5 : ((num_frames >= 3) ? 3 : 1);
     FrameStack5 stack{};
-    for (int i = 0; i < num_frames && i < 5; ++i) {
+    for (int i = 0; i < n; ++i) {
         stack.ptr[i]    = frames[i]->ptr;
         stack.stride[i] = frames[i]->stride;
     }
 
     dim3 block(16, 16);
-    // 4 disjoint parity passes cover every pixel with exact 4x 50%-overlapping 16x16 tiles
     static constexpr int OFF_X[4] = { 0, -8,  0, -8 };
     static constexpr int OFF_Y[4] = { 0,  0, -8, -8 };
 
@@ -470,33 +505,35 @@ void launch_denoise_fft3d(const GpuPlane* const* frames, int num_frames,
         int gy_cnt = (dst.height - OFF_Y[p] + 15) / 16;
         dim3 grid(gx_cnt, gy_cnt);
 
-        if (num_frames >= 5) {
+        if (n == 5) {
             hipLaunchKernelGGL(denoise_fft3d_tile_kernel<5>, grid, block, 0, stream,
                                stack, dst.width, dst.height, OFF_X[p], OFF_Y[p], p,
-                               sigma, dfttest_mode, dst.ptr, dst.stride, w_acc.ptr, w_acc.stride);
-        } else if (num_frames >= 3) {
+                               sigma, dfttest_mode, dst.ptr, dst.stride);
+        } else if (n == 3) {
             hipLaunchKernelGGL(denoise_fft3d_tile_kernel<3>, grid, block, 0, stream,
                                stack, dst.width, dst.height, OFF_X[p], OFF_Y[p], p,
-                               sigma, dfttest_mode, dst.ptr, dst.stride, w_acc.ptr, w_acc.stride);
+                               sigma, dfttest_mode, dst.ptr, dst.stride);
         } else {
             hipLaunchKernelGGL(denoise_fft3d_tile_kernel<1>, grid, block, 0, stream,
                                stack, dst.width, dst.height, OFF_X[p], OFF_Y[p], p,
-                               sigma, dfttest_mode, dst.ptr, dst.stride, w_acc.ptr, w_acc.stride);
+                               sigma, dfttest_mode, dst.ptr, dst.stride);
         }
     }
 }
 
 void launch_denoise_nlmeans(const GpuPlane* const* frames, int num_frames,
                             float sigma, GpuPlane& dst, hipStream_t stream) {
+    if (num_frames <= 0) return;
+    int n = (num_frames > 5) ? 5 : num_frames;
     FrameStack5 stack{};
-    for (int i = 0; i < num_frames && i < 5; ++i) {
+    for (int i = 0; i < n; ++i) {
         stack.ptr[i]    = frames[i]->ptr;
         stack.stride[i] = frames[i]->stride;
     }
-    dim3 block(32, 8);
+    dim3 block(16, 16);
     dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
     hipLaunchKernelGGL(denoise_nlmeans_kernel, grid, block, 0, stream,
-                       stack, num_frames, dst.width, dst.height, sigma, dst.ptr, dst.stride);
+                       stack, n, dst.width, dst.height, sigma, dst.ptr, dst.stride);
 }
 
 void launch_stabilize_noise(const GpuPlane& noise_curr, const GpuPlane& noise_mc,

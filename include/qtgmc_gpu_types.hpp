@@ -135,14 +135,28 @@ struct MotionField {
     int overlap         = 8;
 
     void alloc(int w, int h, int bs, int ov) {
+        if (w <= 0 || h <= 0) {
+            throw std::invalid_argument("MotionField::alloc requires positive width and height");
+        }
+        if (bs != 4 && bs != 8 && bs != 16 && bs != 32) {
+            throw std::invalid_argument("MotionField::alloc: block_size must be 4, 8, 16, or 32");
+        }
+        if (ov < 0 || ov > bs / 2) {
+            throw std::invalid_argument("MotionField::alloc: overlap must be in [0, block_size / 2]");
+        }
         free();
         block_size = bs;
         overlap    = ov;
         int step   = bs - ov;
         bx = std::max(1, (w - ov + step - 1) / step);
         by = std::max(1, (h - ov + step - 1) / step);
-        HIP_CHECK(hipMalloc(&d_mvs, static_cast<size_t>(bx) * by * sizeof(MotionVector)));
-        HIP_CHECK(hipMalloc(&d_bad_blocks, sizeof(int)));
+        try {
+            HIP_CHECK(hipMalloc(&d_mvs, static_cast<size_t>(bx) * by * sizeof(MotionVector)));
+            HIP_CHECK(hipMalloc(&d_bad_blocks, sizeof(int)));
+        } catch (...) {
+            free();
+            throw;
+        }
     }
 
     void free() {

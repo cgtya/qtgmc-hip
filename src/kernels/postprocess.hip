@@ -1,4 +1,5 @@
 #include "qtgmc_gpu_api.hpp"
+#include "qtgmc_arch.hpp"
 #include "qtgmc_kernels.hpp"
 
 namespace qtgmc {
@@ -13,41 +14,58 @@ __device__ __forceinline__ float ld_c(const float* __restrict__ p, int s, int w,
 }
 
 // ============================================================================
-// 1. Fused Resharpen Kernel (SMode = 1 or 2, with Precise overshoot clamping)
-//    Replaces mt_expand("vertical") + mt_inpand("vertical") + Merge + Precise LUT
-//    + RemoveGrain(11/12) + unsharp LUT in a SINGLE GPU pass!
+// 1. Fused LDS-Tiled Resharpen Kernel (SMode = 1 or 2, with Precise clamping)
+//    Computes vertical min/max average ONCE per pixel into a (32+2)x(8+2) tile
+//    (cuts SMode=2 global loads from 27/pixel down to ~1.3/pixel!)
 // ============================================================================
-__global__ void resharpen_kernel(const float* __restrict__ src, int ss,
-                                 float* __restrict__ dst, int sd,
-                                 int w, int h, int smode, float sharp_adj, bool precise) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= w || y >= h) return;
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void resharpen_kernel(const float* __restrict__ src, int ss,
+                      float* __restrict__ dst, int sd,
+                      int w, int h, int smode, float sharp_adj, bool precise) {
+    __shared__ float s_vr[10][34];
 
-    float center = src[y * ss + x];
+    const int tx  = threadIdx.x;
+    const int ty  = threadIdx.y;
+    const int tid = ty * 32 + tx;
+    const int bx0 = blockIdx.x * 32;
+    const int by0 = blockIdx.y * 8;
+    const int x   = bx0 + tx;
+    const int y   = by0 + ty;
+
     if (smode == 0 || sharp_adj == 0.0f) {
-        dst[y * sd + x] = center;
+        if (x < w && y < h) dst[y * sd + x] = src[y * ss + x];
         return;
     }
 
-    auto vresharp_at = [&](int xx, int yy) -> float {
-        float c = ld_c(src, ss, w, h, xx, yy);
-        if (smode == 1) return c;
-        float u = ld_c(src, ss, w, h, xx, yy - 1);
-        float d = ld_c(src, ss, w, h, xx, yy + 1);
-        float vr = 0.5f * (fmaxf(c, fmaxf(u, d)) + fminf(c, fminf(u, d)));
-        if (precise) {
-            if (vr < c)      vr = fminf(vr + 1.0f, c);
-            else if (vr > c) vr = fmaxf(vr - 1.0f, c);
-        }
-        return vr;
-    };
+    for (int idx = tid; idx < 340; idx += 256) {
+        int ly = idx / 34;
+        int lx = idx - ly * 34;
+        int gx = clamp_i(bx0 + lx - 1, 0, w - 1);
+        int gy = clamp_i(by0 + ly - 1, 0, h - 1);
 
+        float c = src[gy * ss + gx];
+        if (smode != 1) {
+            float u = ld_c(src, ss, w, h, gx, gy - 1);
+            float d = ld_c(src, ss, w, h, gx, gy + 1);
+            float vr = 0.5f * (fmaxf(c, fmaxf(u, d)) + fminf(c, fminf(u, d)));
+            if (precise) {
+                if (vr < c)      vr = fminf(vr + 1.0f, c);
+                else if (vr > c) vr = fmaxf(vr - 1.0f, c);
+            }
+            c = vr;
+        }
+        s_vr[ly][lx] = c;
+    }
+    __syncthreads();
+
+    if (x >= w || y >= h) return;
+
+    float center = src[y * ss + x];
     // RemoveGrain(11/12): 3x3 binomial Gaussian [1,2,1; 2,4,2; 1,2,1] / 16
     float blur =
-        1.0f * vresharp_at(x - 1, y - 1) + 2.0f * vresharp_at(x, y - 1) + 1.0f * vresharp_at(x + 1, y - 1) +
-        2.0f * vresharp_at(x - 1, y    ) + 4.0f * vresharp_at(x, y    ) + 2.0f * vresharp_at(x + 1, y    ) +
-        1.0f * vresharp_at(x - 1, y + 1) + 2.0f * vresharp_at(x, y + 1) + 1.0f * vresharp_at(x + 1, y + 1);
+        1.0f * s_vr[ty    ][tx] + 2.0f * s_vr[ty    ][tx + 1] + 1.0f * s_vr[ty    ][tx + 2] +
+        2.0f * s_vr[ty + 1][tx] + 4.0f * s_vr[ty + 1][tx + 1] + 2.0f * s_vr[ty + 1][tx + 2] +
+        1.0f * s_vr[ty + 2][tx] + 2.0f * s_vr[ty + 2][tx + 1] + 1.0f * s_vr[ty + 2][tx + 2];
     blur *= 0.0625f;
 
     float out = center + (center - blur) * sharp_adj;
@@ -56,10 +74,12 @@ __global__ void resharpen_kernel(const float* __restrict__ src, int ss,
 
 // ============================================================================
 // 2. BackBlend (Sbb = 1, 2, 3): thin - GaussBlur(RemoveGrain12(thin - lossed1))
+//    Exact 7-tap separable convolution of RG12 [1,2,1]/4 with Gaussian sigma=1.0
 // ============================================================================
-__global__ void backblend_diff_h_kernel(const float* __restrict__ shp, int ss,
-                                        const float* __restrict__ raw, int sr,
-                                        float* __restrict__ tmp, int st, int w, int h) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void backblend_diff_h_kernel(const float* __restrict__ shp, int ss,
+                             const float* __restrict__ raw, int sr,
+                             float* __restrict__ tmp, int st, int w, int h) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -68,21 +88,25 @@ __global__ void backblend_diff_h_kernel(const float* __restrict__ shp, int ss,
         int xx = clamp_i(x + dx, 0, w - 1);
         return shp[y * ss + xx] - raw[y * sr + xx];
     };
-    // Combined RG12 + GaussResize(p=5) separable 5-tap weights
-    tmp[y * st + x] = 0.06136f * d(-2) + 0.24477f * d(-1) + 0.38774f * d(0) +
-                      0.24477f * d(1)  + 0.06136f * d(2);
+    tmp[y * st + x] = 0.01534f * (d(-3) + d(3)) +
+                      0.09187f * (d(-2) + d(2)) +
+                      0.23466f * (d(-1) + d(1)) +
+                      0.31626f *  d(0);
 }
 
-__global__ void backblend_v_sub_kernel(const float* __restrict__ shp, int ss,
-                                       const float* __restrict__ tmp, int st,
-                                       float* __restrict__ dst, int sd, int w, int h) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void backblend_v_sub_kernel(const float* __restrict__ shp, int ss,
+                            const float* __restrict__ tmp, int st,
+                            float* __restrict__ dst, int sd, int w, int h) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
     auto t = [&](int dy) { return tmp[clamp_i(y + dy, 0, h - 1) * st + x]; };
-    float bdiff = 0.06136f * t(-2) + 0.24477f * t(-1) + 0.38774f * t(0) +
-                  0.24477f * t(1)  + 0.06136f * t(2);
+    float bdiff = 0.01534f * (t(-3) + t(3)) +
+                  0.09187f * (t(-2) + t(2)) +
+                  0.23466f * (t(-1) + t(1)) +
+                  0.31626f *  t(0);
     float out = shp[y * ss + x] - bdiff;
     dst[y * sd + x] = fminf(fmaxf(out, 0.0f), 255.0f);
 }
@@ -90,11 +114,12 @@ __global__ void backblend_v_sub_kernel(const float* __restrict__ shp, int ss,
 // ============================================================================
 // 3. Sharpness Limiting (Temporal SLMode 2/4 & Spatial SLMode 1/3)
 // ============================================================================
-__global__ void sharp_limit_temporal_kernel(const float* __restrict__ src,  int ss,
-                                            const float* __restrict__ tmin, int smn,
-                                            const float* __restrict__ tmax, int smx,
-                                            float* __restrict__ dst,        int sd,
-                                            int w, int h, float sovs) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void sharp_limit_temporal_kernel(const float* __restrict__ src,  int ss,
+                                 const float* __restrict__ tmin, int smn,
+                                 const float* __restrict__ tmax, int smx,
+                                 float* __restrict__ dst,        int sd,
+                                 int w, int h, float sovs) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -105,15 +130,18 @@ __global__ void sharp_limit_temporal_kernel(const float* __restrict__ src,  int 
     dst[y * sd + x] = fminf(fmaxf(v, fmaxf(0.0f, lo)), fminf(255.0f, hi));
 }
 
-__global__ void sharp_limit_spatial_kernel(const float* __restrict__ src, int ss,
-                                           const float* __restrict__ ref, int sr,
-                                           float* __restrict__ dst,       int sd,
-                                           int w, int h, int rad) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void sharp_limit_spatial_kernel(const float* __restrict__ src, int ss,
+                                const float* __restrict__ ref, int sr,
+                                float* __restrict__ dst,       int sd,
+                                int w, int h, int rad) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
-    float rmin = 255.0f, rmax = 0.0f;
+    float r0   = ref[y * sr + x];
+    float rmin = r0;
+    float rmax = r0;
     for (int dy = -rad; dy <= rad; ++dy) {
         int yy = clamp_i(y + dy, 0, h - 1);
         for (int dx = -rad; dx <= rad; ++dx) {
@@ -181,6 +209,7 @@ __global__ void source_match_refine_kernel(const float* __restrict__ orig, int s
     }
 
     auto clamp_fy = [&](int yy) {
+        if (h <= 1) return 0;
         int max_y = ((h - 1 - parity) >= 0) ? (parity + ((h - 1 - parity) & ~1)) : parity;
         if (yy < parity) return parity;
         if (yy > max_y)  return max_y;
@@ -397,15 +426,6 @@ void launch_svthin(const GpuPlane& lossed1, const GpuPlane& resharp,
     hipLaunchKernelGGL(svthin_apply_kernel, grid, block, 0, stream,
                        resharp.ptr, resharp.stride, tmp.ptr, tmp.stride,
                        dst.ptr, dst.stride, dst.width, dst.height);
-}
-
-void launch_add_diff(const GpuPlane& base, const GpuPlane& diff,
-                     GpuPlane& dst, hipStream_t stream) {
-    dim3 block(32, 8);
-    dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
-    hipLaunchKernelGGL(add_diff_kernel, grid, block, 0, stream,
-                       base.ptr, base.stride, diff.ptr, diff.stride,
-                       dst.ptr, dst.stride, dst.width, dst.height, 1.0f);
 }
 
 void launch_sub_diff(const GpuPlane& a, const GpuPlane& b,

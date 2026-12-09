@@ -9,19 +9,16 @@ __device__ __forceinline__ int clamp_i(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-__device__ __forceinline__ float ld_c(const float* __restrict__ p, int s, int w, int h, int x, int y) {
-    return p[clamp_i(y, 0, h - 1) * s + clamp_i(x, 0, w - 1)];
-}
-
 // ============================================================================
 // 1. Binomial Temporal Smooth (TR0 = 1: [1,2,1]/4, TR0 = 2: [1,4,6,4,1]/16)
 //    Includes soft scene-change / large-diff protection matching TemporalSoften(..., 28, 2)
 // ============================================================================
-__global__ void binomial_tr0_1_kernel(const float* __restrict__ fm1, int sm1,
-                                      const float* __restrict__ f0,  int s0,
-                                      const float* __restrict__ fp1, int sp1,
-                                      float* __restrict__ dst, int ds,
-                                      int w, int h, float scene_thresh) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void binomial_tr0_1_kernel(const float* __restrict__ fm1, int sm1,
+                           const float* __restrict__ f0,  int s0,
+                           const float* __restrict__ fp1, int sp1,
+                           float* __restrict__ dst, int ds,
+                           int w, int h, float scene_thresh) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -38,13 +35,14 @@ __global__ void binomial_tr0_1_kernel(const float* __restrict__ fm1, int sm1,
     dst[y * ds + x] = num / den;
 }
 
-__global__ void binomial_tr0_2_kernel(const float* __restrict__ fm2, int sm2,
-                                      const float* __restrict__ fm1, int sm1,
-                                      const float* __restrict__ f0,  int s0,
-                                      const float* __restrict__ fp1, int sp1,
-                                      const float* __restrict__ fp2, int sp2,
-                                      float* __restrict__ dst, int ds,
-                                      int w, int h, float scene_thresh) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void binomial_tr0_2_kernel(const float* __restrict__ fm2, int sm2,
+                           const float* __restrict__ fm1, int sm1,
+                           const float* __restrict__ f0,  int s0,
+                           const float* __restrict__ fp1, int sp1,
+                           const float* __restrict__ fp2, int sp2,
+                           float* __restrict__ dst, int ds,
+                           int w, int h, float scene_thresh) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -55,11 +53,12 @@ __global__ void binomial_tr0_2_kernel(const float* __restrict__ fm2, int sm2,
     float vp1 = fp1[y * sp1 + x];
     float vp2 = fp2[y * sp2 + x];
 
-    float th = scene_thresh * 4.0f;
-    float wm2 = (fabsf(vm2 - v0) <= th) ? 1.0f : 0.0f;
+    float th  = scene_thresh * 4.0f;
     float wm1 = (fabsf(vm1 - v0) <= th) ? 4.0f : 0.0f;
     float wp1 = (fabsf(vp1 - v0) <= th) ? 4.0f : 0.0f;
-    float wp2 = (fabsf(vp2 - v0) <= th) ? 1.0f : 0.0f;
+    // Gate ±2 taps on ±1 so pre-cut frames cannot leak across a scene cut
+    float wm2 = (wm1 > 0.0f && fabsf(vm2 - v0) <= th) ? 1.0f : 0.0f;
+    float wp2 = (wp1 > 0.0f && fabsf(vp2 - v0) <= th) ? 1.0f : 0.0f;
 
     float num = wm2 * vm2 + wm1 * vm1 + 6.0f * v0 + wp1 * vp1 + wp2 * vp2;
     float den = wm2 + wm1 + 6.0f + wp1 + wp2;
@@ -67,25 +66,22 @@ __global__ void binomial_tr0_2_kernel(const float* __restrict__ fm2, int sm2,
 }
 
 // ============================================================================
-// 2. QTGMC_KeepOnlyBobShimmerFixes (Exact Rep=1..7 vertical morphology)
+// 2. QTGMC_KeepOnlyBobShimmerFixes (Exact Rep=1..7 & ed*10+od vertical morphology)
 //    Fused into minimal passes:
-//      Pass A: diff = ref - input; vertical erosion (1..3 px) on +diff & -diff simultaneously
-//      Pass B: optional deflate/inflate (QTGMC_deflate/inflate using RemoveGrain(20) 3x3 mean)
-//              + optional 3x3 median (RemoveGrain(4) for ed==2,5)
-//      Pass C: vertical dilation (1..3 px) + exact QTGMC restore LUT + add back to input
+//      Pass A: diff = ref - input; vertical erosion (+ fused LDS deflate/inflate when do_xflate!)
+//      Pass B: optional 3x3 median (RemoveGrain(4) for ed==2,5)
+//      Pass C: vertical dilation (+ optional od over-dilation) + restore LUT + add back
 // ============================================================================
-__global__ void shimmer_erode_kernel(const float* __restrict__ input, int si,
-                                     const float* __restrict__ ref,   int sr,
-                                     float* __restrict__ choke1_out,  int sc1,
-                                     float* __restrict__ choke2_out,  int sc2,
-                                     int w, int h, int erode_r) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void shimmer_erode_kernel(const float* __restrict__ input, int si,
+                          const float* __restrict__ ref,   int sr,
+                          float* __restrict__ choke1_out,  int sc1,
+                          float* __restrict__ choke2_out,  int sc2,
+                          int w, int h, int erode_r) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
-    // diff = ref - input (centered at 0.0 instead of 128.0 for float precision!)
-    // choke1 erodes positive diff (vertical min over [-erode_r, +erode_r])
-    // choke2 erodes negative diff (vertical max over [-erode_r, +erode_r])
     float vmin =  1e30f;
     float vmax = -1e30f;
     for (int dy = -erode_r; dy <= erode_r; ++dy) {
@@ -98,10 +94,66 @@ __global__ void shimmer_erode_kernel(const float* __restrict__ input, int si,
     choke2_out[y * sc2 + x] = vmax;
 }
 
-// Single-plane QTGMC_deflate (mode=0), QTGMC_inflate (mode=1), or 3x3 median RemoveGrain(4) (mode=2)
-__global__ void shimmer_morph_single_kernel(const float* __restrict__ in,  int si,
-                                            float* __restrict__ out,       int so,
-                                            int w, int h, int mode) {
+// Fused vertical erosion + 3x3 QTGMC_deflate (choke1) & QTGMC_inflate (choke2) in LDS.
+// Eliminates 4 kernel launches + 2 full-frame copies per plane on default Rep0=4 / Rep2=4!
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void shimmer_erode_xflate_kernel(const float* __restrict__ input, int si,
+                                 const float* __restrict__ ref,   int sr,
+                                 float* __restrict__ choke1_out,  int sc1,
+                                 float* __restrict__ choke2_out,  int sc2,
+                                 int w, int h, int erode_r) {
+    __shared__ float s_c1[10][34];
+    __shared__ float s_c2[10][34];
+
+    const int tx  = threadIdx.x;
+    const int ty  = threadIdx.y;
+    const int tid = ty * 32 + tx;
+    const int bx0 = blockIdx.x * 32;
+    const int by0 = blockIdx.y * 8;
+
+    for (int idx = tid; idx < 340; idx += 256) {
+        int ly = idx / 34;
+        int lx = idx - ly * 34;
+        int gx = clamp_i(bx0 + lx - 1, 0, w - 1);
+        int gy = clamp_i(by0 + ly - 1, 0, h - 1);
+
+        float vmin =  1e30f;
+        float vmax = -1e30f;
+        for (int dy = -erode_r; dy <= erode_r; ++dy) {
+            int yy = clamp_i(gy + dy, 0, h - 1);
+            float d = ref[yy * sr + gx] - input[yy * si + gx];
+            vmin = fminf(vmin, d);
+            vmax = fmaxf(vmax, d);
+        }
+        s_c1[ly][lx] = vmin;
+        s_c2[ly][lx] = vmax;
+    }
+    __syncthreads();
+
+    int x = bx0 + tx;
+    int y = by0 + ty;
+    if (x >= w || y >= h) return;
+
+    float sum1 = 0.0f;
+    float sum2 = 0.0f;
+    #pragma unroll
+    for (int dy = 0; dy < 3; ++dy) {
+        #pragma unroll
+        for (int dx = 0; dx < 3; ++dx) {
+            sum1 += s_c1[ty + dy][tx + dx];
+            sum2 += s_c2[ty + dy][tx + dx];
+        }
+    }
+    choke1_out[y * sc1 + x] = fminf(s_c1[ty + 1][tx + 1], sum1 * (1.0f / 9.0f));
+    choke2_out[y * sc2 + x] = fmaxf(s_c2[ty + 1][tx + 1], sum2 * (1.0f / 9.0f));
+}
+
+// Single-plane QTGMC_deflate (mode=0), QTGMC_inflate (mode=1), 3x3 median RG4 (mode=2),
+// 3x3 max expand (mode=3), or 3x3 min inpand (mode=4)
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void shimmer_morph_single_kernel(const float* __restrict__ in,  int si,
+                                 float* __restrict__ out,       int so,
+                                 int w, int h, int mode) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -120,7 +172,7 @@ __global__ void shimmer_morph_single_kernel(const float* __restrict__ in,  int s
         float c = in[y * si + x];
         float mean = sum * (1.0f / 9.0f);
         out[y * so + x] = (mode == 0) ? fminf(c, mean) : fmaxf(c, mean);
-    } else {
+    } else if (mode == 2) {
         float a[9];
         int k = 0;
         #pragma unroll
@@ -144,15 +196,46 @@ __global__ void shimmer_morph_single_kernel(const float* __restrict__ in,  int s
         sw(a[4], a[7]); sw(a[4], a[2]); sw(a[6], a[4]);
         sw(a[4], a[2]);
         out[y * so + x] = a[4];
+    } else {
+        float acc = (mode == 3) ? -1e30f : 1e30f;
+        #pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+            int yy = clamp_i(y + dy, 0, h - 1);
+            #pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                int xx = clamp_i(x + dx, 0, w - 1);
+                float v = in[yy * si + xx];
+                acc = (mode == 3) ? fmaxf(acc, v) : fminf(acc, v);
+            }
+        }
+        out[y * so + x] = acc;
     }
 }
 
-__global__ void shimmer_dilate_restore_kernel(const float* __restrict__ input,  int si,
-                                              const float* __restrict__ ref,    int sr,
-                                              const float* __restrict__ choke1, int sc1,
-                                              const float* __restrict__ choke2, int sc2,
-                                              float* __restrict__ dst,          int sd,
-                                              int w, int h, int dilate_r) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void shimmer_vdilate_only_kernel(const float* __restrict__ in, int si,
+                                 float* __restrict__ out,      int so,
+                                 int w, int h, int dilate_r, bool is_max) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+
+    float acc = is_max ? -1e30f : 1e30f;
+    for (int dy = -dilate_r; dy <= dilate_r; ++dy) {
+        int yy = clamp_i(y + dy, 0, h - 1);
+        float v = in[yy * si + x];
+        acc = is_max ? fmaxf(acc, v) : fminf(acc, v);
+    }
+    out[y * so + x] = acc;
+}
+
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void shimmer_dilate_restore_kernel(const float* __restrict__ input,  int si,
+                                   const float* __restrict__ ref,    int sr,
+                                   const float* __restrict__ choke1, int sc1,
+                                   const float* __restrict__ choke2, int sc2,
+                                   float* __restrict__ dst,          int sd,
+                                   int w, int h, int dilate_r, float deadzone) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -168,14 +251,11 @@ __global__ void shimmer_dilate_restore_kernel(const float* __restrict__ input,  
     float in_v = input[y * si + x];
     float diff = ref[y * sr + x] - in_v;
 
-    // Exact QTGMC restore LUT (centered at 0.0 instead of 128.0):
-    //   if diff >= +1: restore = max(0, c1)
-    //   if diff <= -1: restore = min(0, c2)
-    //   else:          restore = diff
+    // Exact QTGMC restore LUT (bit-depth scaled deadzone = 255 / max_val):
     float restore = diff;
-    if (diff >= 1.0f) {
+    if (diff >= deadzone) {
         restore = fmaxf(0.0f, c1);
-    } else if (diff <= -1.0f) {
+    } else if (diff <= -deadzone) {
         restore = fminf(0.0f, c2);
     }
 
@@ -188,32 +268,31 @@ __global__ void shimmer_dilate_restore_kernel(const float* __restrict__ input,  
 // ============================================================================
 __device__ __forceinline__ float apply_dither_luma_rebuild(float x, float s0, float c) {
     float k = (s0 - 1.0f) * c;
-    if (fabsf(k) < 1e-6f) return fminf(fmaxf(x, 0.0f), 255.0f);
+    if (c <= 1e-6f || fabsf(k) < 1e-6f) return fminf(fmaxf(x, 0.0f), 255.0f);
     float t = fminf(fmaxf(x * (1.0f / 255.0f), 0.0f), 1.0f);
     float cp1 = 1.0f + c;
     float y = k * (cp1 - (cp1 * c) / (t + c)) + t * (1.0f - k);
     return fminf(fmaxf(y * 255.0f, 0.0f), 255.0f);
 }
 
-__global__ void luma_rebuild_only_kernel(const float* __restrict__ src, int ss,
-                                         float* __restrict__ dst, int sd,
-                                         int w, int h, float s0, float c) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void luma_rebuild_only_kernel(const float* __restrict__ src, int ss,
+                              float* __restrict__ dst, int sd,
+                              int w, int h, float s0, float c) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
     dst[y * sd + x] = apply_dither_luma_rebuild(src[y * ss + x], s0, c);
 }
 
-__global__ void srch_pp_blur_h_kernel(const float* __restrict__ src, int ss,
-                                      float* __restrict__ tmp, int st,
-                                      int w, int h, int pp_mode) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void srch_pp_blur_h_kernel(const float* __restrict__ src, int ss,
+                           float* __restrict__ tmp, int st,
+                           int w, int h, int pp_mode) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
-    // RemoveGrain(12) + GaussResize(p=2) combined separable approximation:
-    // For pp_mode==1: wider 5-tap blur simulating 1/2 bilinear + RG12 + 2x bilinear
-    // For pp_mode>=2: Gaussian sigma~1.35 (5-tap weights [0.06136, 0.24477, 0.38774, 0.24477, 0.06136])
     const float* row = src + y * ss;
     auto rx = [&](int dx) { return row[clamp_i(x + dx, 0, w - 1)]; };
 
@@ -227,13 +306,14 @@ __global__ void srch_pp_blur_h_kernel(const float* __restrict__ src, int ss,
     tmp[y * st + x] = v;
 }
 
-__global__ void srch_pp_blur_v_blend_kernel(const float* __restrict__ tmp,     int st,
-                                            const float* __restrict__ repair0, int sr,
-                                            const float* __restrict__ bobbed,  int sb,
-                                            float* __restrict__ dst,           int sd,
-                                            int w, int h, int pp_mode,
-                                            float luma_str, float luma_amp,
-                                            bool apply_luma_rebuild) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void srch_pp_blur_v_blend_kernel(const float* __restrict__ tmp,     int st,
+                                 const float* __restrict__ repair0, int sr,
+                                 const float* __restrict__ bobbed,  int sb,
+                                 float* __restrict__ dst,           int sd,
+                                 int w, int h, int pp_mode,
+                                 float luma_str, float luma_amp,
+                                 bool apply_luma_rebuild) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -350,17 +430,15 @@ void launch_binomial_temporal_smooth(const GpuPlane* const* frames, int tr0,
 
 void launch_keep_only_bob_shimmer_fixes(const GpuPlane& input, const GpuPlane& ref,
                                         GpuPlane& dst, GpuPlane& tmp1, GpuPlane& tmp2,
-                                        int rep, hipStream_t stream) {
+                                        int rep, hipStream_t stream, float deadzone) {
     if (rep <= 0) {
         launch_copy_plane(input, dst, stream);
         return;
     }
 
     int ed = (rep < 10) ? rep : (rep / 10);
-    // Exact QTGMC vertical erosion/dilation radii for ed = 0..7
-    // (QTGMC.avsi lines 1134-1142):
-    //   erode_r  = 1 + (ed > 2) + (ed > 5)
-    //   dilate_r = 1 + (ed > 1) + (ed > 4)
+    int od = (rep < 10) ? 0   : (rep % 10);
+    // Exact QTGMC vertical erosion/dilation radii for ed = 0..7 (QTGMC.avsi lines 1134-1142):
     int erode_r  = 1 + (ed > 2 ? 1 : 0) + (ed > 5 ? 1 : 0);
     int dilate_r = 1 + (ed > 1 ? 1 : 0) + (ed > 4 ? 1 : 0);
     bool do_xflate = (ed % 3 != 0);
@@ -369,23 +447,20 @@ void launch_keep_only_bob_shimmer_fixes(const GpuPlane& input, const GpuPlane& r
     dim3 block(32, 8);
     dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
 
-    // Pass 1: Erode positive & negative differences simultaneously into tmp1 & tmp2
-    hipLaunchKernelGGL(shimmer_erode_kernel, grid, block, 0, stream,
-                       input.ptr, input.stride, ref.ptr, ref.stride,
-                       tmp1.ptr, tmp1.stride, tmp2.ptr, tmp2.stride,
-                       dst.width, dst.height, erode_r);
-
-    // Pass 2 (optional): QTGMC_deflate on tmp1, QTGMC_inflate on tmp2 using dst safely as ping-pong
+    // Pass 1: Erode positive & negative diffs (fused with 3x3 deflate/inflate in LDS when do_xflate!)
     if (do_xflate) {
-        hipLaunchKernelGGL(shimmer_morph_single_kernel, grid, block, 0, stream,
-                           tmp1.ptr, tmp1.stride, dst.ptr, dst.stride, dst.width, dst.height, 0);
-        launch_copy_plane(dst, tmp1, stream);
-
-        hipLaunchKernelGGL(shimmer_morph_single_kernel, grid, block, 0, stream,
-                           tmp2.ptr, tmp2.stride, dst.ptr, dst.stride, dst.width, dst.height, 1);
-        launch_copy_plane(dst, tmp2, stream);
+        hipLaunchKernelGGL(shimmer_erode_xflate_kernel, grid, block, 0, stream,
+                           input.ptr, input.stride, ref.ptr, ref.stride,
+                           tmp1.ptr, tmp1.stride, tmp2.ptr, tmp2.stride,
+                           dst.width, dst.height, erode_r);
+    } else {
+        hipLaunchKernelGGL(shimmer_erode_kernel, grid, block, 0, stream,
+                           input.ptr, input.stride, ref.ptr, ref.stride,
+                           tmp1.ptr, tmp1.stride, tmp2.ptr, tmp2.stride,
+                           dst.width, dst.height, erode_r);
     }
 
+    // Pass 2 (optional): 3x3 median RemoveGrain(4) for ed == 2 or 5
     if (do_median) {
         hipLaunchKernelGGL(shimmer_morph_single_kernel, grid, block, 0, stream,
                            tmp1.ptr, tmp1.stride, dst.ptr, dst.stride, dst.width, dst.height, 2);
@@ -396,11 +471,52 @@ void launch_keep_only_bob_shimmer_fixes(const GpuPlane& input, const GpuPlane& r
         launch_copy_plane(dst, tmp2, stream);
     }
 
-    // Pass 3: Vertical dilation + exact QTGMC restore LUT + add back to input
-    hipLaunchKernelGGL(shimmer_dilate_restore_kernel, grid, block, 0, stream,
-                       input.ptr, input.stride, ref.ptr, ref.stride,
-                       tmp1.ptr, tmp1.stride, tmp2.ptr, tmp2.stride,
-                       dst.ptr, dst.stride, dst.width, dst.height, dilate_r);
+    // Pass 3: Vertical dilation (+ optional od over-dilation per QTGMC.avsi lines 1145-1162) + restore
+    if (od > 0) {
+        // First apply vertical dilation in-place via dst scratch, then od over-dilation
+        hipLaunchKernelGGL(shimmer_vdilate_only_kernel, grid, block, 0, stream,
+                           tmp1.ptr, tmp1.stride, dst.ptr, dst.stride, dst.width, dst.height, dilate_r, true);
+        if (od == 1) {
+            hipLaunchKernelGGL(shimmer_morph_single_kernel, grid, block, 0, stream,
+                               dst.ptr, dst.stride, tmp1.ptr, tmp1.stride, dst.width, dst.height, 1);
+        } else if (od == 2) {
+            hipLaunchKernelGGL(shimmer_morph_single_kernel, grid, block, 0, stream,
+                               dst.ptr, dst.stride, tmp1.ptr, tmp1.stride, dst.width, dst.height, 1);
+            hipLaunchKernelGGL(shimmer_morph_single_kernel, grid, block, 0, stream,
+                               tmp1.ptr, tmp1.stride, dst.ptr, dst.stride, dst.width, dst.height, 1);
+            launch_copy_plane(dst, tmp1, stream);
+        } else {
+            hipLaunchKernelGGL(shimmer_morph_single_kernel, grid, block, 0, stream,
+                               dst.ptr, dst.stride, tmp1.ptr, tmp1.stride, dst.width, dst.height, 3);
+        }
+
+        hipLaunchKernelGGL(shimmer_vdilate_only_kernel, grid, block, 0, stream,
+                           tmp2.ptr, tmp2.stride, dst.ptr, dst.stride, dst.width, dst.height, dilate_r, false);
+        if (od == 1) {
+            hipLaunchKernelGGL(shimmer_morph_single_kernel, grid, block, 0, stream,
+                               dst.ptr, dst.stride, tmp2.ptr, tmp2.stride, dst.width, dst.height, 0);
+        } else if (od == 2) {
+            hipLaunchKernelGGL(shimmer_morph_single_kernel, grid, block, 0, stream,
+                               dst.ptr, dst.stride, tmp2.ptr, tmp2.stride, dst.width, dst.height, 0);
+            hipLaunchKernelGGL(shimmer_morph_single_kernel, grid, block, 0, stream,
+                               tmp2.ptr, tmp2.stride, dst.ptr, dst.stride, dst.width, dst.height, 0);
+            launch_copy_plane(dst, tmp2, stream);
+        } else {
+            hipLaunchKernelGGL(shimmer_morph_single_kernel, grid, block, 0, stream,
+                               dst.ptr, dst.stride, tmp2.ptr, tmp2.stride, dst.width, dst.height, 4);
+        }
+
+        // Restore with dilate_r = 0 (already dilated above)
+        hipLaunchKernelGGL(shimmer_dilate_restore_kernel, grid, block, 0, stream,
+                           input.ptr, input.stride, ref.ptr, ref.stride,
+                           tmp1.ptr, tmp1.stride, tmp2.ptr, tmp2.stride,
+                           dst.ptr, dst.stride, dst.width, dst.height, 0, deadzone);
+    } else {
+        hipLaunchKernelGGL(shimmer_dilate_restore_kernel, grid, block, 0, stream,
+                           input.ptr, input.stride, ref.ptr, ref.stride,
+                           tmp1.ptr, tmp1.stride, tmp2.ptr, tmp2.stride,
+                           dst.ptr, dst.stride, dst.width, dst.height, dilate_r, deadzone);
+    }
 }
 
 void launch_srch_clip_pp(const GpuPlane& repair0, const GpuPlane& bobbed,

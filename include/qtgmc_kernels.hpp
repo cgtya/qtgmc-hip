@@ -49,10 +49,11 @@ void launch_nnedi3(const GpuPlane& src_interlaced, GpuPlane& dst,
 void launch_binomial_temporal_smooth(const GpuPlane* const* frames, int tr0,
                                      GpuPlane& dst, float scene_thresh, hipStream_t stream);
 
-// QTGMC_KeepOnlyBobShimmerFixes (Rep=1..7, vertical morphology + deflate/inflate + restore)
+// QTGMC_KeepOnlyBobShimmerFixes (Rep=1..7 or ed*10+od, vertical morphology + deflate/inflate + restore)
 void launch_keep_only_bob_shimmer_fixes(const GpuPlane& input, const GpuPlane& ref,
                                         GpuPlane& dst, GpuPlane& tmp1, GpuPlane& tmp2,
-                                        int rep, hipStream_t stream);
+                                        int rep, hipStream_t stream,
+                                        float deadzone = 1.0f);
 
 // SrchClipPP (0, 1, 2, 3) + fused DitherLumaRebuild (Str/Amp dark-scene boost on luma)
 void launch_srch_clip_pp(const GpuPlane& repair0, const GpuPlane& bobbed,
@@ -150,10 +151,7 @@ void launch_source_match_refine(const GpuPlane& src_orig, const GpuPlane& base,
 void launch_svthin(const GpuPlane& lossed1, const GpuPlane& resharp,
                    GpuPlane& dst, GpuPlane& tmp, float sv_thin, hipStream_t stream);
 
-// SourceMatch Stage 2/3: add back smoothed difference
-void launch_add_diff(const GpuPlane& base, const GpuPlane& diff,
-                     GpuPlane& dst, hipStream_t stream);
-
+// Signed difference: dst = a - b (unclamped, centered at 0.0 for noise extraction)
 void launch_sub_diff(const GpuPlane& a, const GpuPlane& b,
                      GpuPlane& dst, hipStream_t stream);
 
@@ -169,13 +167,14 @@ void launch_copy_plane(const GpuPlane& src, GpuPlane& dst, hipStream_t stream);
 void launch_mcompensate(const GpuPlane& curr_fallback, const GpuPlane& ref,
                         const MotionField& mv, int th_scd2,
                         float chroma_scale_x, float chroma_scale_y,
-                        GpuPlane& dst, hipStream_t stream);
+                        GpuPlane& dst, hipStream_t stream,
+                        bool clamp_output = true);
 
 // Fused LDS 16x16xT 3D-FFT / DFTTest denoiser (T = 1, 3, or 5 frames in temporal stack;
 // frames[0] is ALWAYS the center frame, followed by [+1, -1] or [+1, +2, -2, -1])
 void launch_denoise_fft3d(const GpuPlane* const* frames, int num_frames,
                           float sigma, bool dfttest_mode,
-                          GpuPlane& dst, GpuPlane& w_acc, hipStream_t stream);
+                          GpuPlane& dst, hipStream_t stream);
 
 // GPU 3D Non-Local Means denoiser (KNLMeansCL equivalent)
 void launch_denoise_nlmeans(const GpuPlane* const* frames, int num_frames,

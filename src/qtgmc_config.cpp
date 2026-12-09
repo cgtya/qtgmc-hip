@@ -187,6 +187,16 @@ void QTGMCParams::resolve() {
     if (rep0 < 0) rep0 = (tr0 < 1) ? 0 : T_Rep0[p];
     if (rep1 < 0) rep1 = T_Rep1[p];
     if (rep2 < 0) rep2 = T_Rep2[p];
+    auto clamp_rep = [](int r) -> int {
+        if (r <= 0) return 0;
+        if (r < 10) return std::min(r, 7);
+        int ed = std::clamp(r / 10, 0, 7);
+        int od = std::clamp(r % 10, 0, 3);
+        return ed * 10 + od;
+    };
+    rep0 = clamp_rep(rep0);
+    rep1 = clamp_rep(rep1);
+    rep2 = clamp_rep(rep2);
 
     if (!edi_mode_override) {
         if (p == 10) {
@@ -221,10 +231,29 @@ void QTGMCParams::resolve() {
     if (smode == 0) sbb = 0;
 
     if (srch_clip_pp < 0) srch_clip_pp = T_PP[p];
+    srch_clip_pp = std::clamp(srch_clip_pp, 0, 3);
     if (subpel < 0)       subpel       = T_SPel[p];
+    if (subpel != 1 && subpel != 2 && subpel != 4) {
+        throw std::invalid_argument("QTGMC: --subpel must be 1, 2, or 4");
+    }
     if (block_size < 0)   block_size   = T_BS[p];
+    if (block_size != 8 && block_size != 16 && block_size != 32) {
+        throw std::invalid_argument("QTGMC: --block-size must be 8, 16, or 32");
+    }
     if (overlap < 0)      overlap      = (p <= 6) ? (block_size / 2) : (block_size / 4);
+    if (overlap < 0 || overlap > block_size / 2) {
+        throw std::invalid_argument("QTGMC: overlap must be in [0, block_size / 2]");
+    }
     if (search_param < 0) search_param = T_SPrm[p];
+    if (search_param < 1) search_param = 1;
+    if (!(luma_amp > 0.0f) || !std::isfinite(luma_amp)) {
+        throw std::invalid_argument("QTGMC: --luma-amp must be finite and > 0");
+    }
+    if (!std::isfinite(luma_str)) {
+        throw std::invalid_argument("QTGMC: --luma-str must be finite");
+    }
+    source_match = std::clamp(source_match, 0, 3);
+    lossless     = std::clamp(lossless, 0, 2);
 
     if (!chroma_motion_override) chroma_motion = T_CM[p];
     if (!precise_override)       precise       = T_Prc[p];
@@ -280,14 +309,16 @@ void QTGMCParams::resolve() {
         }
     }
 
-    // Clamp max_tr to [1..3] (supported MV radius)
-    int needed_sl    = temporal_sl ? slrad : 0;
+    // Clamp max_tr to [1..3] (supported MV radius); SLRad > 1 uses bComp3/fComp3 per QTGMC.avsi
+    int needed_sl    = temporal_sl ? ((slrad > 1) ? 3 : 1) : 0;
     int needed_noise = (noise_process > 0 && denoise_mc) ? noise_tr : 0;
     int needed_stab  = stabilize_noise ? 1 : 0;
     max_tr = std::max({1, tr1, tr2, needed_sl, needed_noise, needed_stab});
     if (max_tr > 3) max_tr = 3;
 
-    if (fps_divisor < 1) fps_divisor = 1;
+    if (fps_divisor < 1) {
+        throw std::invalid_argument("QTGMC: --fps-divisor must be >= 1");
+    }
 }
 
 std::string QTGMCParams::summary() const {

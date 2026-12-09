@@ -120,8 +120,16 @@ struct VideoFormat {
         }
     }
 
-    int plane_width(int p) const { return p == 0 ? width : (width >> chroma_shift_x()); }
-    int plane_height(int p) const { return p == 0 ? height : (height >> chroma_shift_y()); }
+    int plane_width(int p) const {
+        if (p == 0) return width;
+        int s = chroma_shift_x();
+        return (width + (1 << s) - 1) >> s;
+    }
+    int plane_height(int p) const {
+        if (p == 0) return height;
+        int s = chroma_shift_y();
+        return (height + (1 << s) - 1) >> s;
+    }
 };
 
 struct QTGMCParams {

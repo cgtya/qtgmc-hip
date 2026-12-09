@@ -163,7 +163,6 @@ QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, 
     }
 
     if (use_noise) {
-        dn_wacc_.alloc(proc_fmt_);
         dn_out_.alloc(proc_fmt_);
         if (params_.denoise_mc && params_.noise_tr > 0) {
             int n_mc = params_.noise_tr * 2;
@@ -242,7 +241,6 @@ QtgmcPipeline::~QtgmcPipeline() {
         branch_f_vec_16_[r].free();
     }
 
-    dn_wacc_.free();
     dn_out_.free();
     for (int i = 0; i < 4; ++i) dn_mc_frames_[i].free();
 
@@ -496,7 +494,7 @@ void QtgmcPipeline::run_field_denoise(int64_t field_idx, int64_t total_fields, b
         } else {
             bool is_dfttest = (params_.denoiser == Denoiser::DFTTest);
             kernels::launch_denoise_fft3d(stack, n_frames, params_.sigma, is_dfttest,
-                                          denoised_dst, dn_wacc_.planes[p], compute_stream_);
+                                          denoised_dst, compute_stream_);
         }
 
         // Extract raw noise = orig_edi - denoised (centered at 0.0)
@@ -584,10 +582,11 @@ void QtgmcPipeline::run_stage_b(int64_t field_idx, int64_t max_valid_field) {
 
             bool do_rep0 = (params_.rep0 > 0) && (p == 0 || (params_.rep_chroma && params_.chroma_motion));
             if (do_rep0) {
+                float dz = 255.0f / static_cast<float>(fmt_.max_val());
                 kernels::launch_keep_only_bob_shimmer_fixes(scratch_a_.planes[p], slot.bobbed.planes[p],
                                                             scratch_b_.planes[p],
                                                             scratch_c_.planes[p], scratch_d_.planes[p],
-                                                            params_.rep0, compute_stream_);
+                                                            params_.rep0, compute_stream_, dz);
             } else {
                 kernels::launch_copy_plane(scratch_a_.planes[p], scratch_b_.planes[p], compute_stream_);
             }
@@ -683,10 +682,11 @@ void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fie
 
         // Rep1 -> scratch_b_
         if (params_.rep1 > 0 && (p == 0 || params_.rep_chroma)) {
+            float dz = 255.0f / static_cast<float>(fmt_.max_val());
             kernels::launch_keep_only_bob_shimmer_fixes(scratch_a_.planes[p], curr_edi.planes[p],
                                                         scratch_b_.planes[p],
                                                         scratch_c_.planes[p], scratch_d_.planes[p],
-                                                        params_.rep1, compute_stream_);
+                                                        params_.rep1, compute_stream_, dz);
         } else {
             kernels::launch_copy_plane(scratch_a_.planes[p], scratch_b_.planes[p], compute_stream_);
         }
@@ -1012,7 +1012,7 @@ void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
                 float csy = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_y()));
                 kernels::launch_mcompensate(slot.noise_raw.planes[p], prev_slot.noise_raw.planes[p],
                                             slot.b_vec[0], params_.th_scd2, csx, csy,
-                                            scratch_a_.planes[p], compute_stream_);
+                                            scratch_a_.planes[p], compute_stream_, false);
                 kernels::launch_stabilize_noise(slot.noise_raw.planes[p], scratch_a_.planes[p],
                                                 slot.noise_final.planes[p], compute_stream_);
             }
@@ -1091,10 +1091,11 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
 
                 // 2. Rep2: KeepOnlyBobShimmerFixes vs edi -> scratch_b_
                 if (params_.rep2 > 0 && (p == 0 || params_.rep_chroma)) {
+                    float dz = 255.0f / static_cast<float>(fmt_.max_val());
                     kernels::launch_keep_only_bob_shimmer_fixes(scratch_a_.planes[p], curr_edi.planes[p],
                                                                 scratch_b_.planes[p],
                                                                 scratch_c_.planes[p], scratch_d_.planes[p],
-                                                                params_.rep2, compute_stream_);
+                                                                params_.rep2, compute_stream_, dz);
                 } else {
                     kernels::launch_copy_plane(scratch_a_.planes[p], scratch_b_.planes[p], compute_stream_);
                 }

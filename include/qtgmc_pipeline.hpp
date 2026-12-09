@@ -160,7 +160,6 @@ private:
     Nnedi3Workspace  nnedi3_ws_;
 
     // Optional Noise Processing scratch buffers (allocated only when noise_process > 0)
-    GpuFrame dn_wacc_;
     GpuFrame dn_out_;
     GpuFrame dn_mc_frames_[4]; // +1, -1, +2, -2 MC neighbors when denoise_mc == true
 
