@@ -36,11 +36,23 @@ double mean_f32(const float* buf, size_t n) {
 // Nnedi3Workspace
 // ============================================================================
 void Nnedi3Workspace::alloc(int width, int height) {
+    if (width <= 0 || height <= 0) {
+        throw std::invalid_argument("Nnedi3Workspace::alloc requires positive width and height");
+    }
     free();
-    capacity = static_cast<uint32_t>(width) * static_cast<uint32_t>((height + 1) / 2);
-    if (capacity == 0) capacity = 1;
-    HIP_CHECK(hipMalloc(&d_coords, static_cast<size_t>(capacity) * sizeof(uint32_t)));
-    HIP_CHECK(hipMalloc(&d_count, sizeof(uint32_t)));
+    uint64_t cap64 = static_cast<uint64_t>(width) * static_cast<uint64_t>((height + 1) / 2);
+    if (cap64 == 0) cap64 = 1;
+    if (cap64 > UINT32_MAX) {
+        throw std::overflow_error("Nnedi3Workspace capacity exceeds uint32_t");
+    }
+    capacity = static_cast<uint32_t>(cap64);
+    try {
+        HIP_CHECK(hipMalloc(&d_coords, static_cast<size_t>(capacity) * sizeof(uint32_t)));
+        HIP_CHECK(hipMalloc(&d_count, sizeof(uint32_t)));
+    } catch (...) {
+        free();
+        throw;
+    }
 }
 
 void Nnedi3Workspace::free() {
@@ -54,7 +66,6 @@ void Nnedi3Workspace::free() {
 // ============================================================================
 void Nnedi3GpuWeights::load(const std::string& path, int nsize_idx, int nns_idx, int qual_val,
                             int etype_val, int pscrn_val) {
-    free();
     if (nsize_idx < 0 || nsize_idx > 6) throw std::invalid_argument("NNEDI3 nsize out of range 0..6");
     if (nns_idx < 0 || nns_idx > 4)     throw std::invalid_argument("NNEDI3 nns out of range 0..4");
     if (etype_val < 0 || etype_val > 1) throw std::invalid_argument("NNEDI3 etype out of range 0..1");
@@ -65,12 +76,13 @@ void Nnedi3GpuWeights::load(const std::string& path, int nsize_idx, int nns_idx,
     if (!file.is_open()) {
         throw std::runtime_error("Cannot open NNEDI3 weights file: " + path);
     }
-    const size_t file_size = static_cast<size_t>(file.tellg());
-    if (file_size != EXPECTED_NNEDI3_BYTES) {
+    const std::streamoff raw_size = file.tellg();
+    if (raw_size < 0 || static_cast<size_t>(raw_size) != EXPECTED_NNEDI3_BYTES) {
         throw std::runtime_error("Invalid nnedi3_weights.bin size: got " +
-                                 std::to_string(file_size) + ", expected " +
+                                 std::to_string(raw_size) + ", expected " +
                                  std::to_string(EXPECTED_NNEDI3_BYTES));
     }
+    const size_t file_size = static_cast<size_t>(raw_size);
     file.seekg(0, std::ios::beg);
 
     std::vector<float> raw(EXPECTED_NNEDI3_FLOATS);
@@ -79,6 +91,7 @@ void Nnedi3GpuWeights::load(const std::string& path, int nsize_idx, int nns_idx,
         throw std::runtime_error("Failed to read NNEDI3 weights file: " + path);
     }
 
+    free();
     nsize       = nsize_idx;
     nns         = nns_idx;
     qual        = qual_val;
@@ -87,6 +100,8 @@ void Nnedi3GpuWeights::load(const std::string& path, int nsize_idx, int nns_idx,
     xdia        = XDIA_TABLE[nsize];
     ydia        = YDIA_TABLE[nsize];
     num_neurons = NNS_TABLE[nns];
+
+    try {
 
     // Exact nnedi3_weights.bin layout (verified against znedi3/znedi3/weights.cpp):
     //   [0 .. 252)                : Old prescreener (4*48 + 4 + 4*4 + 4 + 4*8 + 4 = 252)
@@ -229,6 +244,10 @@ void Nnedi3GpuWeights::load(const std::string& path, int nsize_idx, int nns_idx,
     }
 
     loaded = true;
+    } catch (...) {
+        free();
+        throw;
+    }
 }
 
 void Nnedi3GpuWeights::free() {

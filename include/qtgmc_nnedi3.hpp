@@ -19,7 +19,7 @@ struct Nnedi3Workspace {
 // Loaded NNEDI3 neural network weights resident in GPU VRAM.
 // Bit-accurate compatible with standard nnedi3_weights.bin (znedi3 / nnedi3cl / AviSynth NNEDI3).
 // Includes znedi3-style subtract_mean preprocessing, prescreener de-shuffling, and
-// transposed [k][2*nns] predictor weight layout (FP32 + packed __half2 for RDNA 4).
+// transposed [k][2*nns] FP32 predictor weight layout for coalesced Wave32/Warp32 loads.
 struct Nnedi3GpuWeights {
     bool loaded = false;
     int nsize   = 1; // 0..6: 8x6, 16x6, 32x6, 48x6, 8x4, 16x4, 32x4

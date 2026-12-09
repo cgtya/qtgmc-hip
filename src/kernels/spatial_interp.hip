@@ -11,6 +11,7 @@ __device__ __forceinline__ int clamp_i(int v, int lo, int hi) {
 
 // Clamp a field line index while preserving parity (parity = 0 even, 1 odd)
 __device__ __forceinline__ int clamp_field_y(int y, int parity, int h) {
+    if (h <= 1) return 0;
     int max_y = ((h - 1 - parity) >= 0) ? (parity + ((h - 1 - parity) & ~1)) : parity;
     if (y < parity) return parity;
     if (y > max_y)  return max_y;
@@ -115,7 +116,11 @@ void edi_directional_kernel(const float* __restrict__ src, int src_stride,
     }
     float v_lo = fminf(v_m1, v_p1);
     float v_hi = fmaxf(v_m1, v_p1);
-    int eff_max_angle = (max_angle > 5) ? 5 : max_angle;
+    int eff_max_angle = clamp_i(max_angle, 0, 5);
+    if (eff_max_angle == 0) {
+        dst[y * dst_stride + x] = vert_cubic;
+        return;
+    }
 
     // 2D Structure Tensor over 5x2 known-field neighborhood (ym1, yp1)
     // Distinguishes genuine 1D diagonal edges (anisotropy -> 1) from 2D textures/plaids (anisotropy -> 0)
@@ -199,31 +204,6 @@ void edi_directional_kernel(const float* __restrict__ src, int src_stride,
             }
         }
 
-#if QTGMC_IS_RDNA4
-        // RDNA 4 packed __half2 symmetric tap accumulation (evaluates +k and -k simultaneously!)
-        float cost = 2.0f * center_diff;
-
-        __half2 a1 = __halves2half2(
-            __float2half_rn(load_field_lin(src, src_stride, w, ym1, fx - 1.0f - dx)),
-            __float2half_rn(load_field_lin(src, src_stride, w, ym1, fx + 1.0f - dx)));
-        __half2 b1 = __halves2half2(
-            __float2half_rn(load_field_lin(src, src_stride, w, yp1, fx - 1.0f + dx)),
-            __float2half_rn(load_field_lin(src, src_stride, w, yp1, fx + 1.0f + dx)));
-        __half2 d1 = __habs2(__hsub2(a1, b1));
-
-        __half2 a2 = __halves2half2(
-            __float2half_rn(load_field_lin(src, src_stride, w, ym1, fx - 2.0f - dx)),
-            __float2half_rn(load_field_lin(src, src_stride, w, ym1, fx + 2.0f - dx)));
-        __half2 b2 = __halves2half2(
-            __float2half_rn(load_field_lin(src, src_stride, w, yp1, fx - 2.0f + dx)),
-            __float2half_rn(load_field_lin(src, src_stride, w, yp1, fx + 2.0f + dx)));
-        __half2 d2 = __habs2(__hsub2(a2, b2));
-
-        __half2 acc = __hfma2(__float2half2_rn(1.5f), d1, d2);
-        cost += __low2float(acc) + __high2float(acc);
-        cost += 2.0f * fabsf(dx) + 1.25f * fabsf(dx - tensor_dx);
-        return cost;
-#else
         float cost = 2.0f * center_diff;
         #pragma unroll
         for (int k = -2; k <= 2; ++k) {
@@ -236,7 +216,6 @@ void edi_directional_kernel(const float* __restrict__ src, int src_stride,
         // Gentle penalty for steep angles & deviation from tensor slope
         cost += 2.0f * fabsf(dx) + 1.25f * fabsf(dx - tensor_dx);
         return cost;
-#endif
     };
 
     float best_dx   = 0.0f;
@@ -274,12 +253,12 @@ void edi_directional_kernel(const float* __restrict__ src, int src_stride,
         return;
     }
 
-    // Directional 4-tap Catmull-Rom along optimal edge angle (tightly bounded to pair)
+    // Directional 4-tap Catmull-Rom along optimal edge angle (scale horizontal offset by clamped dy)
     float fx = static_cast<float>(x);
-    float d_m3 = load_field_lin(src, src_stride, w, ym3, fx - 3.0f * best_dx);
-    float d_m1 = load_field_lin(src, src_stride, w, ym1, fx - best_dx);
-    float d_p1 = load_field_lin(src, src_stride, w, yp1, fx + best_dx);
-    float d_p3 = load_field_lin(src, src_stride, w, yp3, fx + 3.0f * best_dx);
+    float d_m3 = load_field_lin(src, src_stride, w, ym3, fx + static_cast<float>(ym3 - y) * best_dx);
+    float d_m1 = load_field_lin(src, src_stride, w, ym1, fx + static_cast<float>(ym1 - y) * best_dx);
+    float d_p1 = load_field_lin(src, src_stride, w, yp1, fx + static_cast<float>(yp1 - y) * best_dx);
+    float d_p3 = load_field_lin(src, src_stride, w, yp3, fx + static_cast<float>(yp3 - y) * best_dx);
 
     float dir_cubic = (-d_m3 + 9.0f * (d_m1 + d_p1) - d_p3) * 0.0625f;
     float d_lo = fminf(d_m1, d_p1);
@@ -309,14 +288,15 @@ void edi_directional_kernel(const float* __restrict__ src, int src_stride,
 //    Optional edeint (e.g. GPU NNEDI3 / EDI) replaces the 4-tap vertical spatial
 //    fallback on moving edges — matching cqtgmc.py's bwdif.Bwdif(edeint=spatial)!
 // ============================================================================
-__global__ void bwdif_kernel(const float* __restrict__ prev2, int sp2,
-                             const float* __restrict__ prev1, int sp1,
-                             const float* __restrict__ curr,  int sc,
-                             const float* __restrict__ next1, int sn1,
-                             const float* __restrict__ next2, int sn2,
-                             const float* __restrict__ edeint, int sedeint,
-                             float* __restrict__ dst, int dst_stride,
-                             int w, int h, int parity) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void bwdif_kernel(const float* __restrict__ prev2, int sp2,
+                  const float* __restrict__ prev1, int sp1,
+                  const float* __restrict__ curr,  int sc,
+                  const float* __restrict__ next1, int sn1,
+                  const float* __restrict__ next2, int sn2,
+                  const float* __restrict__ edeint, int sedeint,
+                  float* __restrict__ dst, int dst_stride,
+                  int w, int h, int parity) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -337,41 +317,47 @@ __global__ void bwdif_kernel(const float* __restrict__ prev2, int sp2,
     constexpr float coef_sp0 = 5077.0f / 8192.0f;
     constexpr float coef_sp1 = 981.0f  / 8192.0f;
 
-    auto ld = [&](const float* p, int s, int xx, int yy) {
-        return load_clamped(p, s, w, h, xx, yy);
+    const int opp_parity = parity ^ 1;
+    auto ld_same = [&](const float* p, int s, int xx, int yy) {
+        return p[clamp_field_y(yy, parity, h) * s + clamp_i(xx, 0, w - 1)];
+    };
+    auto ld_opp = [&](const float* p, int s, int xx, int yy) {
+        return p[clamp_field_y(yy, opp_parity, h) * s + clamp_i(xx, 0, w - 1)];
     };
 
-    float c = ld(curr, sc, x, y - 1);
-    float d = 0.5f * (ld(prev1, sp1, x, y) + ld(next1, sn1, x, y));
-    float e = ld(curr, sc, x, y + 1);
+    float c    = ld_same(curr, sc, x, y - 1);
+    float e    = ld_same(curr, sc, x, y + 1);
+    float p1_y = ld_opp(prev1, sp1, x, y);
+    float n1_y = ld_opp(next1, sn1, x, y);
+    float d    = 0.5f * (p1_y + n1_y);
 
-    float temporal_diff0 = fabsf(ld(prev1, sp1, x, y) - ld(next1, sn1, x, y));
-    float temporal_diff1 = 0.5f * (fabsf(ld(prev2, sp2, x, y - 1) - c) +
-                                   fabsf(ld(prev2, sp2, x, y + 1) - e));
-    float temporal_diff2 = 0.5f * (fabsf(ld(next2, sn2, x, y - 1) - c) +
-                                   fabsf(ld(next2, sn2, x, y + 1) - e));
+    float temporal_diff0 = fabsf(p1_y - n1_y);
+    float temporal_diff1 = 0.5f * (fabsf(ld_same(prev2, sp2, x, y - 1) - c) +
+                                   fabsf(ld_same(prev2, sp2, x, y + 1) - e));
+    float temporal_diff2 = 0.5f * (fabsf(ld_same(next2, sn2, x, y - 1) - c) +
+                                   fabsf(ld_same(next2, sn2, x, y + 1) - e));
     float diff = fmaxf(0.5f * temporal_diff0, fmaxf(temporal_diff1, temporal_diff2));
 
-    if (diff < 0.5f) {
+    if (diff < 1e-5f) {
         dst[y * dst_stride + x] = fminf(fmaxf(d, 0.0f), 255.0f);
         return;
     }
 
-    float b = 0.5f * (ld(prev1, sp1, x, y - 2) + ld(next1, sn1, x, y - 2));
-    float f = 0.5f * (ld(prev1, sp1, x, y + 2) + ld(next1, sn1, x, y + 2));
+    float b = 0.5f * (ld_opp(prev1, sp1, x, y - 2) + ld_opp(next1, sn1, x, y - 2));
+    float f = 0.5f * (ld_opp(prev1, sp1, x, y + 2) + ld_opp(next1, sn1, x, y + 2));
+
+    // Check if current temporal center exhibits combing relative to neighbors (all rows)
+    float dc_m   = fmaxf(fmaxf(d - e, d - c), fminf(b - c, f - e));
+    float dc_n   = fminf(fminf(d - e, d - c), fmaxf(b - c, f - e));
+    float diff_c = fmaxf(diff, fmaxf(dc_n, -dc_m));
 
     // Authentic BWDIF decision (FFmpeg vf_bwdif.c + vs-bwdif edeint extension):
     float inter;
     if (y >= 4 && y < h - 4) {
-        float a = ld(curr, sc, x, y - 3);
-        float g = ld(curr, sc, x, y + 3);
-        float h_m4 = 0.5f * (ld(prev1, sp1, x, y - 4) + ld(next1, sn1, x, y - 4));
-        float h_p4 = 0.5f * (ld(prev1, sp1, x, y + 4) + ld(next1, sn1, x, y + 4));
-
-        // Check if current temporal center exhibits combing relative to neighbors
-        float dc_m = fmaxf(fmaxf(d - e, d - c), fminf(b - c, f - e));
-        float dc_n = fminf(fminf(d - e, d - c), fmaxf(b - c, f - e));
-        float diff_c = fmaxf(diff, fmaxf(dc_n, -dc_m));
+        float a    = ld_same(curr, sc, x, y - 3);
+        float g    = ld_same(curr, sc, x, y + 3);
+        float h_m4 = 0.5f * (ld_opp(prev1, sp1, x, y - 4) + ld_opp(next1, sn1, x, y - 4));
+        float h_p4 = 0.5f * (ld_opp(prev1, sp1, x, y + 4) + ld_opp(next1, sn1, x, y + 4));
 
         float all = coef_hf0 * d - coef_hf1 * (b + f) + coef_hf2 * (h_m4 + h_p4) +
                     coef_lf0 * (c + e) - coef_lf1 * (a + g);
@@ -379,32 +365,32 @@ __global__ void bwdif_kernel(const float* __restrict__ prev2, int sp2,
                         ? edeint[y * sedeint + x]
                         : (coef_sp0 * (c + e) - coef_sp1 * (a + g));
 
-        if (fabsf(c - e) > diff_c) {
+        if (fabsf(c - e) > temporal_diff0) {
             inter = all;
         } else {
             inter = sp;
         }
-        // Clamp to temporal window [d - diff_c, d + diff_c]
-        inter = fminf(fmaxf(inter, d - diff_c), d + diff_c);
     } else {
-        float sp = (edeint != nullptr) ? edeint[y * sedeint + x] : (0.5f * (c + e));
-        inter = fminf(fmaxf(sp, d - diff), d + diff);
+        inter = (edeint != nullptr) ? edeint[y * sedeint + x] : (0.5f * (c + e));
     }
 
+    // Clamp to temporal window [d - diff_c, d + diff_c]
+    inter = fminf(fmaxf(inter, d - diff_c), d + diff_c);
     dst[y * dst_stride + x] = fminf(fmaxf(inter, 0.0f), 255.0f);
 }
 
 // ============================================================================
 // 4. Spatial + Temporal Yadif (authentic 4-field layout + optional RepYadif)
 // ============================================================================
-__global__ void yadif_kernel(const float* __restrict__ prev2, int sp2,
-                             const float* __restrict__ prev1, int sp1,
-                             const float* __restrict__ curr,  int sc,
-                             const float* __restrict__ next1, int sn1,
-                             const float* __restrict__ next2, int sn2,
-                             const float* __restrict__ bob_ref, int bob_stride,
-                             float* __restrict__ dst, int dst_stride,
-                             int w, int h, int parity, bool rep_yadif) {
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void yadif_kernel(const float* __restrict__ prev2, int sp2,
+                  const float* __restrict__ prev1, int sp1,
+                  const float* __restrict__ curr,  int sc,
+                  const float* __restrict__ next1, int sn1,
+                  const float* __restrict__ next2, int sn2,
+                  const float* __restrict__ bob_ref, int bob_stride,
+                  float* __restrict__ dst, int dst_stride,
+                  int w, int h, int parity, bool rep_yadif) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -414,43 +400,49 @@ __global__ void yadif_kernel(const float* __restrict__ prev2, int sp2,
         return;
     }
 
-    auto ld = [&](const float* p, int s, int xx, int yy) {
-        return load_clamped(p, s, w, h, xx, yy);
+    const int opp_parity = parity ^ 1;
+    auto ld_same = [&](const float* p, int s, int xx, int yy) {
+        return p[clamp_field_y(yy, parity, h) * s + clamp_i(xx, 0, w - 1)];
+    };
+    auto ld_opp = [&](const float* p, int s, int xx, int yy) {
+        return p[clamp_field_y(yy, opp_parity, h) * s + clamp_i(xx, 0, w - 1)];
     };
 
-    float c = ld(curr, sc, x, y - 1);
-    float e = ld(curr, sc, x, y + 1);
-    float d = 0.5f * (ld(prev1, sp1, x, y) + ld(next1, sn1, x, y));
+    float c    = ld_same(curr, sc, x, y - 1);
+    float e    = ld_same(curr, sc, x, y + 1);
+    float p1_y = ld_opp(prev1, sp1, x, y);
+    float n1_y = ld_opp(next1, sn1, x, y);
+    float d    = 0.5f * (p1_y + n1_y);
 
-    float tdiff0 = fabsf(ld(prev1, sp1, x, y) - ld(next1, sn1, x, y));
-    float tdiff1 = 0.5f * (fabsf(ld(prev2, sp2, x, y - 1) - c) +
-                           fabsf(ld(prev2, sp2, x, y + 1) - e));
-    float tdiff2 = 0.5f * (fabsf(ld(next2, sn2, x, y - 1) - c) +
-                           fabsf(ld(next2, sn2, x, y + 1) - e));
+    float tdiff0 = fabsf(p1_y - n1_y);
+    float tdiff1 = 0.5f * (fabsf(ld_same(prev2, sp2, x, y - 1) - c) +
+                           fabsf(ld_same(prev2, sp2, x, y + 1) - e));
+    float tdiff2 = 0.5f * (fabsf(ld_same(next2, sn2, x, y - 1) - c) +
+                           fabsf(ld_same(next2, sn2, x, y + 1) - e));
     float diff = fmaxf(0.5f * tdiff0, fmaxf(tdiff1, tdiff2));
 
-    float best_score = fabsf(ld(curr, sc, x - 1, y - 1) - ld(curr, sc, x - 1, y + 1)) +
+    float best_score = fabsf(ld_same(curr, sc, x - 1, y - 1) - ld_same(curr, sc, x - 1, y + 1)) +
                        fabsf(c - e) +
-                       fabsf(ld(curr, sc, x + 1, y - 1) - ld(curr, sc, x + 1, y + 1)) - 1.0f;
+                       fabsf(ld_same(curr, sc, x + 1, y - 1) - ld_same(curr, sc, x + 1, y + 1)) - 1.0f;
     float spatial_pred = 0.5f * (c + e);
 
-    auto check_dir = [&](int off) {
-        float sc_d = fabsf(ld(curr, sc, x - 1 + off, y - 1) - ld(curr, sc, x - 1 - off, y + 1)) +
-                     fabsf(ld(curr, sc, x + off,     y - 1) - ld(curr, sc, x - off,     y + 1)) +
-                     fabsf(ld(curr, sc, x + 1 + off, y - 1) - ld(curr, sc, x + 1 - off, y + 1));
+    auto check_dir = [&](int off) -> bool {
+        float sc_d = fabsf(ld_same(curr, sc, x - 1 + off, y - 1) - ld_same(curr, sc, x - 1 - off, y + 1)) +
+                     fabsf(ld_same(curr, sc, x + off,     y - 1) - ld_same(curr, sc, x - off,     y + 1)) +
+                     fabsf(ld_same(curr, sc, x + 1 + off, y - 1) - ld_same(curr, sc, x + 1 - off, y + 1));
         if (sc_d < best_score) {
             best_score = sc_d;
-            spatial_pred = 0.5f * (ld(curr, sc, x + off, y - 1) +
-                                   ld(curr, sc, x - off, y + 1));
+            spatial_pred = 0.5f * (ld_same(curr, sc, x + off, y - 1) +
+                                   ld_same(curr, sc, x - off, y + 1));
+            return true;
         }
+        return false;
     };
-    check_dir(-1);
-    check_dir(1);
-    check_dir(-2);
-    check_dir(2);
+    if (check_dir(-1)) check_dir(-2);
+    if (check_dir(1))  check_dir(2);
 
-    float b = 0.5f * (ld(prev1, sp1, x, y - 2) + ld(next1, sn1, x, y - 2));
-    float f = 0.5f * (ld(prev1, sp1, x, y + 2) + ld(next1, sn1, x, y + 2));
+    float b = 0.5f * (ld_opp(prev1, sp1, x, y - 2) + ld_opp(next1, sn1, x, y - 2));
+    float f = 0.5f * (ld_opp(prev1, sp1, x, y + 2) + ld_opp(next1, sn1, x, y + 2));
 
     float mx = fmaxf(fmaxf(d - e, d - c), fminf(b - c, f - e));
     float mn = fminf(fminf(d - e, d - c), fmaxf(b - c, f - e));
@@ -466,7 +458,7 @@ __global__ void yadif_kernel(const float* __restrict__ prev2, int sp2,
         for (int dy = -1; dy <= 1; ++dy) {
             #pragma unroll
             for (int dx = -1; dx <= 1; ++dx) {
-                float bv = ld(bob_ref, bob_stride, x + dx, y + dy);
+                float bv = load_clamped(bob_ref, bob_stride, w, h, x + dx, y + dy);
                 bmin = fminf(bmin, bv);
                 bmax = fmaxf(bmax, bv);
             }
@@ -482,8 +474,8 @@ __global__ void yadif_kernel(const float* __restrict__ prev2, int sp2,
 //    - Pass 1: LDS-tiled PrescreenerNew / PrescreenerOld + exact NNEDI3 cubic
 //              [-3, 19, 19, -3]/32 + workgroup-aggregated stream compaction
 //    - Pass 2: Zero-divergence Wave32-cooperative transposed MLP predictor
-//              with znedi3 subtract_mean weights, RDNA 4 packed __half2 loads,
-//              and zero-LDS Wave32 DPP butterfly reductions (no CPU sync!)
+//              with znedi3 subtract_mean FP32 weights and zero-LDS Wave32 DPP
+//              butterfly reductions (no CPU sync!)
 // ============================================================================
 __device__ __forceinline__ float nnedi3_elliott(float x) {
     return x / (1.0f + fabsf(x));
@@ -495,7 +487,8 @@ void nnedi3_prescreen_cubic_kernel(const float* __restrict__ src, int src_stride
                                    int w, int h, int parity,
                                    const float* __restrict__ pscrn_w, int pscrn_mode,
                                    uint32_t* __restrict__ d_coords,
-                                   uint32_t* __restrict__ d_count) {
+                                   uint32_t* __restrict__ d_count,
+                                   uint32_t coords_capacity) {
     // Block = 32 x 4 threads:
     //   - 32 quads horizontally (128 pixels/row per block)
     //   - 4 rows vertically (2 known parity rows + 2 missing parity rows)
@@ -503,35 +496,32 @@ void nnedi3_prescreen_cubic_kernel(const float* __restrict__ src, int src_stride
     const int ty  = threadIdx.y;
     const int tid = ty * 32 + tx;
 
-    const int bx0 = blockIdx.x * 128;
-    const int x0  = bx0 + tx * 4;
-    const int y   = blockIdx.y * 4 + ty;
+    const int bx0   = blockIdx.x * 128;
+    const int x0    = bx0 + tx * 4;
+    const int y_base = blockIdx.y * 4;
+    const int y     = y_base + ty;
 
-    // LDS tile for the 2 missing rows in this 4-row strip:
-    // 4 known field rows (ym3, ym1, yp1, yp3) x (128 + 12 halo = 140) pixels
-    __shared__ float    s_rows[2][4][140];
+    // Deduplicated LDS tile: 5 unique known field rows cover BOTH missing rows in this 4-row strip
+    // (missing row 0 uses rows 0..3; missing row 1 uses rows 1..4) -> 37.5% less global traffic & LDS!
+    __shared__ float    s_rows[5][140];
     __shared__ uint32_t s_block_count;
     __shared__ uint32_t s_global_base;
 
     if (tid == 0) s_block_count = 0;
 
-    const bool valid_y   = (y < h);
+    const bool valid_y    = (y < h);
     const bool is_missing = valid_y && ((y & 1) != parity);
-    const int  m_idx     = ty >> 1; // Unique slot 0 or 1 for the 2 missing rows in 4-row strip
+    const int  m_idx      = ty >> 1; // 0 for first missing row in strip, 1 for second
+    const bool use_pscrn  = (pscrn_mode > 0 && pscrn_w != nullptr);
 
-    if (is_missing) {
-        int ys[4] = {
-            clamp_field_y(y - 3, parity, h),
-            clamp_field_y(y - 1, parity, h),
-            clamp_field_y(y + 1, parity, h),
-            clamp_field_y(y + 3, parity, h)
-        };
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const float* row = src + ys[r] * src_stride;
+    if (use_pscrn && y_base < h) {
+        const int first_known_y = y_base - 2 - parity;
+        for (int r = ty; r < 5; r += 4) {
+            int sy = clamp_field_y(first_known_y + 2 * r, parity, h);
+            const float* row = src + sy * src_stride;
             for (int c = tx; c < 140; c += 32) {
                 int sx = clamp_i(bx0 - 6 + c, 0, w - 1);
-                s_rows[m_idx][r][c] = row[sx];
+                s_rows[r][c] = row[sx];
             }
         }
     }
@@ -567,7 +557,7 @@ void nnedi3_prescreen_cubic_kernel(const float* __restrict__ src, int src_stride
                 float acc = b0[n];
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    const float* sr = &s_rows[m_idx][r][col_base];
+                    const float* sr = &s_rows[m_idx + r][col_base];
                     const float* wr = wn + r * 16;
                     #pragma unroll
                     for (int i = 0; i < 16; ++i) {
@@ -605,7 +595,7 @@ void nnedi3_prescreen_cubic_kernel(const float* __restrict__ src, int src_stride
                     float acc = b0[n];
                     #pragma unroll
                     for (int r = 0; r < 4; ++r) {
-                        const float* sr = &s_rows[m_idx][r][col_base];
+                        const float* sr = &s_rows[m_idx + r][col_base];
                         const float* wr = wn + r * 12;
                         #pragma unroll
                         for (int i = 0; i < 12; ++i) {
@@ -640,10 +630,10 @@ void nnedi3_prescreen_cubic_kernel(const float* __restrict__ src, int src_stride
             if (x >= w) continue;
             if (use_cubic[p]) {
                 int c = tx * 4 + 6 + p;
-                float s0 = s_rows[m_idx][0][c];
-                float s1 = s_rows[m_idx][1][c];
-                float s2 = s_rows[m_idx][2][c];
-                float s3 = s_rows[m_idx][3][c];
+                float s0 = s_rows[m_idx + 0][c];
+                float s1 = s_rows[m_idx + 1][c];
+                float s2 = s_rows[m_idx + 2][c];
+                float s3 = s_rows[m_idx + 3][c];
                 // Exact NNEDI3 / znedi3 4-tap cubic [-3, 19, 19, -3] / 32
                 float cub = (-3.0f * (s0 + s3) + 19.0f * (s1 + s2)) * 0.03125f;
                 drow[x] = fminf(fmaxf(cub, 0.0f), 255.0f);
@@ -662,7 +652,10 @@ void nnedi3_prescreen_cubic_kernel(const float* __restrict__ src, int src_stride
     __syncthreads();
 
     for (uint32_t c = 0; c < cnt; ++c) {
-        d_coords[s_global_base + local_off + c] = local_coords[c];
+        uint32_t dst_idx = s_global_base + local_off + c;
+        if (dst_idx < coords_capacity) {
+            d_coords[dst_idx] = local_coords[c];
+        }
     }
 }
 
@@ -672,13 +665,15 @@ void nnedi3_predict_worklist_kernel(const float* __restrict__ src, int src_strid
                                     int w, int h, int parity,
                                     const uint32_t* __restrict__ d_coords,
                                     const uint32_t* __restrict__ d_count,
+                                    uint32_t coords_capacity,
                                     const float* __restrict__ w_f_0,
                                     const float* __restrict__ w_f_1,
                                     const float* __restrict__ b_0,
                                     const float* __restrict__ b_1,
                                     int xdia, int ydia, int num_neurons, int qual) {
-    const uint32_t total = *d_count;
-    if (total == 0) return;
+    const uint32_t raw_total = *d_count;
+    const uint32_t total = (raw_total < coords_capacity) ? raw_total : coords_capacity;
+    if (blockIdx.x * 4u >= total) return;
 
     // 4 logical 32-lane waves per workgroup; each wave collaborates on 1 edge pixel
     const int lane    = threadIdx.x & 31;
@@ -718,15 +713,16 @@ void nnedi3_predict_worklist_kernel(const float* __restrict__ src, int src_strid
             }
             ref = src[sy_row[half_y - 1] * src_stride + x];
 
-            // Cooperative coalesced patch gather into LDS (zero integer division!)
+            // Cooperative coalesced patch gather into LDS (store centered d = v - ref
+            // to eliminate FP32 DC cancellation on bright flat patches!)
             int j = 0;
             int i = lane;
             while (i >= xdia) { i -= xdia; ++j; }
             for (int k = lane; k < asize; k += 32) {
                 int sx = clamp_i(x + i - half_x, 0, w - 1);
                 float v = src[sy_row[j] * src_stride + sx];
-                patch[k] = v;
                 float d = v - ref;
+                patch[k] = d;
                 sum_d  += d;
                 sum_d2  = fmaf(d, d, sum_d2);
                 i += 32;
@@ -879,6 +875,18 @@ void launch_yadif(const GpuPlane& prev2, const GpuPlane& prev1,
 void launch_nnedi3(const GpuPlane& src_interlaced, GpuPlane& dst,
                    int parity, const Nnedi3GpuWeights& weights,
                    Nnedi3Workspace& ws, hipStream_t stream) {
+    if (!weights.loaded) {
+        throw std::runtime_error("launch_nnedi3 called with unloaded NNEDI3 weights");
+    }
+    if (dst.width <= 0 || dst.height <= 0) return;
+
+    const uint64_t max_missing64 = static_cast<uint64_t>(dst.width) *
+                                   static_cast<uint64_t>((dst.height + 1) / 2);
+    if (max_missing64 > ws.capacity) {
+        ws.alloc(dst.width, dst.height);
+    }
+    const uint32_t max_missing = static_cast<uint32_t>(max_missing64);
+
     // Pass 1: Zero worklist counter, copy known scanlines, run prescreener + cubic + compact edges
     HIP_CHECK(hipMemsetAsync(ws.d_count, 0, sizeof(uint32_t), stream));
     {
@@ -889,13 +897,11 @@ void launch_nnedi3(const GpuPlane& src_interlaced, GpuPlane& dst,
                            src_interlaced.ptr, src_interlaced.stride,
                            dst.ptr, dst.stride, dst.width, dst.height, parity,
                            weights.d_prescreen, weights.pscrn,
-                           ws.d_coords, ws.d_count);
+                           ws.d_coords, ws.d_count, ws.capacity);
     }
 
     // Pass 2: Zero-divergence Wave32 cooperative neural predictor over compacted worklist
     {
-        const uint32_t max_missing = static_cast<uint32_t>(dst.width) *
-                                     static_cast<uint32_t>((dst.height + 1) / 2);
         uint32_t blocks = (max_missing + 3u) / 4u;
         if (blocks > 2048u) blocks = 2048u;
         if (blocks == 0u)   blocks = 1u;
@@ -903,7 +909,7 @@ void launch_nnedi3(const GpuPlane& src_interlaced, GpuPlane& dst,
         hipLaunchKernelGGL(nnedi3_predict_worklist_kernel, dim3(blocks), dim3(128), 0, stream,
                            src_interlaced.ptr, src_interlaced.stride,
                            dst.ptr, dst.stride, dst.width, dst.height, parity,
-                           ws.d_coords, ws.d_count,
+                           ws.d_coords, ws.d_count, ws.capacity,
                            weights.d_w_T[0],
                            weights.qual > 1 ? weights.d_w_T[1] : weights.d_w_T[0],
                            weights.d_bias[0],
