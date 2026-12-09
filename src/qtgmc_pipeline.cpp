@@ -320,6 +320,8 @@ void QtgmcPipeline::advance_pipeline(int64_t max_valid_field, bool flushing,
         non_mc_denoise ? params_.noise_tr : 0
     });
 
+    const bool need_mc_clean = (params_.noise_process == 1 && params_.denoise_mc);
+
     bool progress = true;
     while (progress) {
         progress = false;
@@ -331,11 +333,27 @@ void QtgmcPipeline::advance_pipeline(int64_t max_valid_field, bool flushing,
             progress = true;
         }
 
-        while (next_stage_c_ < next_stage_b_ &&
-               (flushing || (next_stage_b_ - 1) >= next_stage_c_ + params_.max_tr)) {
-            run_stage_c(next_stage_c_, max_valid_field);
-            next_stage_c_++;
-            progress = true;
+        if (need_mc_clean) {
+            while (next_stage_c1_ < next_stage_b_ &&
+                   (flushing || (next_stage_b_ - 1) >= next_stage_c1_ + params_.max_tr)) {
+                run_stage_c1(next_stage_c1_, max_valid_field);
+                next_stage_c1_++;
+                progress = true;
+            }
+
+            while (next_stage_c_ < next_stage_c1_ &&
+                   (flushing || (next_stage_c1_ - 1) >= next_stage_c_ + params_.max_tr)) {
+                run_stage_c(next_stage_c_, max_valid_field);
+                next_stage_c_++;
+                progress = true;
+            }
+        } else {
+            while (next_stage_c_ < next_stage_b_ &&
+                   (flushing || (next_stage_b_ - 1) >= next_stage_c_ + params_.max_tr)) {
+                run_stage_c(next_stage_c_, max_valid_field);
+                next_stage_c_++;
+                progress = true;
+            }
         }
 
         while (next_stage_d_ < next_stage_c_ &&
@@ -352,11 +370,13 @@ void QtgmcPipeline::advance_pipeline(int64_t max_valid_field, bool flushing,
 // ============================================================================
 void QtgmcPipeline::run_stage_a(int64_t field_idx, int parity, const GpuFrame& uploaded_frame) {
     FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
-    slot.field_idx    = field_idx;
-    slot.parity       = parity;
-    slot.stage_a_done = false;
-    slot.stage_b_done = false;
-    slot.stage_c_done = false;
+    slot.field_idx      = field_idx;
+    slot.parity         = parity;
+    slot.stage_a_done   = false;
+    slot.stage_b_done   = false;
+    slot.stage_c1_done  = false;
+    slot.edi_clean_done = false;
+    slot.stage_c_done   = false;
 
     GpuTimer t(compute_stream_, profiling_, stats_.ms_spatial_edi);
 
@@ -482,6 +502,10 @@ void QtgmcPipeline::run_field_denoise(int64_t field_idx, int64_t total_fields, b
         // Extract raw noise = orig_edi - denoised (centered at 0.0)
         kernels::launch_sub_diff(slot.edi.planes[p], denoised_dst,
                                  slot.noise_raw.planes[p], compute_stream_);
+    }
+
+    if (params_.noise_process == 1) {
+        slot.edi_clean_done = true;
     }
 }
 
@@ -775,6 +799,84 @@ void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fie
 }
 
 // ============================================================================
+// Helper: Primary Motion Estimation into slot.b_vec / slot.f_vec
+// ============================================================================
+void QtgmcPipeline::run_primary_me(int64_t field_idx, int64_t total_fields) {
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    GpuTimer t(compute_stream_, profiling_, stats_.ms_motion_est);
+
+    QTGMCParams me_params = params_;
+    kernels::MeWorkspace* ws_ptr = &me_ws_;
+    if (params_.me_fusion != MeFusionPreset::Off) {
+        const auto branches = get_fusion_branches(params_.me_fusion);
+        const MeBranchSpec& br = branches[0];
+        me_params.block_size  = br.block_size;
+        me_params.overlap     = br.overlap;
+        me_params.true_motion = br.true_motion;
+        me_params.lambda      = (br.true_motion ? 1000.0f : 100.0f) *
+                                static_cast<float>(br.block_size * br.block_size) / 64.0f;
+        ws_ptr = &me_ws_bs16_;
+    }
+
+    for (int r = 1; r <= params_.max_tr; ++r) {
+        int64_t bi = clamp_field_idx(field_idx - r, total_fields);
+        int64_t fi = clamp_field_idx(field_idx + r, total_fields);
+        const FieldSlot& bs_slot = ring_[static_cast<size_t>(slot_of(bi))];
+        const FieldSlot& fs_slot = ring_[static_cast<size_t>(slot_of(fi))];
+
+        const GpuPlane* cu = params_.chroma_motion ? &slot.srch_clip.planes[1] : nullptr;
+        const GpuPlane* cv = params_.chroma_motion ? &slot.srch_clip.planes[2] : nullptr;
+        const GpuPlane* bu = params_.chroma_motion ? &bs_slot.srch_clip.planes[1] : nullptr;
+        const GpuPlane* bv = params_.chroma_motion ? &bs_slot.srch_clip.planes[2] : nullptr;
+        const GpuPlane* fu = params_.chroma_motion ? &fs_slot.srch_clip.planes[1] : nullptr;
+        const GpuPlane* fv = params_.chroma_motion ? &fs_slot.srch_clip.planes[2] : nullptr;
+
+        if (use_refine_) {
+            kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
+                                            bs_slot.srch_clip.planes[0], bs_slot.pyramid,
+                                            cu, bu, cv, bv,
+                                            coarse_mv_tmp_, *ws_ptr, me_params, compute_stream_);
+            kernels::launch_motion_recalculate(slot.srch_clip.planes[0], slot.pyramid,
+                                               bs_slot.srch_clip.planes[0], bs_slot.pyramid,
+                                               cu, bu, cv, bv,
+                                               coarse_mv_tmp_, slot.b_vec[r - 1], me_params, compute_stream_);
+
+            kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
+                                            fs_slot.srch_clip.planes[0], fs_slot.pyramid,
+                                            cu, fu, cv, fv,
+                                            coarse_mv_tmp_, *ws_ptr, me_params, compute_stream_);
+            kernels::launch_motion_recalculate(slot.srch_clip.planes[0], slot.pyramid,
+                                               fs_slot.srch_clip.planes[0], fs_slot.pyramid,
+                                               cu, fu, cv, fv,
+                                               coarse_mv_tmp_, slot.f_vec[r - 1], me_params, compute_stream_);
+        } else {
+            kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
+                                            bs_slot.srch_clip.planes[0], bs_slot.pyramid,
+                                            cu, bu, cv, bv,
+                                            slot.b_vec[r - 1], *ws_ptr, me_params, compute_stream_);
+
+            kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
+                                            fs_slot.srch_clip.planes[0], fs_slot.pyramid,
+                                            cu, fu, cv, fv,
+                                            slot.f_vec[r - 1], *ws_ptr, me_params, compute_stream_);
+        }
+    }
+}
+
+// ============================================================================
+// Stage C1 (when noise_process == 1 && denoise_mc):
+//          Primary ME + MC Denoise so edi_clean is ready for ALL neighbors
+//          in [field_idx - max_tr .. field_idx + max_tr] before Stage C TR1!
+// ============================================================================
+void QtgmcPipeline::run_stage_c1(int64_t field_idx, int64_t max_valid_field) {
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    const int64_t total_fields = max_valid_field + 1;
+    run_primary_me(field_idx, total_fields);
+    run_field_denoise(field_idx, total_fields, true);
+    slot.stage_c1_done = true;
+}
+
+// ============================================================================
 // Stage C: Motion Estimation (Single-Pass OR Shared-Pyramid M_QTGMC Fusion)
 //          + MC Denoising / StabilizeNoise + TR1/Post + GrainRestore -> pre_tr2
 // ============================================================================
@@ -784,56 +886,13 @@ void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
 
     if (params_.me_fusion == MeFusionPreset::Off) {
         // ---- Standard Single-Pass QTGMC ----
-        {
-            GpuTimer t(compute_stream_, profiling_, stats_.ms_motion_est);
-            for (int r = 1; r <= params_.max_tr; ++r) {
-                int64_t bi = clamp_field_idx(field_idx - r, total_fields);
-                int64_t fi = clamp_field_idx(field_idx + r, total_fields);
-                const FieldSlot& bs_slot = ring_[static_cast<size_t>(slot_of(bi))];
-                const FieldSlot& fs_slot = ring_[static_cast<size_t>(slot_of(fi))];
+        if (!slot.stage_c1_done) {
+            run_primary_me(field_idx, total_fields);
 
-                const GpuPlane* cu = params_.chroma_motion ? &slot.srch_clip.planes[1] : nullptr;
-                const GpuPlane* cv = params_.chroma_motion ? &slot.srch_clip.planes[2] : nullptr;
-                const GpuPlane* bu = params_.chroma_motion ? &bs_slot.srch_clip.planes[1] : nullptr;
-                const GpuPlane* bv = params_.chroma_motion ? &bs_slot.srch_clip.planes[2] : nullptr;
-                const GpuPlane* fu = params_.chroma_motion ? &fs_slot.srch_clip.planes[1] : nullptr;
-                const GpuPlane* fv = params_.chroma_motion ? &fs_slot.srch_clip.planes[2] : nullptr;
-
-                if (use_refine_) {
-                    kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
-                                                    bs_slot.srch_clip.planes[0], bs_slot.pyramid,
-                                                    cu, bu, cv, bv,
-                                                    coarse_mv_tmp_, me_ws_, params_, compute_stream_);
-                    kernels::launch_motion_recalculate(slot.srch_clip.planes[0], slot.pyramid,
-                                                       bs_slot.srch_clip.planes[0], bs_slot.pyramid,
-                                                       cu, bu, cv, bv,
-                                                       coarse_mv_tmp_, slot.b_vec[r - 1], params_, compute_stream_);
-
-                    kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
-                                                    fs_slot.srch_clip.planes[0], fs_slot.pyramid,
-                                                    cu, fu, cv, fv,
-                                                    coarse_mv_tmp_, me_ws_, params_, compute_stream_);
-                    kernels::launch_motion_recalculate(slot.srch_clip.planes[0], slot.pyramid,
-                                                       fs_slot.srch_clip.planes[0], fs_slot.pyramid,
-                                                       cu, fu, cv, fv,
-                                                       coarse_mv_tmp_, slot.f_vec[r - 1], params_, compute_stream_);
-                } else {
-                    kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
-                                                    bs_slot.srch_clip.planes[0], bs_slot.pyramid,
-                                                    cu, bu, cv, bv,
-                                                    slot.b_vec[r - 1], me_ws_, params_, compute_stream_);
-
-                    kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
-                                                    fs_slot.srch_clip.planes[0], fs_slot.pyramid,
-                                                    cu, fu, cv, fv,
-                                                    slot.f_vec[r - 1], me_ws_, params_, compute_stream_);
-                }
+            // Motion-compensated denoising runs right after ME
+            if (params_.noise_process > 0 && params_.denoise_mc) {
+                run_field_denoise(field_idx, total_fields, true);
             }
-        }
-
-        // Motion-compensated denoising runs right after ME
-        if (params_.noise_process > 0 && params_.denoise_mc) {
-            run_field_denoise(field_idx, total_fields, true);
         }
 
         {
@@ -864,7 +923,8 @@ void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
                                           : branch_f_vec_8_;
 
             // 1. Motion estimation for this branch on shared PP or NoPP pyramid
-            {
+            //    (Branch 0 reuses slot.b_vec/slot.f_vec if Stage C1 already ran them)
+            if (!(bi_idx == 0 && slot.stage_c1_done)) {
                 GpuTimer t(compute_stream_, profiling_, stats_.ms_motion_est);
                 const GpuFrame&   curr_srch = br.use_pp ? slot.srch_clip : slot.srch_nopp;
                 const GpuPyramid& curr_pyr  = br.use_pp ? slot.pyramid   : slot.pyramid_nopp;
@@ -908,7 +968,7 @@ void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
             }
 
             // Run MC denoising once (immediately after first primary bs=16 branch ME finishes!)
-            if (bi_idx == 0 && params_.noise_process > 0 && params_.denoise_mc) {
+            if (bi_idx == 0 && !slot.stage_c1_done && params_.noise_process > 0 && params_.denoise_mc) {
                 run_field_denoise(field_idx, total_fields, true);
             }
 

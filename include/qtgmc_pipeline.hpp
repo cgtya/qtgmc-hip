@@ -82,9 +82,11 @@ private:
         MotionField b_vec[MAX_MV_RADIUS];
         MotionField f_vec[MAX_MV_RADIUS];
 
-        bool stage_a_done = false;
-        bool stage_b_done = false;
-        bool stage_c_done = false;
+        bool stage_a_done   = false;
+        bool stage_b_done   = false;
+        bool stage_c1_done  = false;
+        bool edi_clean_done = false;
+        bool stage_c_done   = false;
     };
 
     int slot_of(int64_t idx) const {
@@ -99,7 +101,9 @@ private:
     }
 
     const GpuFrame& active_edi_for(const FieldSlot& s) const {
-        return (params_.noise_process == 1 && s.edi_clean.planes[0].valid()) ? s.edi_clean : s.edi;
+        return (params_.noise_process == 1 && s.edi_clean_done && s.edi_clean.planes[0].valid())
+                   ? s.edi_clean
+                   : s.edi;
     }
 
     const GpuFrame& active_noise_for(const FieldSlot& s) const {
@@ -108,8 +112,11 @@ private:
 
     void run_stage_a(int64_t field_idx, int parity, const GpuFrame& uploaded_frame);
     void run_stage_b(int64_t field_idx, int64_t max_valid_field);
+    void run_stage_c1(int64_t field_idx, int64_t max_valid_field);
     void run_stage_c(int64_t field_idx, int64_t max_valid_field);
     void run_stage_d(int64_t field_idx, int64_t max_valid_field, const OutputCallback* on_output);
+
+    void run_primary_me(int64_t field_idx, int64_t total_fields);
 
     // Helper: run TR1 + Rep1 + SourceMatch + Lossless=2 + Resharpen + BackBlend + SL1/2
     // for a given MV set into dst_pre_tr2
@@ -176,6 +183,7 @@ private:
     // Progress cursors (field indices)
     int64_t next_field_in_   = 0;
     int64_t next_stage_b_    = 0;
+    int64_t next_stage_c1_   = 0;
     int64_t next_stage_c_    = 0;
     int64_t next_stage_d_    = 0;
 };
