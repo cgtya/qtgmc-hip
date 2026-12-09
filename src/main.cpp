@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <string>
 
 #include "qtgmc_arch.hpp"
@@ -313,11 +314,13 @@ int main(int argc, char** argv) {
         auto reader = VideoReader::open(input_path, params.field_order);
         VideoFormat in_fmt  = reader->format();
         VideoFormat out_fmt = in_fmt;
-        if (params.fps_divisor == 1) {
-            out_fmt.fps_num = in_fmt.fps_num * 2;
-        } else {
-            out_fmt.fps_num = in_fmt.fps_num * 2;
-            out_fmt.fps_den = in_fmt.fps_den * params.fps_divisor;
+        {
+            int64_t num = static_cast<int64_t>(in_fmt.fps_num) * 2;
+            int64_t den = static_cast<int64_t>(in_fmt.fps_den) * params.fps_divisor;
+            int64_t g   = std::gcd(num, den);
+            if (g > 1) { num /= g; den /= g; }
+            out_fmt.fps_num = static_cast<int>(num);
+            out_fmt.fps_den = static_cast<int>(den);
         }
 
         std::cerr << "[Input]  " << in_fmt.width << "x" << in_fmt.height

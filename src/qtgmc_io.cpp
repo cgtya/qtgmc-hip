@@ -82,60 +82,85 @@ const char* y4m_colorspace_tag(PixelFormat fmt) {
 class Y4mReader : public VideoReader {
 public:
     Y4mReader(const std::string& path, FieldOrder override_order) {
-        if (path == "-") {
-            fp_ = stdin;
-            owns_fp_ = false;
-        } else {
-            fp_ = std::fopen(path.c_str(), "rb");
-            if (!fp_) throw std::runtime_error("Cannot open Y4M input: " + path);
-            owns_fp_ = true;
-        }
-
-        std::string hdr;
-        int c;
-        while ((c = std::fgetc(fp_)) != EOF && c != '\n') {
-            hdr.push_back(static_cast<char>(c));
-        }
-        if (hdr.rfind("YUV4MPEG2", 0) != 0) {
-            throw std::runtime_error("Invalid Y4M header in " + path);
-        }
-
-        fmt_.order = FieldOrder::TFF;
-        fmt_.fmt   = PixelFormat::YUV420P;
-
-        std::istringstream iss(hdr);
-        std::string tok;
-        iss >> tok; // YUV4MPEG2
-        while (iss >> tok) {
-            if (tok.size() < 2) continue;
-            char tag = tok[0];
-            std::string val = tok.substr(1);
-            if (tag == 'W') fmt_.width = std::stoi(val);
-            else if (tag == 'H') fmt_.height = std::stoi(val);
-            else if (tag == 'F') {
-                auto colon = val.find(':');
-                if (colon != std::string::npos) {
-                    fmt_.fps_num = std::stoi(val.substr(0, colon));
-                    fmt_.fps_den = std::stoi(val.substr(colon + 1));
-                }
-            } else if (tag == 'I') {
-                if (val == "b") fmt_.order = FieldOrder::BFF;
-                else            fmt_.order = FieldOrder::TFF;
-            } else if (tag == 'C') {
-                if (val.rfind("420p10", 0) == 0)      fmt_.fmt = PixelFormat::YUV420P10;
-                else if (val.rfind("422p10", 0) == 0) fmt_.fmt = PixelFormat::YUV422P10;
-                else if (val.rfind("444p10", 0) == 0) fmt_.fmt = PixelFormat::YUV444P10;
-                else if (val.rfind("420p16", 0) == 0) fmt_.fmt = PixelFormat::YUV420P16;
-                else if (val.rfind("422p16", 0) == 0) fmt_.fmt = PixelFormat::YUV422P16;
-                else if (val.rfind("444p16", 0) == 0) fmt_.fmt = PixelFormat::YUV444P16;
-                else if (val.rfind("422", 0) == 0)    fmt_.fmt = PixelFormat::YUV422P;
-                else if (val.rfind("444", 0) == 0)    fmt_.fmt = PixelFormat::YUV444P;
-                else                                  fmt_.fmt = PixelFormat::YUV420P;
+        try {
+            if (path == "-") {
+                fp_ = stdin;
+                owns_fp_ = false;
+            } else {
+                fp_ = std::fopen(path.c_str(), "rb");
+                if (!fp_) throw std::runtime_error("Cannot open Y4M input: " + path);
+                owns_fp_ = true;
             }
-        }
-        if (override_order != FieldOrder::Auto) fmt_.order = override_order;
-        if (fmt_.width <= 0 || fmt_.height <= 0) {
-            throw std::runtime_error("Y4M missing width/height");
+
+            std::string hdr;
+            int c;
+            while ((c = std::fgetc(fp_)) != EOF && c != '\n') {
+                hdr.push_back(static_cast<char>(c));
+            }
+            if (hdr.rfind("YUV4MPEG2", 0) != 0) {
+                throw std::runtime_error("Invalid Y4M header in " + path);
+            }
+
+            fmt_.order = FieldOrder::TFF;
+            fmt_.fmt   = PixelFormat::YUV420P;
+
+            std::istringstream iss(hdr);
+            std::string tok;
+            iss >> tok; // YUV4MPEG2
+            while (iss >> tok) {
+                if (tok.size() < 2) continue;
+                char tag = tok[0];
+                std::string val = tok.substr(1);
+                if (tag == 'W') fmt_.width = std::stoi(val);
+                else if (tag == 'H') fmt_.height = std::stoi(val);
+                else if (tag == 'F') {
+                    auto colon = val.find(':');
+                    if (colon != std::string::npos) {
+                        int fn = std::stoi(val.substr(0, colon));
+                        int fd = std::stoi(val.substr(colon + 1));
+                        if (fn <= 0 || fd <= 0) {
+                            throw std::runtime_error("Invalid Y4M framerate tag: F" + val);
+                        }
+                        fmt_.fps_num = fn;
+                        fmt_.fps_den = fd;
+                    }
+                } else if (tag == 'A') {
+                    auto colon = val.find(':');
+                    if (colon != std::string::npos) {
+                        int an = std::stoi(val.substr(0, colon));
+                        int ad = std::stoi(val.substr(colon + 1));
+                        if (an > 0 && ad > 0) {
+                            fmt_.sar_num = an;
+                            fmt_.sar_den = ad;
+                        }
+                    }
+                } else if (tag == 'I') {
+                    if (val == "b") fmt_.order = FieldOrder::BFF;
+                    else            fmt_.order = FieldOrder::TFF;
+                } else if (tag == 'C') {
+                    if (val == "420p10")                            fmt_.fmt = PixelFormat::YUV420P10;
+                    else if (val == "422p10")                       fmt_.fmt = PixelFormat::YUV422P10;
+                    else if (val == "444p10")                       fmt_.fmt = PixelFormat::YUV444P10;
+                    else if (val == "420p16")                       fmt_.fmt = PixelFormat::YUV420P16;
+                    else if (val == "422p16")                       fmt_.fmt = PixelFormat::YUV422P16;
+                    else if (val == "444p16")                       fmt_.fmt = PixelFormat::YUV444P16;
+                    else if (val == "422")                          fmt_.fmt = PixelFormat::YUV422P;
+                    else if (val == "444")                          fmt_.fmt = PixelFormat::YUV444P;
+                    else if (val == "420" || val == "420jpeg" ||
+                             val == "420mpeg2" || val == "420paldv") fmt_.fmt = PixelFormat::YUV420P;
+                    else {
+                        throw std::runtime_error("Unsupported Y4M colorspace: C" + val +
+                                                 " (supported: 420/422/444 8/10/16-bit)");
+                    }
+                }
+            }
+            if (override_order != FieldOrder::Auto) fmt_.order = override_order;
+            if (fmt_.width <= 0 || fmt_.height <= 0) {
+                throw std::runtime_error("Y4M missing width/height");
+            }
+        } catch (...) {
+            if (owns_fp_ && fp_) { std::fclose(fp_); fp_ = nullptr; }
+            throw;
         }
     }
 
@@ -189,20 +214,29 @@ public:
             owns_fp_ = true;
         }
 
-        std::fprintf(fp_, "YUV4MPEG2 W%d H%d F%d:%d Ip A1:1 C%s\n",
-                     fmt_.width, fmt_.height, fmt_.fps_num, fmt_.fps_den,
-                     y4m_colorspace_tag(fmt_.fmt));
+        int sar_n = (fmt_.sar_num > 0 && fmt_.sar_den > 0) ? fmt_.sar_num : 1;
+        int sar_d = (fmt_.sar_num > 0 && fmt_.sar_den > 0) ? fmt_.sar_den : 1;
+        if (std::fprintf(fp_, "YUV4MPEG2 W%d H%d F%d:%d Ip A%d:%d C%s\n",
+                         fmt_.width, fmt_.height, fmt_.fps_num, fmt_.fps_den,
+                         sar_n, sar_d, y4m_colorspace_tag(fmt_.fmt)) < 0) {
+            if (owns_fp_ && fp_) { std::fclose(fp_); fp_ = nullptr; }
+            throw std::runtime_error("Failed to write Y4M header");
+        }
     }
 
     ~Y4mWriter() override { finish(); }
 
     void write_frame(const PinnedHostFrame& src) override {
-        std::fwrite("FRAME\n", 1, 6, fp_);
+        if (std::fwrite("FRAME\n", 1, 6, fp_) != 6) {
+            throw std::runtime_error("Failed to write Y4M frame header (broken pipe or disk full)");
+        }
         int bps = fmt_.bytes_per_sample();
         for (int p = 0; p < 3; ++p) {
             size_t row_bytes = static_cast<size_t>(src.width[p]) * bps;
             for (int y = 0; y < src.height[p]; ++y) {
-                std::fwrite(src.ptr[p] + y * src.stride[p], 1, row_bytes, fp_);
+                if (std::fwrite(src.ptr[p] + y * src.stride[p], 1, row_bytes, fp_) != row_bytes) {
+                    throw std::runtime_error("Failed to write Y4M frame data (broken pipe or disk full)");
+                }
             }
         }
     }
@@ -227,76 +261,150 @@ private:
 class FfmpegReader : public VideoReader {
 public:
     FfmpegReader(const std::string& path, FieldOrder override_order) {
-        if (avformat_open_input(&fmt_ctx_, path.c_str(), nullptr, nullptr) < 0) {
-            throw std::runtime_error("FFmpeg failed to open input: " + path);
-        }
-        if (avformat_find_stream_info(fmt_ctx_, nullptr) < 0) {
-            throw std::runtime_error("FFmpeg failed to read stream info: " + path);
-        }
-
-        const AVCodec* dec = nullptr;
-        stream_idx_ = av_find_best_stream(fmt_ctx_, AVMEDIA_TYPE_VIDEO, -1, -1, &dec, 0);
-        if (stream_idx_ < 0 || !dec) {
-            throw std::runtime_error("No video stream found in: " + path);
-        }
-
-        AVStream* st = fmt_ctx_->streams[stream_idx_];
-        dec_ctx_ = avcodec_alloc_context3(dec);
-        if (!dec_ctx_) throw std::runtime_error("Failed to alloc decoder context");
-        if (avcodec_parameters_to_context(dec_ctx_, st->codecpar) < 0) {
-            throw std::runtime_error("Failed to copy codec params");
-        }
-        dec_ctx_->thread_count = 0; // auto multi-thread decode
-        if (avcodec_open2(dec_ctx_, dec, nullptr) < 0) {
-            throw std::runtime_error("Failed to open video decoder");
-        }
-
-        pkt_   = av_packet_alloc();
-        frame_ = av_frame_alloc();
-
-        fmt_.width  = dec_ctx_->width;
-        fmt_.height = dec_ctx_->height;
-        fmt_.fmt    = av_to_pixel_format(dec_ctx_->pix_fmt);
-
-        AVRational fr = av_guess_frame_rate(fmt_ctx_, st, nullptr);
-        if (fr.num > 0 && fr.den > 0) {
-            fmt_.fps_num = fr.num;
-            fmt_.fps_den = fr.den;
-        }
-
-        // Detect field order from stream codecpar
-        if (override_order != FieldOrder::Auto) {
-            fmt_.order = override_order;
-        } else {
-            AVFieldOrder fo = st->codecpar->field_order;
-            if (fo == AV_FIELD_BB || fo == AV_FIELD_BT) {
-                fmt_.order = FieldOrder::BFF;
-            } else {
-                fmt_.order = FieldOrder::TFF;
+        try {
+            if (avformat_open_input(&fmt_ctx_, path.c_str(), nullptr, nullptr) < 0) {
+                throw std::runtime_error("FFmpeg failed to open input: " + path);
             }
-        }
+            if (avformat_find_stream_info(fmt_ctx_, nullptr) < 0) {
+                throw std::runtime_error("FFmpeg failed to read stream info: " + path);
+            }
 
-        total_frames_ = st->nb_frames > 0 ? st->nb_frames : -1;
+            const AVCodec* dec = nullptr;
+            stream_idx_ = av_find_best_stream(fmt_ctx_, AVMEDIA_TYPE_VIDEO, -1, -1, &dec, 0);
+            if (stream_idx_ < 0 || !dec) {
+                throw std::runtime_error("No video stream found in: " + path);
+            }
+
+            AVStream* st = fmt_ctx_->streams[stream_idx_];
+            dec_ctx_ = avcodec_alloc_context3(dec);
+            if (!dec_ctx_) throw std::runtime_error("Failed to alloc decoder context");
+            if (avcodec_parameters_to_context(dec_ctx_, st->codecpar) < 0) {
+                throw std::runtime_error("Failed to copy codec params");
+            }
+            dec_ctx_->thread_count = 0; // auto multi-thread decode
+            if (avcodec_open2(dec_ctx_, dec, nullptr) < 0) {
+                throw std::runtime_error("Failed to open video decoder");
+            }
+
+            pkt_   = av_packet_alloc();
+            frame_ = av_frame_alloc();
+            if (!pkt_ || !frame_) throw std::runtime_error("Failed to alloc FFmpeg packet/frame");
+
+            // Peek first frame so we have authoritative pix_fmt, color metadata, and
+            // codec-level TFF/BFF flags even when container codecpar is AV_FIELD_UNKNOWN.
+            has_pending_frame_ = decode_next_frame();
+
+            AVPixelFormat av_pix = has_pending_frame_
+                                       ? static_cast<AVPixelFormat>(frame_->format)
+                                       : dec_ctx_->pix_fmt;
+            fmt_.width  = has_pending_frame_ ? frame_->width  : dec_ctx_->width;
+            fmt_.height = has_pending_frame_ ? frame_->height : dec_ctx_->height;
+            fmt_.fmt    = av_to_pixel_format(av_pix);
+
+            AVRational fr = av_guess_frame_rate(fmt_ctx_, st, nullptr);
+            if (fr.num > 0 && fr.den > 0) {
+                fmt_.fps_num = fr.num;
+                fmt_.fps_den = fr.den;
+            }
+
+            AVRational sar = av_guess_sample_aspect_ratio(
+                fmt_ctx_, st, has_pending_frame_ ? frame_ : nullptr);
+            if (sar.num > 0 && sar.den > 0) {
+                fmt_.sar_num = sar.num;
+                fmt_.sar_den = sar.den;
+            }
+
+            // Preserve color metadata (prefer decoded frame, fall back to codecpar)
+            auto pick_range = [&]() -> int {
+                if (has_pending_frame_ && frame_->color_range != AVCOL_RANGE_UNSPECIFIED)
+                    return static_cast<int>(frame_->color_range);
+                if (dec_ctx_->color_range != AVCOL_RANGE_UNSPECIFIED)
+                    return static_cast<int>(dec_ctx_->color_range);
+                if (av_pix == AV_PIX_FMT_YUVJ420P || av_pix == AV_PIX_FMT_YUVJ422P ||
+                    av_pix == AV_PIX_FMT_YUVJ444P)
+                    return static_cast<int>(AVCOL_RANGE_JPEG);
+                return static_cast<int>(AVCOL_RANGE_UNSPECIFIED);
+            };
+            fmt_.color_range = pick_range();
+            fmt_.color_primaries = static_cast<int>(
+                (has_pending_frame_ && frame_->color_primaries != AVCOL_PRI_UNSPECIFIED)
+                    ? frame_->color_primaries : dec_ctx_->color_primaries);
+            fmt_.color_trc = static_cast<int>(
+                (has_pending_frame_ && frame_->color_trc != AVCOL_TRC_UNSPECIFIED)
+                    ? frame_->color_trc : dec_ctx_->color_trc);
+            fmt_.color_space = static_cast<int>(
+                (has_pending_frame_ && frame_->colorspace != AVCOL_SPC_UNSPECIFIED)
+                    ? frame_->colorspace : dec_ctx_->colorspace);
+            fmt_.chroma_location = static_cast<int>(
+                (has_pending_frame_ && frame_->chroma_location != AVCHROMA_LOC_UNSPECIFIED)
+                    ? frame_->chroma_location : dec_ctx_->chroma_sample_location);
+
+            // Detect field order: prefer decoded frame flags, fall back to codecpar display order
+            if (override_order != FieldOrder::Auto) {
+                fmt_.order = override_order;
+            } else {
+                bool frame_has_interlace = false;
+                bool frame_tff = true;
+                if (has_pending_frame_) {
+#ifdef AV_FRAME_FLAG_INTERLACED
+                    frame_has_interlace = (frame_->flags & AV_FRAME_FLAG_INTERLACED) != 0;
+                    frame_tff           = (frame_->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0;
+#else
+                    frame_has_interlace = (frame_->interlaced_frame != 0);
+                    frame_tff           = (frame_->top_field_first != 0);
+#endif
+                }
+                if (frame_has_interlace) {
+                    fmt_.order = frame_tff ? FieldOrder::TFF : FieldOrder::BFF;
+                } else {
+                    AVFieldOrder fo = st->codecpar->field_order;
+                    // Per libavcodec/defs.h: display order is the second letter:
+                    //   TT / BT = top displayed first (TFF); BB / TB = bottom displayed first (BFF)
+                    if (fo == AV_FIELD_BB || fo == AV_FIELD_TB) {
+                        fmt_.order = FieldOrder::BFF;
+                    } else {
+                        fmt_.order = FieldOrder::TFF;
+                    }
+                }
+            }
+
+            total_frames_ = st->nb_frames > 0 ? st->nb_frames : -1;
+        } catch (...) {
+            cleanup();
+            throw;
+        }
     }
 
-    ~FfmpegReader() override {
+    ~FfmpegReader() override { cleanup(); }
+
+    const VideoFormat& format() const override { return fmt_; }
+    int64_t total_frames_hint() const override { return total_frames_; }
+
+    bool read_frame(PinnedHostFrame& dst) override {
+        if (has_pending_frame_) {
+            has_pending_frame_ = false;
+            copy_avframe_to_pinned(frame_, dst);
+            av_frame_unref(frame_);
+            return true;
+        }
+        if (!decode_next_frame()) return false;
+        copy_avframe_to_pinned(frame_, dst);
+        av_frame_unref(frame_);
+        return true;
+    }
+
+private:
+    void cleanup() {
         if (frame_)   av_frame_free(&frame_);
         if (pkt_)     av_packet_free(&pkt_);
         if (dec_ctx_) avcodec_free_context(&dec_ctx_);
         if (fmt_ctx_) avformat_close_input(&fmt_ctx_);
     }
 
-    const VideoFormat& format() const override { return fmt_; }
-    int64_t total_frames_hint() const override { return total_frames_; }
-
-    bool read_frame(PinnedHostFrame& dst) override {
+    bool decode_next_frame() {
         while (true) {
             int ret = avcodec_receive_frame(dec_ctx_, frame_);
-            if (ret == 0) {
-                copy_avframe_to_pinned(frame_, dst);
-                av_frame_unref(frame_);
-                return true;
-            }
+            if (ret == 0) return true;
             if (ret == AVERROR_EOF) return false;
             if (ret != AVERROR(EAGAIN)) {
                 throw std::runtime_error("FFmpeg decode error");
@@ -307,13 +415,19 @@ public:
             while (true) {
                 int r = av_read_frame(fmt_ctx_, pkt_);
                 if (r < 0) {
-                    avcodec_send_packet(dec_ctx_, nullptr);
+                    int sr = avcodec_send_packet(dec_ctx_, nullptr);
+                    if (sr < 0 && sr != AVERROR_EOF) {
+                        throw std::runtime_error("FFmpeg failed to flush decoder");
+                    }
                     eof_sent_ = true;
                     break;
                 }
                 if (pkt_->stream_index == stream_idx_) {
-                    avcodec_send_packet(dec_ctx_, pkt_);
+                    int sr = avcodec_send_packet(dec_ctx_, pkt_);
                     av_packet_unref(pkt_);
+                    if (sr < 0 && sr != AVERROR(EAGAIN)) {
+                        throw std::runtime_error("FFmpeg failed to send packet to decoder");
+                    }
                     break;
                 }
                 av_packet_unref(pkt_);
@@ -321,14 +435,17 @@ public:
         }
     }
 
-private:
     void copy_avframe_to_pinned(const AVFrame* f, PinnedHostFrame& dst) {
+        if (f->width != fmt_.width || f->height != fmt_.height ||
+            av_to_pixel_format(static_cast<AVPixelFormat>(f->format)) != fmt_.fmt) {
+            throw std::runtime_error("Mid-stream resolution or pixel format change is not supported");
+        }
         int bps = fmt_.bytes_per_sample();
         for (int p = 0; p < 3; ++p) {
             size_t row_bytes = static_cast<size_t>(dst.width[p]) * bps;
             for (int y = 0; y < dst.height[p]; ++y) {
-                std::memcpy(dst.ptr[p] + y * dst.stride[p],
-                            f->data[p] + y * f->linesize[p],
+                std::memcpy(dst.ptr[p] + static_cast<size_t>(y) * dst.stride[p],
+                            f->data[p] + static_cast<ptrdiff_t>(y) * f->linesize[p],
                             row_bytes);
             }
         }
@@ -340,6 +457,7 @@ private:
     AVFrame*         frame_   = nullptr;
     int              stream_idx_ = -1;
     bool             eof_sent_   = false;
+    bool             has_pending_frame_ = false;
     int64_t          total_frames_ = -1;
     VideoFormat      fmt_;
 };
@@ -351,85 +469,101 @@ class FfmpegWriter : public VideoWriter {
 public:
     FfmpegWriter(const std::string& path, const VideoFormat& fmt,
                  const std::string& codec_name, int crf) : fmt_(fmt) {
-        if (avformat_alloc_output_context2(&fmt_ctx_, nullptr, nullptr, path.c_str()) < 0 || !fmt_ctx_) {
-            throw std::runtime_error("FFmpeg failed to allocate output context for: " + path);
-        }
-
-        const AVCodec* enc = nullptr;
-        if (!codec_name.empty()) {
-            enc = avcodec_find_encoder_by_name(codec_name.c_str());
-            if (!enc) throw std::runtime_error("FFmpeg encoder not found: " + codec_name);
-        } else {
-            // Sensible default: libx264 -> ffv1 -> mpeg4
-            enc = avcodec_find_encoder_by_name("libx264");
-            if (!enc) enc = avcodec_find_encoder_by_name("ffv1");
-            if (!enc) enc = avcodec_find_encoder(fmt_ctx_->oformat->video_codec);
-            if (!enc) throw std::runtime_error("No suitable FFmpeg video encoder found");
-        }
-
-        stream_ = avformat_new_stream(fmt_ctx_, nullptr);
-        if (!stream_) throw std::runtime_error("Failed to create output video stream");
-
-        enc_ctx_ = avcodec_alloc_context3(enc);
-        enc_ctx_->width     = fmt_.width;
-        enc_ctx_->height    = fmt_.height;
-        enc_ctx_->pix_fmt   = pixel_format_to_av(fmt_.fmt);
-        enc_ctx_->time_base = AVRational{ fmt_.fps_den, fmt_.fps_num };
-        enc_ctx_->framerate = AVRational{ fmt_.fps_num, fmt_.fps_den };
-        enc_ctx_->thread_count = 0;
-
-        if (fmt_ctx_->oformat->flags & AVFMT_GLOBALHEADER) {
-            enc_ctx_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-        }
-
-        // Apply CRF / preset for x264/x265 if supported
-        if (std::string(enc->name).find("264") != std::string::npos ||
-            std::string(enc->name).find("265") != std::string::npos) {
-            av_opt_set(enc_ctx_->priv_data, "crf", std::to_string(crf).c_str(), 0);
-            av_opt_set(enc_ctx_->priv_data, "preset", "fast", 0);
-        }
-
-        if (avcodec_open2(enc_ctx_, enc, nullptr) < 0) {
-            throw std::runtime_error(std::string("Failed to open encoder: ") + enc->name);
-        }
-
-        if (avcodec_parameters_from_context(stream_->codecpar, enc_ctx_) < 0) {
-            throw std::runtime_error("Failed to copy encoder params to stream");
-        }
-        stream_->time_base = enc_ctx_->time_base;
-
-        if (!(fmt_ctx_->oformat->flags & AVFMT_NOFILE)) {
-            if (avio_open(&fmt_ctx_->pb, path.c_str(), AVIO_FLAG_WRITE) < 0) {
-                throw std::runtime_error("Failed to open output file: " + path);
+        try {
+            if (avformat_alloc_output_context2(&fmt_ctx_, nullptr, nullptr, path.c_str()) < 0 || !fmt_ctx_) {
+                throw std::runtime_error("FFmpeg failed to allocate output context for: " + path);
             }
-        }
-        if (avformat_write_header(fmt_ctx_, nullptr) < 0) {
-            throw std::runtime_error("Failed to write output header");
-        }
 
-        frame_ = av_frame_alloc();
-        frame_->format = enc_ctx_->pix_fmt;
-        frame_->width  = enc_ctx_->width;
-        frame_->height = enc_ctx_->height;
-        if (av_frame_get_buffer(frame_, 32) < 0) {
-            throw std::runtime_error("Failed to allocate output AVFrame buffer");
+            const AVCodec* enc = nullptr;
+            if (!codec_name.empty()) {
+                enc = avcodec_find_encoder_by_name(codec_name.c_str());
+                if (!enc) throw std::runtime_error("FFmpeg encoder not found: " + codec_name);
+            } else {
+                // Sensible default: libx264 -> ffv1 -> mpeg4
+                enc = avcodec_find_encoder_by_name("libx264");
+                if (!enc) enc = avcodec_find_encoder_by_name("ffv1");
+                if (!enc) enc = avcodec_find_encoder(fmt_ctx_->oformat->video_codec);
+                if (!enc) throw std::runtime_error("No suitable FFmpeg video encoder found");
+            }
+
+            stream_ = avformat_new_stream(fmt_ctx_, nullptr);
+            if (!stream_) throw std::runtime_error("Failed to create output video stream");
+
+            enc_ctx_ = avcodec_alloc_context3(enc);
+            if (!enc_ctx_) throw std::runtime_error("Failed to allocate encoder context");
+            enc_ctx_->width     = fmt_.width;
+            enc_ctx_->height    = fmt_.height;
+            enc_ctx_->pix_fmt   = pixel_format_to_av(fmt_.fmt);
+            enc_ctx_->time_base = AVRational{ fmt_.fps_den, fmt_.fps_num };
+            enc_ctx_->framerate = AVRational{ fmt_.fps_num, fmt_.fps_den };
+            if (fmt_.sar_num > 0 && fmt_.sar_den > 0) {
+                enc_ctx_->sample_aspect_ratio = AVRational{ fmt_.sar_num, fmt_.sar_den };
+                stream_->sample_aspect_ratio  = enc_ctx_->sample_aspect_ratio;
+            }
+            enc_ctx_->color_range     = static_cast<AVColorRange>(fmt_.color_range);
+            enc_ctx_->color_primaries = static_cast<AVColorPrimaries>(fmt_.color_primaries);
+            enc_ctx_->color_trc       = static_cast<AVColorTransferCharacteristic>(fmt_.color_trc);
+            enc_ctx_->colorspace      = static_cast<AVColorSpace>(fmt_.color_space);
+            enc_ctx_->chroma_sample_location = static_cast<AVChromaLocation>(fmt_.chroma_location);
+            enc_ctx_->field_order     = AV_FIELD_PROGRESSIVE;
+            enc_ctx_->thread_count    = 0;
+
+            if (fmt_ctx_->oformat->flags & AVFMT_GLOBALHEADER) {
+                enc_ctx_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+            }
+
+            // Apply CRF / preset for x264/x265 if supported
+            if (std::string(enc->name).find("264") != std::string::npos ||
+                std::string(enc->name).find("265") != std::string::npos) {
+                av_opt_set(enc_ctx_->priv_data, "crf", std::to_string(crf).c_str(), 0);
+                av_opt_set(enc_ctx_->priv_data, "preset", "fast", 0);
+            }
+
+            if (avcodec_open2(enc_ctx_, enc, nullptr) < 0) {
+                throw std::runtime_error(std::string("Failed to open encoder: ") + enc->name);
+            }
+
+            if (avcodec_parameters_from_context(stream_->codecpar, enc_ctx_) < 0) {
+                throw std::runtime_error("Failed to copy encoder params to stream");
+            }
+            stream_->time_base = enc_ctx_->time_base;
+
+            if (!(fmt_ctx_->oformat->flags & AVFMT_NOFILE)) {
+                if (avio_open(&fmt_ctx_->pb, path.c_str(), AVIO_FLAG_WRITE) < 0) {
+                    throw std::runtime_error("Failed to open output file: " + path);
+                }
+            }
+            if (avformat_write_header(fmt_ctx_, nullptr) < 0) {
+                throw std::runtime_error("Failed to write output header");
+            }
+            header_written_ = true;
+
+            frame_ = av_frame_alloc();
+            if (!frame_) throw std::runtime_error("Failed to allocate output AVFrame");
+            frame_->format          = enc_ctx_->pix_fmt;
+            frame_->width           = enc_ctx_->width;
+            frame_->height          = enc_ctx_->height;
+            frame_->color_range     = enc_ctx_->color_range;
+            frame_->color_primaries = enc_ctx_->color_primaries;
+            frame_->color_trc       = enc_ctx_->color_trc;
+            frame_->colorspace      = enc_ctx_->colorspace;
+            frame_->chroma_location = enc_ctx_->chroma_sample_location;
+            if (av_frame_get_buffer(frame_, 32) < 0) {
+                throw std::runtime_error("Failed to allocate output AVFrame buffer");
+            }
+            pkt_ = av_packet_alloc();
+            if (!pkt_) throw std::runtime_error("Failed to allocate output AVPacket");
+        } catch (...) {
+            cleanup();
+            throw;
         }
-        pkt_ = av_packet_alloc();
     }
 
     ~FfmpegWriter() override {
-        if (!finished_) {
+        if (!finished_ && header_written_) {
             try { finish(); } catch (...) {}
         }
-        if (pkt_)     av_packet_free(&pkt_);
-        if (frame_)   av_frame_free(&frame_);
-        if (enc_ctx_) avcodec_free_context(&enc_ctx_);
-        if (fmt_ctx_) {
-            if (!(fmt_ctx_->oformat->flags & AVFMT_NOFILE) && fmt_ctx_->pb) {
-                avio_closep(&fmt_ctx_->pb);
-            }
-            avformat_free_context(fmt_ctx_);
-        }
+        cleanup();
     }
 
     void write_frame(const PinnedHostFrame& src) override {
@@ -440,8 +574,8 @@ public:
         for (int p = 0; p < 3; ++p) {
             size_t row_bytes = static_cast<size_t>(src.width[p]) * bps;
             for (int y = 0; y < src.height[p]; ++y) {
-                std::memcpy(frame_->data[p] + y * frame_->linesize[p],
-                            src.ptr[p] + y * src.stride[p],
+                std::memcpy(frame_->data[p] + static_cast<size_t>(y) * frame_->linesize[p],
+                            src.ptr[p] + static_cast<size_t>(y) * src.stride[p],
                             row_bytes);
             }
         }
@@ -456,12 +590,30 @@ public:
     void finish() override {
         if (finished_) return;
         finished_ = true;
-        avcodec_send_frame(enc_ctx_, nullptr);
+        if (!header_written_) return;
+        if (avcodec_send_frame(enc_ctx_, nullptr) < 0) {
+            throw std::runtime_error("Error flushing FFmpeg encoder");
+        }
         drain_packets();
-        av_write_trailer(fmt_ctx_);
+        if (av_write_trailer(fmt_ctx_) < 0) {
+            throw std::runtime_error("Error writing FFmpeg output trailer");
+        }
     }
 
 private:
+    void cleanup() {
+        if (pkt_)     av_packet_free(&pkt_);
+        if (frame_)   av_frame_free(&frame_);
+        if (enc_ctx_) avcodec_free_context(&enc_ctx_);
+        if (fmt_ctx_) {
+            if (!(fmt_ctx_->oformat->flags & AVFMT_NOFILE) && fmt_ctx_->pb) {
+                avio_closep(&fmt_ctx_->pb);
+            }
+            avformat_free_context(fmt_ctx_);
+            fmt_ctx_ = nullptr;
+        }
+    }
+
     void drain_packets() {
         while (true) {
             int ret = avcodec_receive_packet(enc_ctx_, pkt_);
@@ -470,8 +622,11 @@ private:
             if (pkt_->duration <= 0) pkt_->duration = 1;
             av_packet_rescale_ts(pkt_, enc_ctx_->time_base, stream_->time_base);
             pkt_->stream_index = stream_->index;
-            av_interleaved_write_frame(fmt_ctx_, pkt_);
+            int wr = av_interleaved_write_frame(fmt_ctx_, pkt_);
             av_packet_unref(pkt_);
+            if (wr < 0) {
+                throw std::runtime_error("Error muxing packet to FFmpeg output");
+            }
         }
     }
 
@@ -481,7 +636,8 @@ private:
     AVFrame*         frame_   = nullptr;
     AVPacket*        pkt_     = nullptr;
     int64_t          pts_     = 0;
-    bool             finished_ = false;
+    bool             finished_       = false;
+    bool             header_written_ = false;
     VideoFormat      fmt_;
 };
 

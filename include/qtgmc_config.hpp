@@ -81,6 +81,13 @@ struct VideoFormat {
     int height      = 0;
     int fps_num     = 25;
     int fps_den     = 1;
+    int sar_num     = 1;
+    int sar_den     = 1;
+    int color_range     = 0; // AVColorRange (0=unspecified, 1=MPEG/TV, 2=JPEG/PC)
+    int color_primaries = 2; // AVColorPrimaries (2=unspecified)
+    int color_trc       = 2; // AVColorTransferCharacteristic (2=unspecified)
+    int color_space     = 2; // AVColorSpace (2=unspecified)
+    int chroma_location = 0; // AVChromaLocation (0=unspecified)
     PixelFormat fmt = PixelFormat::YUV420P;
     FieldOrder order = FieldOrder::TFF;
 
