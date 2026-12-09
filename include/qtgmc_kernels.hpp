@@ -66,7 +66,6 @@ void launch_build_pyramid(const GpuPlane& base, GpuPyramid& pyr, hipStream_t str
 // ---- Hierarchical GPU Motion Estimation (Wavefront-32 optimized) ----
 struct MeWorkspace {
     MotionField coarse_tmp[GpuPyramid::MAX_LEVELS];
-    MotionField ping_pong;
 
     void alloc(int w, int h, int bs, int ov) {
         free();
@@ -80,12 +79,10 @@ struct MeWorkspace {
             ch = (ch + 1) / 2;
             if (cw < 32 || ch < 32) break;
         }
-        ping_pong.alloc(w, h, bs, ov);
     }
 
     void free() {
         for (int l = 0; l < GpuPyramid::MAX_LEVELS; ++l) coarse_tmp[l].free();
-        ping_pong.free();
     }
 };
 
@@ -110,7 +107,7 @@ void launch_motion_recalculate(const GpuPlane& curr_y, const GpuPyramid& curr_py
 void launch_mdegrain(const GpuPlane& curr,
                      const GpuPlane* const* b_refs, const MotionField* const* b_mvs,
                      const GpuPlane* const* f_refs, const MotionField* const* f_mvs,
-                     int radius, float th_sad, float th_scd1, int th_scd2,
+                     int radius, float th_sad, int th_scd2,
                      bool is_binomial_tr1, float chroma_scale_x, float chroma_scale_y,
                      GpuPlane& dst, hipStream_t stream);
 
@@ -203,7 +200,7 @@ void launch_show_noise(const GpuPlane& noise, float show_scale,
 //   mode == Adaptive: outlier-rejected consensus blend (GPU modernization)
 void launch_me_fusion_select(const GpuPlane* const* candidates, int num_cands,
                              const GpuPlane& bob_ref, FusionMode mode,
-                             GpuPlane& dst, GpuPlane& tmp_avg, GpuPlane& tmp_blur,
+                             GpuPlane& dst, GpuPlane& tmp_avg,
                              hipStream_t stream);
 
 // Merge two MotionFields (same grid) by picking the lower-SAD vector per block

@@ -96,6 +96,11 @@ inline hipError_t hipEventSynchronize(hipEvent_t event) {
 inline hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t stop) {
     return cudaEventElapsedTime(ms, start, stop);
 }
+inline hipError_t hipGetLastError() {
+    return cudaGetLastError();
+}
+
+#define QTGMC_MEMCPY_FROM_SYMBOL(dst, sym, sz) cudaMemcpyFromSymbol((dst), (sym), (sz))
 
 #ifndef hipLaunchKernelGGL
 #define hipLaunchKernelGGL(kernel, grid, block, shmem, stream, ...) \
@@ -106,5 +111,7 @@ inline hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t st
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+
+#define QTGMC_MEMCPY_FROM_SYMBOL(dst, sym, sz) hipMemcpyFromSymbol((dst), HIP_SYMBOL(sym), (sz))
 
 #endif

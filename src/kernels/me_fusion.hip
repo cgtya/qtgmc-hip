@@ -24,26 +24,36 @@ __global__ QTGMC_LAUNCH_BOUNDS_2D
 void fusion_mean_h_blur_kernel(CandPack8 cands, int num_cands,
                                float* __restrict__ tmp_h, int sth,
                                int w, int h) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int bx0 = blockIdx.x * 32;
+    const int x = bx0 + tx;
+    const int y = blockIdx.y * 8 + ty;
+
+    // LDS tile: 8 rows x (32 + 4 halo) columns -> ~5x less global memory traffic
+    __shared__ float s_mean[8][36];
+    const float inv_n = 1.0f / static_cast<float>(num_cands);
+
+    if (y < h) {
+        for (int col = tx; col < 36; col += 32) {
+            int xx = clamp_i(bx0 + col - 2, 0, w - 1);
+            float sum = 0.0f;
+            for (int i = 0; i < num_cands; ++i) {
+                sum += cands.ptr[i][y * cands.stride[i] + xx];
+            }
+            s_mean[ty][col] = sum * inv_n;
+        }
+    }
+    __syncthreads();
+
     if (x >= w || y >= h) return;
 
-    float inv_n = 1.0f / static_cast<float>(num_cands);
-    auto mean_at = [&](int xx) -> float {
-        xx = clamp_i(xx, 0, w - 1);
-        float sum = 0.0f;
-        for (int i = 0; i < num_cands; ++i) {
-            sum += cands.ptr[i][y * cands.stride[i] + xx];
-        }
-        return sum * inv_n;
-    };
-
     // Separable Gaussian p=2 low-pass filter matching M_QTGMC GetSharpest2
-    tmp_h[y * sth + x] = 0.06136f * mean_at(x - 2) +
-                         0.24477f * mean_at(x - 1) +
-                         0.38774f * mean_at(x    ) +
-                         0.24477f * mean_at(x + 1) +
-                         0.06136f * mean_at(x + 2);
+    tmp_h[y * sth + x] = 0.06136f * s_mean[ty][tx + 0] +
+                         0.24477f * s_mean[ty][tx + 1] +
+                         0.38774f * s_mean[ty][tx + 2] +
+                         0.24477f * s_mean[ty][tx + 3] +
+                         0.06136f * s_mean[ty][tx + 4];
 }
 
 __global__ QTGMC_LAUNCH_BOUNDS_2D
@@ -113,6 +123,19 @@ __device__ __forceinline__ float median9_f(float a[9]) {
     return a[4];
 }
 
+__device__ __forceinline__ float median_n_f(float a[9], int n) {
+    for (int i = 1; i < n; ++i) {
+        float key = a[i];
+        int j = i - 1;
+        while (j >= 0 && a[j] > key) {
+            a[j + 1] = a[j];
+            --j;
+        }
+        a[j + 1] = key;
+    }
+    return (n & 1) ? a[n >> 1] : (0.5f * (a[(n >> 1) - 1] + a[n >> 1]));
+}
+
 __global__ QTGMC_LAUNCH_BOUNDS_2D
 void fusion_median_kernel(CandPack8 cands, int num_cands,
                           const float* __restrict__ bob_ref, int sb,
@@ -124,11 +147,11 @@ void fusion_median_kernel(CandPack8 cands, int num_cands,
     float ref = bob_ref[y * sb + x];
     float out;
 
-    if (num_cands <= 2) {
+    if (num_cands == 2) {
         float c0 = cands.ptr[0][y * cands.stride[0] + x];
-        float c1 = (num_cands == 2) ? cands.ptr[1][y * cands.stride[1] + x] : c0;
+        float c1 = cands.ptr[1][y * cands.stride[1] + x];
         out = median3_f(c0, c1, ref);
-    } else if (num_cands <= 4) {
+    } else if (num_cands == 4) {
         float a[5];
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -136,7 +159,7 @@ void fusion_median_kernel(CandPack8 cands, int num_cands,
         }
         a[4] = ref;
         out = median5_f(a);
-    } else {
+    } else if (num_cands == 8) {
         float a[9];
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -144,6 +167,13 @@ void fusion_median_kernel(CandPack8 cands, int num_cands,
         }
         a[8] = ref;
         out = median9_f(a);
+    } else {
+        float a[9];
+        for (int i = 0; i < num_cands; ++i) {
+            a[i] = cands.ptr[i][y * cands.stride[i] + x];
+        }
+        a[num_cands] = ref;
+        out = median_n_f(a, num_cands + 1);
     }
 
     dst[y * sd + x] = fminf(fmaxf(out, 0.0f), 255.0f);
@@ -172,14 +202,20 @@ void fusion_adaptive_kernel(CandPack8 cands, int num_cands,
 
     // Compute robust center (median with bob tie-breaker)
     float med;
-    if (num_cands <= 2) {
-        med = median3_f(v[0], (num_cands == 2 ? v[1] : v[0]), bob_ref[y * sb + x]);
-    } else if (num_cands <= 4) {
-        float a[5] = { v[0], v[1], v[2], v[3], bob_ref[y * sb + x] };
+    float ref = bob_ref[y * sb + x];
+    if (num_cands == 2) {
+        med = median3_f(v[0], v[1], ref);
+    } else if (num_cands == 4) {
+        float a[5] = { v[0], v[1], v[2], v[3], ref };
         med = median5_f(a);
-    } else {
-        float a[9] = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], bob_ref[y * sb + x] };
+    } else if (num_cands == 8) {
+        float a[9] = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], ref };
         med = median9_f(a);
+    } else {
+        float a[9];
+        for (int i = 0; i < num_cands; ++i) a[i] = v[i];
+        a[num_cands] = ref;
+        med = median_n_f(a, num_cands + 1);
     }
 
     // MAD (median absolute deviation) scale estimate
@@ -208,21 +244,35 @@ void fusion_adaptive_kernel(CandPack8 cands, int num_cands,
 
 // ============================================================================
 // 4. Motion Field Min-SAD Merger (keeps best vectors across same-grid branches)
+//    Note: `a` and `dst` may alias (in-place merge), so no __restrict__ on them.
 // ============================================================================
-__global__ void merge_mv_min_sad_kernel(const MotionVector* __restrict__ a,
+__global__ void merge_mv_min_sad_kernel(const MotionVector* a,
                                         const MotionVector* __restrict__ b,
-                                        MotionVector* __restrict__ dst,
+                                        MotionVector* dst,
                                         int total_blocks, float th_scd1,
                                         int* __restrict__ d_bad_blocks) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_blocks) return;
+    __shared__ int s_bad;
+    if (threadIdx.x == 0) s_bad = 0;
+    __syncthreads();
 
-    MotionVector ma = a[idx];
-    MotionVector mb = b[idx];
-    MotionVector best = (mb.sad < ma.sad) ? mb : ma;
-    dst[idx] = best;
-    if (best.sad > th_scd1) {
-        atomicAdd(d_bad_blocks, 1);
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t is_bad = 0u;
+    if (idx < total_blocks) {
+        MotionVector ma = a[idx];
+        MotionVector mb = b[idx];
+        MotionVector best = (mb.sad < ma.sad) ? mb : ma;
+        dst[idx] = best;
+        if (best.sad > th_scd1) is_bad = 1u;
+    }
+
+    // Reduce within 32-lane sub-warp, then accumulate once per 32-lane group in LDS
+    uint32_t w_bad = arch::wave32_sum_u32(is_bad);
+    if ((threadIdx.x & 31) == 0 && w_bad > 0u) {
+        atomicAdd(&s_bad, static_cast<int>(w_bad));
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && s_bad > 0) {
+        atomicAdd(d_bad_blocks, s_bad);
     }
 }
 
@@ -231,9 +281,10 @@ __global__ void merge_mv_min_sad_kernel(const MotionVector* __restrict__ a,
 // ============================================================================
 void launch_me_fusion_select(const GpuPlane* const* candidates, int num_cands,
                              const GpuPlane& bob_ref, FusionMode mode,
-                             GpuPlane& dst, GpuPlane& tmp_avg, GpuPlane& /*tmp_blur*/,
+                             GpuPlane& dst, GpuPlane& tmp_avg,
                              hipStream_t stream) {
-    if (num_cands <= 1) {
+    if (num_cands <= 0) return;
+    if (num_cands == 1) {
         launch_copy_plane(*candidates[0], dst, stream);
         return;
     }
@@ -269,6 +320,7 @@ void launch_merge_mv_min_sad(const MotionField& a, const MotionField& b,
                              MotionField& dst, float th_scd1, hipStream_t stream) {
     int total = dst.total_blocks();
     HIP_CHECK(hipMemsetAsync(dst.d_bad_blocks, 0, sizeof(int), stream));
+    if (total <= 0) return;
     dim3 block(256);
     dim3 grid((total + block.x - 1) / block.x);
     hipLaunchKernelGGL(merge_mv_min_sad_kernel, grid, block, 0, stream,

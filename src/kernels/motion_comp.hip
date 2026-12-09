@@ -21,14 +21,35 @@ __device__ __forceinline__ float catmull_rom_4(float p0, float p1, float p2, flo
 
 __device__ __forceinline__ float sample_bicubic(const float* __restrict__ p, int s,
                                                 int w, int h, float fx, float fy) {
+    if (!isfinite(fx) || !isfinite(fy)) {
+        fx = 0.0f;
+        fy = 0.0f;
+    } else {
+        fx = fminf(fmaxf(fx, -1.0f), static_cast<float>(w));
+        fy = fminf(fmaxf(fy, -1.0f), static_cast<float>(h));
+    }
     int x0 = static_cast<int>(floorf(fx));
     int y0 = static_cast<int>(floorf(fy));
     float tx = fx - static_cast<float>(x0);
     float ty = fy - static_cast<float>(y0);
 
-    // Fast path for exact integer coordinates (huge win for FPEL & static blocks!)
+    // Fast paths for exact integer & 1D axis-aligned coordinates
     if (tx == 0.0f && ty == 0.0f) {
         return p[clamp_i(y0, 0, h - 1) * s + clamp_i(x0, 0, w - 1)];
+    }
+    if (ty == 0.0f) {
+        const float* r = p + clamp_i(y0, 0, h - 1) * s;
+        float v = catmull_rom_4(r[clamp_i(x0 - 1, 0, w - 1)], r[clamp_i(x0, 0, w - 1)],
+                                r[clamp_i(x0 + 1, 0, w - 1)], r[clamp_i(x0 + 2, 0, w - 1)], tx);
+        return fminf(fmaxf(v, 0.0f), 255.0f);
+    }
+    if (tx == 0.0f) {
+        int xx = clamp_i(x0, 0, w - 1);
+        float v = catmull_rom_4(p[clamp_i(y0 - 1, 0, h - 1) * s + xx],
+                                p[clamp_i(y0,     0, h - 1) * s + xx],
+                                p[clamp_i(y0 + 1, 0, h - 1) * s + xx],
+                                p[clamp_i(y0 + 2, 0, h - 1) * s + xx], ty);
+        return fminf(fmaxf(v, 0.0f), 255.0f);
     }
 
     int xs[4] = {
@@ -57,7 +78,7 @@ __device__ __forceinline__ float overlap_window_1d(float local_pos, float bs) {
 
 // Exact MVTools Wiener weight: max(0, (ThSAD^2 - SAD^2) / (ThSAD^2 + SAD^2))
 __device__ __forceinline__ float mvtools_wiener_weight(float sad, float th_sad) {
-    if (sad >= th_sad) return 0.0f;
+    if (!(sad < th_sad)) return 0.0f;
     float s2 = sad * sad;
     float t2 = th_sad * th_sad;
     return (t2 - s2) / (t2 + s2 + 1e-6f);
@@ -95,7 +116,7 @@ struct OverlapPatch {
                 float local_x = lx - static_cast<float>(bx * step);
                 if (local_x < 0.0f || local_x >= fbs) continue;
                 float wx = overlap_window_1d(local_x, fbs);
-                float w = wx * wy + 1e-4f;
+                float w = wx * wy + 1e-7f;
                 blk_idx[count] = by * bx_cnt + bx;
                 win[count]     = w;
                 wsum += w;
@@ -117,16 +138,18 @@ struct OverlapPatch {
     }
 };
 
-// Evaluate overlap-add motion-compensated sample & Wiener weight using precomputed OverlapPatch
+// Evaluate overlap-add weighted sum (out_wval = sum(w_i * sample_i)) and total weight
+// Uses MV deduplication across the 2x2 overlapping blocks so identical MVs sample only once!
 __device__ __forceinline__ void eval_mc_overlap(
     const OverlapPatch& patch, int x, int y, float cx_scale, float cy_scale,
     const float* __restrict__ ref, int ref_stride, int w, int h,
     const MotionVector* __restrict__ mvs, const int* __restrict__ d_bad_blocks,
     int total_blks, float th_sad, int th_scd2,
-    float& out_val, float& out_weight)
+    float& out_wval, float& out_weight)
 {
-    if (*d_bad_blocks * 255 > total_blks * th_scd2) {
-        out_val    = 0.0f;
+    if (static_cast<int64_t>(*d_bad_blocks) * 255 >
+        static_cast<int64_t>(total_blks) * static_cast<int64_t>(th_scd2)) {
+        out_wval   = 0.0f;
         out_weight = 0.0f;
         return;
     }
@@ -136,20 +159,42 @@ __device__ __forceinline__ void eval_mc_overlap(
     float fx_base = static_cast<float>(x);
     float fy_base = static_cast<float>(y);
 
+    float cached_dx[4];
+    float cached_dy[4];
+    float cached_smp[4];
+    int   n_cached = 0;
+
     for (int i = 0; i < patch.count; ++i) {
         MotionVector mv = mvs[patch.blk_idx[i]];
         float w_sad = mvtools_wiener_weight(mv.sad, th_sad);
         if (w_sad <= 0.0f) continue;
-        float sample = sample_bicubic(ref, ref_stride, w, h,
-                                      fmaf(mv.dx, cx_scale, fx_base),
-                                      fmaf(mv.dy, cy_scale, fy_base));
+
+        float sample = 0.0f;
+        bool hit = false;
+        for (int c = 0; c < n_cached; ++c) {
+            if (cached_dx[c] == mv.dx && cached_dy[c] == mv.dy) {
+                sample = cached_smp[c];
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) {
+            sample = sample_bicubic(ref, ref_stride, w, h,
+                                    fmaf(mv.dx, cx_scale, fx_base),
+                                    fmaf(mv.dy, cy_scale, fy_base));
+            cached_dx[n_cached]  = mv.dx;
+            cached_dy[n_cached]  = mv.dy;
+            cached_smp[n_cached] = sample;
+            ++n_cached;
+        }
+
         float ww = patch.win[i] * w_sad;
         acc_val = fmaf(ww, sample, acc_val);
         acc_w  += ww;
     }
 
     out_weight = acc_w;
-    out_val    = (acc_w > 1e-6f) ? (acc_val / acc_w) : 0.0f;
+    out_wval   = acc_val;
 }
 
 // ============================================================================
@@ -181,24 +226,26 @@ void mdegrain_kernel(const float* __restrict__ curr, int cs,
     patch.init(x, y, cx_scale, cy_scale, bx_cnt, by_cnt, bs, step);
 
     if (is_binomial_tr1) {
-        float vb1, wb1, vf1, wf1;
+        float wvb1, wb1, wvf1, wf1;
         eval_mc_overlap(patch, x, y, cx_scale, cy_scale, refs.ptr[0], refs.stride[0], w, h,
-                        refs.mvs[0], refs.bad[0], total_blks, th_sad, th_scd2, vb1, wb1);
+                        refs.mvs[0], refs.bad[0], total_blks, th_sad, th_scd2, wvb1, wb1);
         eval_mc_overlap(patch, x, y, cx_scale, cy_scale, refs.ptr[1], refs.stride[1], w, h,
-                        refs.mvs[1], refs.bad[1], total_blks, th_sad, th_scd2, vf1, wf1);
-        float d1 = (v_curr + wb1 * vb1 + wf1 * vf1) / (1.0f + wb1 + wf1);
+                        refs.mvs[1], refs.bad[1], total_blks, th_sad, th_scd2, wvf1, wf1);
+        float d1 = (v_curr + wvb1 + wvf1) / (1.0f + wb1 + wf1);
 
+        float out;
         if (radius == 1) {
-            dst[y * ds + x] = fmaf(0.75f, d1, 0.25f * v_curr);
+            out = fmaf(0.75f, d1, 0.25f * v_curr);
         } else {
-            float vb2, wb2, vf2, wf2;
+            float wvb2, wb2, wvf2, wf2;
             eval_mc_overlap(patch, x, y, cx_scale, cy_scale, refs.ptr[2], refs.stride[2], w, h,
-                            refs.mvs[2], refs.bad[2], total_blks, th_sad, th_scd2, vb2, wb2);
+                            refs.mvs[2], refs.bad[2], total_blks, th_sad, th_scd2, wvb2, wb2);
             eval_mc_overlap(patch, x, y, cx_scale, cy_scale, refs.ptr[3], refs.stride[3], w, h,
-                            refs.mvs[3], refs.bad[3], total_blks, th_sad, th_scd2, vf2, wf2);
-            float d2 = (v_curr + wb2 * vb2 + wf2 * vf2) / (1.0f + wb2 + wf2);
-            dst[y * ds + x] = 0.75f * d1 + 0.1875f * d2 + 0.0625f * v_curr;
+                            refs.mvs[3], refs.bad[3], total_blks, th_sad, th_scd2, wvf2, wf2);
+            float d2 = (v_curr + wvb2 + wvf2) / (1.0f + wb2 + wf2);
+            out = 0.75f * d1 + 0.1875f * d2 + 0.0625f * v_curr;
         }
+        dst[y * ds + x] = fminf(fmaxf(out, 0.0f), 255.0f);
         return;
     }
 
@@ -206,10 +253,10 @@ void mdegrain_kernel(const float* __restrict__ curr, int cs,
     float den = 1.0f;
     int n_refs = radius * 2;
     for (int i = 0; i < n_refs; ++i) {
-        float rv, rw;
+        float rwv, rw;
         eval_mc_overlap(patch, x, y, cx_scale, cy_scale, refs.ptr[i], refs.stride[i], w, h,
-                        refs.mvs[i], refs.bad[i], total_blks, th_sad, th_scd2, rv, rw);
-        num = fmaf(rw, rv, num);
+                        refs.mvs[i], refs.bad[i], total_blks, th_sad, th_scd2, rwv, rw);
+        num += rwv;
         den += rw;
     }
     dst[y * ds + x] = fminf(fmaxf(num / den, 0.0f), 255.0f);
@@ -240,15 +287,18 @@ void temporal_minmax_kernel(const float* __restrict__ curr, int cs,
     float vmin = v_curr;
     float vmax = v_curr;
 
+    // Select nearest block center (eliminates overlap/2 spatial shift)
     float lx = (static_cast<float>(x) + 0.5f) / cx_scale - 0.5f;
     float ly = (static_cast<float>(y) + 0.5f) / cy_scale - 0.5f;
-    int bx = clamp_i(static_cast<int>(floorf(lx)) / step, 0, bx_cnt - 1);
-    int by = clamp_i(static_cast<int>(floorf(ly)) / step, 0, by_cnt - 1);
+    float half_ov = 0.5f * static_cast<float>(bs - step);
+    int bx = clamp_i(static_cast<int>(floorf((lx - half_ov) / static_cast<float>(step))), 0, bx_cnt - 1);
+    int by = clamp_i(static_cast<int>(floorf((ly - half_ov) / static_cast<float>(step))), 0, by_cnt - 1);
     int total_blks = bx_cnt * by_cnt;
     int blk_idx = by * bx_cnt + bx;
 
     for (int i = 0; i < num_refs; ++i) {
-        if (*refs.bad[i] * 255 > total_blks * th_scd2) continue;
+        if (static_cast<int64_t>(*refs.bad[i]) * 255 >
+            static_cast<int64_t>(total_blks) * static_cast<int64_t>(th_scd2)) continue;
         MotionVector mv = refs.mvs[i][blk_idx];
         float s = sample_bicubic(refs.ptr[i], refs.stride[i], w, h,
                                  fmaf(mv.dx, cx_scale, static_cast<float>(x)),
@@ -267,13 +317,14 @@ void temporal_minmax_kernel(const float* __restrict__ curr, int cs,
 void launch_mdegrain(const GpuPlane& curr,
                      const GpuPlane* const* b_refs, const MotionField* const* b_mvs,
                      const GpuPlane* const* f_refs, const MotionField* const* f_mvs,
-                     int radius, float th_sad, float /*th_scd1*/, int th_scd2,
+                     int radius, float th_sad, int th_scd2,
                      bool is_binomial_tr1, float chroma_scale_x, float chroma_scale_y,
                      GpuPlane& dst, hipStream_t stream) {
     if (radius <= 0) {
         launch_copy_plane(curr, dst, stream);
         return;
     }
+    if (radius > 3) radius = 3;
 
     RefPack pack{};
     for (int r = 0; r < radius; ++r) {
@@ -305,8 +356,14 @@ void launch_temporal_minmax(const GpuPlane& curr,
                             int num_refs, int th_scd2,
                             float chroma_scale_x, float chroma_scale_y,
                             GpuPlane& out_min, GpuPlane& out_max, hipStream_t stream) {
+    int n = (num_refs > 4) ? 4 : num_refs;
+    if (n <= 0) {
+        launch_copy_plane(curr, out_min, stream);
+        launch_copy_plane(curr, out_max, stream);
+        return;
+    }
     MinMaxRefPack pack{};
-    for (int i = 0; i < num_refs && i < 4; ++i) {
+    for (int i = 0; i < n; ++i) {
         pack.ptr[i]    = refs[i]->ptr;
         pack.stride[i] = refs[i]->stride;
         pack.mvs[i]    = mvs[i]->d_mvs;
@@ -318,7 +375,7 @@ void launch_temporal_minmax(const GpuPlane& curr,
     dim3 block(32, 8);
     dim3 grid((out_min.width + block.x - 1) / block.x, (out_min.height + block.y - 1) / block.y);
     hipLaunchKernelGGL(temporal_minmax_kernel, grid, block, 0, stream,
-                       curr.ptr, curr.stride, pack, num_refs,
+                       curr.ptr, curr.stride, pack, n,
                        out_min.width, out_min.height, mvs[0]->bx, mvs[0]->by, bs, step,
                        th_scd2, chroma_scale_x, chroma_scale_y,
                        out_min.ptr, out_min.stride, out_max.ptr, out_max.stride);

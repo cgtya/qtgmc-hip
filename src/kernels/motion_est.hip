@@ -478,26 +478,24 @@ void me_regularize_kernel(const uint8_t* __restrict__ curr, int cs,
                           const uint8_t* __restrict__ ref,  int rs,
                           int w, int h, int bs, int step,
                           int bx_cnt, int by_cnt,
-                          const MotionVector* __restrict__ in_mvs,
-                          MotionVector* __restrict__ out_mvs,
+                          MotionVector* __restrict__ mvs,
                           float lambda_norm, int parity_pass) {
     const int lane = threadIdx.x;
-    const int blk_linear = blockIdx.x * blockDim.y + threadIdx.y;
-    if (blk_linear >= bx_cnt * by_cnt) return;
+    const int half_bx = (bx_cnt + 1) >> 1;
+    const int slot = blockIdx.x * blockDim.y + threadIdx.y;
+    if (slot >= by_cnt * half_bx) return;
 
-    const int bx = blk_linear % bx_cnt;
-    const int by = blk_linear / bx_cnt;
+    const int by = slot / half_bx;
+    const int bx = (slot % half_bx) * 2 + ((by ^ parity_pass) & 1);
+    if (bx >= bx_cnt) return;
 
-    MotionVector self = in_mvs[blk_linear];
-    if (((bx + by) & 1) != parity_pass) {
-        if (lane == 0) out_mvs[blk_linear] = self;
-        return;
-    }
+    const int blk_linear = by * bx_cnt + bx;
+    MotionVector self = mvs[blk_linear];
 
     auto ld = [&](int ix, int iy) {
         ix = clamp_i(ix, 0, bx_cnt - 1);
         iy = clamp_i(iy, 0, by_cnt - 1);
-        return in_mvs[iy * bx_cnt + ix];
+        return mvs[iy * bx_cnt + ix];
     };
 
     MotionVector ml = ld(bx - 1, by);
@@ -531,10 +529,7 @@ void me_regularize_kernel(const uint8_t* __restrict__ curr, int cs,
     for (int i = 0; i < 5; ++i) {
         if (cxs[i] != best_dx || cys[i] != best_dy) { any_diff = true; break; }
     }
-    if (!any_diff) {
-        if (lane == 0) out_mvs[blk_linear] = self;
-        return;
-    }
+    if (!any_diff) return;
 
     auto pen = [&](float dx, float dy) {
         float ddx = dx - med_x;
@@ -572,7 +567,7 @@ void me_regularize_kernel(const uint8_t* __restrict__ curr, int cs,
     }
 
     if (lane == 0) {
-        out_mvs[blk_linear] = MotionVector{
+        mvs[blk_linear] = MotionVector{
             static_cast<float>(best_dx),
             static_cast<float>(best_dy),
             best_sad, 0.0f
@@ -584,10 +579,37 @@ void me_regularize_kernel(const uint8_t* __restrict__ curr, int cs,
 // 4. LDS-Cached Sub-Pixel Refinement (HPEL / QPEL) + Optional Chroma + SCD
 //    - RDNA 4 (gfx12): stores LDS tile in FP16 (__half -> 2x smaller LDS footprint!)
 //      and evaluates horizontal pixel pairs using packed __half2 (v_pk_fma_f16)!
-//    - RDNA 1/2/3: clean float32 LDS tile + 6-instruction DPP wave32_sum_f32!
+//    - RDNA 1/2/3 & CUDA: clean float32 LDS tile + 6-instruction DPP/warp reduction!
 //    - Uses safe __syncthreads() across entire workgroup (100% Wave32 & Wave64 safe).
 // ============================================================================
 static constexpr int SUBPEL_WAVES_PER_WG = 4;
+
+// Device-compiled element size queried by host to guarantee exact LDS sizing across
+// fat binaries and any GPU architecture (never overflows dynamic shared memory).
+__device__ __constant__ uint32_t k_subpel_lds_elem_sz =
+#if QTGMC_IS_RDNA4
+    static_cast<uint32_t>(sizeof(__half));
+#else
+    static_cast<uint32_t>(sizeof(float));
+#endif
+
+static size_t query_subpel_lds_elem_sz() {
+    static thread_local int    cached_dev = -1;
+    static thread_local size_t cached_sz  = sizeof(float);
+    int cur_dev = 0;
+    if (hipGetDevice(&cur_dev) != hipSuccess) return sizeof(float);
+    if (cur_dev != cached_dev) {
+        uint32_t dev_sz = static_cast<uint32_t>(sizeof(float));
+        if (QTGMC_MEMCPY_FROM_SYMBOL(&dev_sz, k_subpel_lds_elem_sz, sizeof(dev_sz)) == hipSuccess &&
+            (dev_sz == sizeof(__half) || dev_sz == sizeof(float))) {
+            cached_sz = static_cast<size_t>(dev_sz);
+        } else {
+            cached_sz = sizeof(float);
+        }
+        cached_dev = cur_dev;
+    }
+    return cached_sz;
+}
 
 __global__ QTGMC_LAUNCH_BOUNDS_ME
 void me_subpel_and_scd_kernel(const float* __restrict__ curr_y, int csy,
@@ -696,7 +718,17 @@ void me_subpel_and_scd_kernel(const float* __restrict__ curr_y, int csy,
             static constexpr float OFF_X[8] = { -1, 0, 1, -1, 1, -1, 0, 1 };
             static constexpr float OFF_Y[8] = { -1,-1,-1,  0, 0,  1, 1, 1 };
 
-            float rel_best_x = 0.0f, rel_best_y = 0.0f;
+            // Evaluate initial center/preserved fractional MV in the exact same FP16/LDS
+            // domain as subpixel candidates (fixes uint8-vs-float mismatch & RefineMotion snap)
+            float rel_best_x = fminf(fmaxf(best_dx - static_cast<float>(base_dx), -0.5f), 0.5f);
+            float rel_best_y = fminf(fmaxf(best_dy - static_cast<float>(base_dy), -0.5f), 0.5f);
+            best_sad = lds_sad_h2(rel_best_x, rel_best_y);
+            if (rel_best_x != 0.0f || rel_best_y != 0.0f) {
+                float sad0 = lds_sad_h2(0.0f, 0.0f);
+                if (sad0 < best_sad) {
+                    best_sad = sad0; rel_best_x = 0.0f; rel_best_y = 0.0f;
+                }
+            }
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 float tx = 0.5f * OFF_X[k];
@@ -710,8 +742,8 @@ void me_subpel_and_scd_kernel(const float* __restrict__ curr_y, int csy,
                 float cx = rel_best_x, cy = rel_best_y;
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    float tx = cx + 0.25f * OFF_X[k];
-                    float ty = cy + 0.25f * OFF_Y[k];
+                    float tx = fminf(fmaxf(cx + 0.25f * OFF_X[k], -0.75f), 0.75f);
+                    float ty = fminf(fmaxf(cy + 0.25f * OFF_Y[k], -0.75f), 0.75f);
                     float sad = lds_sad_h2(tx, ty);
                     if (sad < best_sad) {
                         best_sad = sad; rel_best_x = tx; rel_best_y = ty;
@@ -767,7 +799,15 @@ void me_subpel_and_scd_kernel(const float* __restrict__ curr_y, int csy,
             static constexpr float OFF_X[8] = { -1, 0, 1, -1, 1, -1, 0, 1 };
             static constexpr float OFF_Y[8] = { -1,-1,-1,  0, 0,  1, 1, 1 };
 
-            float rel_best_x = 0.0f, rel_best_y = 0.0f;
+            float rel_best_x = fminf(fmaxf(best_dx - static_cast<float>(base_dx), -0.5f), 0.5f);
+            float rel_best_y = fminf(fmaxf(best_dy - static_cast<float>(base_dy), -0.5f), 0.5f);
+            best_sad = lds_sad_subpel(rel_best_x, rel_best_y);
+            if (rel_best_x != 0.0f || rel_best_y != 0.0f) {
+                float sad0 = lds_sad_subpel(0.0f, 0.0f);
+                if (sad0 < best_sad) {
+                    best_sad = sad0; rel_best_x = 0.0f; rel_best_y = 0.0f;
+                }
+            }
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 float tx = 0.5f * OFF_X[k];
@@ -781,8 +821,8 @@ void me_subpel_and_scd_kernel(const float* __restrict__ curr_y, int csy,
                 float cx = rel_best_x, cy = rel_best_y;
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    float tx = cx + 0.25f * OFF_X[k];
-                    float ty = cy + 0.25f * OFF_Y[k];
+                    float tx = fminf(fmaxf(cx + 0.25f * OFF_X[k], -0.75f), 0.75f);
+                    float ty = fminf(fmaxf(cy + 0.25f * OFF_Y[k], -0.75f), 0.75f);
                     float sad = lds_sad_subpel(tx, ty);
                     if (sad < best_sad) {
                         best_sad = sad; rel_best_x = tx; rel_best_y = ty;
@@ -795,43 +835,55 @@ void me_subpel_and_scd_kernel(const float* __restrict__ curr_y, int csy,
 #endif
     }
 
-    if (!valid_blk) return;
+    // Aggregate bad-block count per workgroup (1 global atomicAdd per WG instead of 4)
+    __shared__ int s_wg_bad[SUBPEL_WAVES_PER_WG];
+    if (lane == 0) s_wg_bad[threadIdx.y] = 0;
 
-    // Optional Chroma SAD contribution (weighted 0.25 each for U and V)
-    float chroma_sad = 0.0f;
-    if (chroma_motion && curr_u && ref_u && curr_v && ref_v) {
-        float sx = static_cast<float>(wu) / static_cast<float>(w);
-        float sy = static_cast<float>(hu) / static_cast<float>(h);
-        int cbs_x = max(2, static_cast<int>(rintf(bs * sx)));
-        int cbs_y = max(2, static_cast<int>(rintf(bs * sy)));
-        int cx0   = static_cast<int>(rintf(x0 * sx));
-        int cy0   = static_cast<int>(rintf(y0 * sy));
-        int cn    = cbs_x * cbs_y;
+    if (valid_blk) {
+        // Optional Chroma SAD contribution (weighted 0.25 each for U and V)
+        float chroma_sad = 0.0f;
+        if (chroma_motion && curr_u && ref_u && curr_v && ref_v) {
+            float sx = static_cast<float>(wu) / static_cast<float>(w);
+            float sy = static_cast<float>(hu) / static_cast<float>(h);
+            int cbs_x = max(2, static_cast<int>(rintf(bs * sx)));
+            int cbs_y = max(2, static_cast<int>(rintf(bs * sy)));
+            int cx0   = static_cast<int>(rintf(x0 * sx));
+            int cy0   = static_cast<int>(rintf(y0 * sy));
+            int cn    = cbs_x * cbs_y;
 
-        float acc = 0.0f;
-        for (int idx = lane; idx < cn; idx += 32) {
-            int lx = idx % cbs_x;
-            int ly = idx / cbs_x;
-            float cu = load_clamped_f(curr_u, csu, wu, hu, cx0 + lx, cy0 + ly);
-            float ru = sample_bilinear(ref_u, rsu, wu, hu,
-                                       static_cast<float>(cx0 + lx) + best_dx * sx,
-                                       static_cast<float>(cy0 + ly) + best_dy * sy);
-            float cv = load_clamped_f(curr_v, csv, wu, hu, cx0 + lx, cy0 + ly);
-            float rv = sample_bilinear(ref_v, rsv, wu, hu,
-                                       static_cast<float>(cx0 + lx) + best_dx * sx,
-                                       static_cast<float>(cy0 + ly) + best_dy * sy);
-            acc += fabsf(cu - ru) + fabsf(cv - rv);
+            float acc = 0.0f;
+            for (int idx = lane; idx < cn; idx += 32) {
+                int lx = idx % cbs_x;
+                int ly = idx / cbs_x;
+                float cu = load_clamped_f(curr_u, csu, wu, hu, cx0 + lx, cy0 + ly);
+                float ru = sample_bilinear(ref_u, rsu, wu, hu,
+                                           static_cast<float>(cx0 + lx) + best_dx * sx,
+                                           static_cast<float>(cy0 + ly) + best_dy * sy);
+                float cv = load_clamped_f(curr_v, csv, wu, hu, cx0 + lx, cy0 + ly);
+                float rv = sample_bilinear(ref_v, rsv, wu, hu,
+                                           static_cast<float>(cx0 + lx) + best_dx * sx,
+                                           static_cast<float>(cy0 + ly) + best_dy * sy);
+                acc += fabsf(cu - ru) + fabsf(cv - rv);
+            }
+            chroma_sad = arch::wave32_sum_f32(acc) * (0.25f * static_cast<float>(bs * bs) / static_cast<float>(cn));
         }
-        chroma_sad = arch::wave32_sum_f32(acc) * (0.25f * static_cast<float>(bs * bs) / static_cast<float>(cn));
+
+        float sad_8x8 = (best_sad + chroma_sad) * (64.0f / static_cast<float>(bs * bs));
+
+        if (lane == 0) {
+            mvs[blk_linear] = MotionVector{ best_dx, best_dy, sad_8x8, 0.0f };
+            if (sad_8x8 > th_scd1) {
+                s_wg_bad[threadIdx.y] = 1;
+            }
+        }
     }
 
-    float sad_8x8 = (best_sad + chroma_sad) * (64.0f / static_cast<float>(bs * bs));
-
-    if (lane == 0) {
-        mvs[blk_linear] = MotionVector{ best_dx, best_dy, sad_8x8, 0.0f };
-        if (sad_8x8 > th_scd1) {
-            atomicAdd(d_bad_blocks, 1);
-        }
+    __syncthreads();
+    if (lane == 0 && threadIdx.y == 0) {
+        int wg_sum = 0;
+        #pragma unroll
+        for (int i = 0; i < SUBPEL_WAVES_PER_WG; ++i) wg_sum += s_wg_bad[i];
+        if (wg_sum > 0) atomicAdd(d_bad_blocks, wg_sum);
     }
 }
 
@@ -845,6 +897,7 @@ void launch_motion_estimate(const GpuPlane& curr_y, const GpuPyramid& curr_pyr,
                             MotionField& out_mv, MeWorkspace& ws,
                             const QTGMCParams& params, hipStream_t stream) {
     const int n_levels = std::min(curr_pyr.num_levels, ref_pyr.num_levels);
+    if (n_levels <= 0 || out_mv.total_blocks() <= 0) return;
     constexpr int WAVES_PER_WG = 4;
     dim3 block(32, WAVES_PER_WG);
 
@@ -889,48 +942,40 @@ void launch_motion_estimate(const GpuPlane& curr_y, const GpuPyramid& curr_pyr,
                            params.search_param, lambda_norm, dst.d_mvs);
     }
 
-    // 3. Full-res Red-Black Checkerboard Spatial Regularization (2 half-passes)
+    // 3. Full-res In-Place Red-Black Checkerboard Spatial Regularization (2 half-grid passes)
     {
         const GpuPlaneU8& cp = curr_pyr.u8_levels[0];
         const GpuPlaneU8& rp = ref_pyr.u8_levels[0];
-        int step  = out_mv.block_size - out_mv.overlap;
-        int total = out_mv.total_blocks();
-        dim3 grid((total + WAVES_PER_WG - 1) / WAVES_PER_WG);
+        int step       = out_mv.block_size - out_mv.overlap;
+        int half_total = out_mv.by * ((out_mv.bx + 1) >> 1);
+        dim3 grid((half_total + WAVES_PER_WG - 1) / WAVES_PER_WG);
         float lambda_norm = params.lambda * (1.0f / 256.0f);
 
         hipLaunchKernelGGL(me_regularize_kernel, grid, block, 0, stream,
                            cp.ptr, cp.stride, rp.ptr, rp.stride,
                            cp.width, cp.height, out_mv.block_size, step,
                            out_mv.bx, out_mv.by,
-                           out_mv.d_mvs, ws.ping_pong.d_mvs, lambda_norm, 0);
+                           out_mv.d_mvs, lambda_norm, 0);
 
         hipLaunchKernelGGL(me_regularize_kernel, grid, block, 0, stream,
                            cp.ptr, cp.stride, rp.ptr, rp.stride,
                            cp.width, cp.height, out_mv.block_size, step,
                            out_mv.bx, out_mv.by,
-                           ws.ping_pong.d_mvs, out_mv.d_mvs, lambda_norm, 1);
+                           out_mv.d_mvs, lambda_norm, 1);
     }
 
-    // 4. LDS-Cached Sub-Pixel Refinement (RDNA4 FP16-LDS / RDNA1-3 FP32-LDS) + Chroma + SCD
+    // 4. LDS-Cached Sub-Pixel Refinement (device-verified LDS size) + Chroma + SCD
     {
         HIP_CHECK(hipMemsetAsync(out_mv.d_bad_blocks, 0, sizeof(int), stream));
         int step  = out_mv.block_size - out_mv.overlap;
         int total = out_mv.total_blocks();
         dim3 grid((total + SUBPEL_WAVES_PER_WG - 1) / SUBPEL_WAVES_PER_WG);
-        // Use exact LDS element size for active GPU (FP16 on RDNA 4 -> 2x occupancy, FP32 on RDNA 1..3)
-        static thread_local int cached_dev = -1;
-        static thread_local bool cached_rdna4 = false;
-        int cur_dev = 0;
-        (void)hipGetDevice(&cur_dev);
-        if (cur_dev != cached_dev) {
-            hipDeviceProp_t prop{};
-            (void)hipGetDeviceProperties(&prop, cur_dev);
-            cached_dev = cur_dev;
-            cached_rdna4 = arch::is_rdna4_device(prop);
+        size_t lds_bytes = 0;
+        if (params.subpel >= 2) {
+            size_t elem_sz = query_subpel_lds_elem_sz();
+            lds_bytes = static_cast<size_t>(SUBPEL_WAVES_PER_WG) *
+                        (out_mv.block_size + 2) * (out_mv.block_size + 2) * elem_sz;
         }
-        size_t elem_sz   = cached_rdna4 ? sizeof(__half) : sizeof(float);
-        size_t lds_bytes = static_cast<size_t>(SUBPEL_WAVES_PER_WG) *
-                           (out_mv.block_size + 2) * (out_mv.block_size + 2) * elem_sz;
 
         hipLaunchKernelGGL(me_subpel_and_scd_kernel, grid, block, lds_bytes, stream,
                            curr_y.ptr, curr_y.stride, ref_y.ptr, ref_y.stride,
@@ -1012,16 +1057,18 @@ void me_recalculate_kernel(const uint8_t* __restrict__ curr, int cs,
     float best_sad  = parent_sad;
     float best_cost = parent_sad + mv_pen(best_dx, best_dy);
 
-    int cxs[6] = {
+    int cxs[7] = {
         best_dx,
+        0,
         static_cast<int>(rintf(pred_x)),
         static_cast<int>(rintf(p_l.dx)),
         static_cast<int>(rintf(p_r.dx)),
         static_cast<int>(rintf(p_u.dx)),
         static_cast<int>(rintf(p_d.dx))
     };
-    int cys[6] = {
+    int cys[7] = {
         best_dy,
+        0,
         static_cast<int>(rintf(pred_y)),
         static_cast<int>(rintf(p_l.dy)),
         static_cast<int>(rintf(p_r.dy)),
@@ -1030,7 +1077,7 @@ void me_recalculate_kernel(const uint8_t* __restrict__ curr, int cs,
     };
 
     #pragma unroll
-    for (int i = 1; i < 6; ++i) {
+    for (int i = 1; i < 7; ++i) {
         int tx = cxs[i], ty = cys[i];
         bool dup = false;
         for (int j = 0; j < i; ++j) {
@@ -1124,6 +1171,7 @@ void launch_motion_recalculate(const GpuPlane& curr_y, const GpuPyramid& curr_py
     const int f_step = fine_mv.block_size - fine_mv.overlap;
     const int c_step = coarse_mv.block_size - coarse_mv.overlap;
     const int total  = fine_mv.total_blocks();
+    if (total <= 0) return;
     dim3 grid((total + WAVES_PER_WG - 1) / WAVES_PER_WG);
 
     // Scale lambda proportionally to fine block area & use th_sad1 / 2 threshold (qtgmc.py:717)
@@ -1146,19 +1194,12 @@ void launch_motion_recalculate(const GpuPlane& curr_y, const GpuPyramid& curr_py
     HIP_CHECK(hipMemsetAsync(fine_mv.d_bad_blocks, 0, sizeof(int), stream));
     dim3 sub_grid((total + SUBPEL_WAVES_PER_WG - 1) / SUBPEL_WAVES_PER_WG);
 
-    static thread_local int cached_dev = -1;
-    static thread_local bool cached_rdna4 = false;
-    int cur_dev = 0;
-    (void)hipGetDevice(&cur_dev);
-    if (cur_dev != cached_dev) {
-        hipDeviceProp_t prop{};
-        (void)hipGetDeviceProperties(&prop, cur_dev);
-        cached_dev = cur_dev;
-        cached_rdna4 = arch::is_rdna4_device(prop);
+    size_t lds_bytes = 0;
+    if (params.subpel >= 2) {
+        size_t elem_sz = query_subpel_lds_elem_sz();
+        lds_bytes = static_cast<size_t>(SUBPEL_WAVES_PER_WG) *
+                    (fine_mv.block_size + 2) * (fine_mv.block_size + 2) * elem_sz;
     }
-    size_t elem_sz   = cached_rdna4 ? sizeof(__half) : sizeof(float);
-    size_t lds_bytes = static_cast<size_t>(SUBPEL_WAVES_PER_WG) *
-                       (fine_mv.block_size + 2) * (fine_mv.block_size + 2) * elem_sz;
 
     hipLaunchKernelGGL(me_subpel_and_scd_kernel, sub_grid, block, lds_bytes, stream,
                        curr_y.ptr, curr_y.stride, ref_y.ptr, ref_y.stride,

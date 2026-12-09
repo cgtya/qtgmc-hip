@@ -59,8 +59,8 @@
     #define QTGMC_LAUNCH_BOUNDS_2D __launch_bounds__(256, 2)
     #define QTGMC_LAUNCH_BOUNDS_ME __launch_bounds__(128, 4)
 #else
-    #define QTGMC_LAUNCH_BOUNDS_2D
-    #define QTGMC_LAUNCH_BOUNDS_ME
+    #define QTGMC_LAUNCH_BOUNDS_2D __launch_bounds__(256)
+    #define QTGMC_LAUNCH_BOUNDS_ME __launch_bounds__(128)
 #endif
 
 namespace qtgmc {
@@ -95,7 +95,7 @@ __device__ __forceinline__ uint32_t wave32_sum_u32(uint32_t v) {
     v += __builtin_amdgcn_mov_dpp(v, 0x4E,  0xf, 0xf, true); // xor 2: quad_perm[2,3,0,1]
     v += __builtin_amdgcn_mov_dpp(v, 0x141, 0xf, 0xf, true); // xor 4: row_half_mirror
     v += __builtin_amdgcn_mov_dpp(v, 0x140, 0xf, 0xf, true); // xor 8: row_mirror
-    v += __builtin_amdgcn_permlanex16(v, v, 0, 0, false, false); // xor 16: swap 0..15 <-> 16..31
+    v += __builtin_amdgcn_permlanex16(0, v, 0, 0, false, true); // xor 16: swap 0..15 <-> 16..31
     return v;
 #else
     v += wave32_shfl_xor(v, 16);
@@ -114,7 +114,7 @@ __device__ __forceinline__ float wave32_sum_f32(float v) {
     v += dpp_f32<0x141>(v);
     v += dpp_f32<0x140>(v);
     uint32_t u = __float_as_uint(v);
-    v += __uint_as_float(__builtin_amdgcn_permlanex16(u, u, 0, 0, false, false));
+    v += __uint_as_float(__builtin_amdgcn_permlanex16(0, u, 0, 0, false, true));
     return v;
 #else
     v += wave32_shfl_xor(v, 16);

@@ -675,7 +675,7 @@ void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fie
         if (params_.tr1 > 0) {
             kernels::launch_mdegrain(curr_edi.planes[p],
                                      b_refs, b_mvs, f_refs, f_mvs,
-                                     params_.tr1, params_.th_sad1, params_.th_scd1, params_.th_scd2,
+                                     params_.tr1, params_.th_sad1, params_.th_scd2,
                                      true, csx, csy, scratch_a_.planes[p], compute_stream_);
         } else {
             kernels::launch_copy_plane(curr_edi.planes[p], scratch_a_.planes[p], compute_stream_);
@@ -711,7 +711,7 @@ void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fie
             if (params_.tr1 > 0) {
                 kernels::launch_mdegrain(scratch_d_.planes[p],
                                          b_refs, b_mvs, f_refs, f_mvs,
-                                         params_.tr1, params_.th_sad1, params_.th_scd1, params_.th_scd2,
+                                         params_.tr1, params_.th_sad1, params_.th_scd2,
                                          true, csx, csy, scratch_b_.planes[p], compute_stream_);
             } else {
                 kernels::launch_copy_plane(scratch_d_.planes[p], scratch_b_.planes[p], compute_stream_);
@@ -993,7 +993,7 @@ void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
                 kernels::launch_me_fusion_select(cands, k, slot.bobbed.planes[p],
                                                  params_.fusion_mode,
                                                  slot.pre_tr2.planes[p],
-                                                 scratch_a_.planes[p], scratch_b_.planes[p],
+                                                 scratch_a_.planes[p],
                                                  compute_stream_);
             }
         }
@@ -1083,7 +1083,7 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
                     }
                     kernels::launch_mdegrain(slot.pre_tr2.planes[p],
                                              b_refs, b_mvs, f_refs, f_mvs,
-                                             params_.tr2, params_.th_sad2, params_.th_scd1, params_.th_scd2,
+                                             params_.tr2, params_.th_sad2, params_.th_scd2,
                                              false, csx, csy, scratch_a_.planes[p], compute_stream_);
                 } else {
                     kernels::launch_copy_plane(slot.pre_tr2.planes[p], scratch_a_.planes[p], compute_stream_);
