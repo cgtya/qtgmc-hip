@@ -1,0 +1,243 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace qtgmc {
+
+enum class Preset : int {
+    Placebo   = 0,
+    VerySlow  = 1,
+    Slower    = 2,
+    Slow      = 3,
+    Medium    = 4,
+    Fast      = 5,
+    Faster    = 6,
+    VeryFast  = 7,
+    SuperFast = 8,
+    UltraFast = 9,
+    Draft     = 10
+};
+
+enum class EdiMode : int {
+    EDI         = 0, // Built-in GPU Structure-Tensor Multi-Angle Cubic (fallback if no weights)
+    NNEDI3      = 1, // True GPU NNEDI3 neural network (znedi3-equivalent, default with weights)
+    BWDIF       = 2, // 4-field Bob Weaver Deinterlacing Filter
+    Yadif       = 3, // Spatial + Temporal Yadif (RepYadif for UltraFast)
+    Bob         = 4, // Field-aligned Catmull-Rom Bob (sh_Bob(0, 0.5))
+    BwdifNnedi3 = 5, // Hybrid 4-field BWDIF with GPU NNEDI3 spatial edeint (cqtgmc.py style)
+    BwdifEdi    = 6  // Hybrid 4-field BWDIF with GPU Directional EDI spatial edeint
+};
+
+enum class Denoiser : int {
+    FFT3D   = 0, // Fused LDS 16x16xT 3D-FFT Wiener filter (FFT3DFilter equivalent)
+    DFTTest = 1, // Fused LDS 16x16xT 3D-DFT smooth Wiener shrinkage (dfttest equivalent)
+    NLMeans = 2  // GPU 3D Spatiotemporal Non-Local Means (KNLMeansCL equivalent)
+};
+
+enum class NoisePreset : int {
+    Slower = 0,
+    Slow   = 1,
+    Medium = 2,
+    Fast   = 3,
+    Faster = 4
+};
+
+// M_QTGMC Multi-Pass Motion Estimation Fusion presets
+enum class MeFusionPreset : int {
+    Off    = 0,  // Single-pass standard QTGMC
+    Low    = 1,  // 2 branches: bs=8(PP) + bs=16(PP)
+    Medium = 2,  // 4 branches: {bs=8, bs=16} x {PP, NoPP} (M_QTGMC default)
+    High   = 3   // 8 branches: {bs=8, bs=16} x {PP, NoPP} x {TrueMotion=true, false} (M_QTGMC_high)
+};
+
+// Pixel-wise multi-branch selection mode (M_QTGMC smode + GPU adaptive mode)
+enum class FusionMode : int {
+    MostDiff = 0, // M_QTGMC smode=0: sharpest deviation from Gaussian-blurred average
+    Median   = 1, // M_QTGMC smode=1: exact pixel-wise median (with Bob tie-breaker)
+    Adaptive = 2  // GPU modernization: outlier-rejected inverse-variance consensus blend
+};
+
+enum class FieldOrder : int {
+    Auto = 0,
+    TFF  = 1,    // Top Field First
+    BFF  = 2     // Bottom Field First
+};
+
+enum class PixelFormat : int {
+    YUV420P   = 0,
+    YUV422P   = 1,
+    YUV444P   = 2,
+    YUV420P10 = 3,
+    YUV422P10 = 4,
+    YUV444P10 = 5,
+    YUV420P16 = 6,
+    YUV422P16 = 7,
+    YUV444P16 = 8
+};
+
+struct VideoFormat {
+    int width       = 0;
+    int height      = 0;
+    int fps_num     = 25;
+    int fps_den     = 1;
+    PixelFormat fmt = PixelFormat::YUV420P;
+    FieldOrder order = FieldOrder::TFF;
+
+    int bit_depth() const {
+        switch (fmt) {
+            case PixelFormat::YUV420P:
+            case PixelFormat::YUV422P:
+            case PixelFormat::YUV444P:   return 8;
+            case PixelFormat::YUV420P10:
+            case PixelFormat::YUV422P10:
+            case PixelFormat::YUV444P10: return 10;
+            default:                     return 16;
+        }
+    }
+
+    int bytes_per_sample() const { return bit_depth() > 8 ? 2 : 1; }
+    int max_val() const { return (1 << bit_depth()) - 1; }
+
+    int chroma_shift_x() const {
+        switch (fmt) {
+            case PixelFormat::YUV420P:
+            case PixelFormat::YUV422P:
+            case PixelFormat::YUV420P10:
+            case PixelFormat::YUV422P10:
+            case PixelFormat::YUV420P16:
+            case PixelFormat::YUV422P16: return 1;
+            default:                     return 0;
+        }
+    }
+
+    int chroma_shift_y() const {
+        switch (fmt) {
+            case PixelFormat::YUV420P:
+            case PixelFormat::YUV420P10:
+            case PixelFormat::YUV420P16: return 1;
+            default:                     return 0;
+        }
+    }
+
+    int plane_width(int p) const { return p == 0 ? width : (width >> chroma_shift_x()); }
+    int plane_height(int p) const { return p == 0 ? height : (height >> chroma_shift_y()); }
+};
+
+struct QTGMCParams {
+    Preset preset = Preset::Slower;
+
+    // Temporal radii
+    int tr0 = -1;        // Pre-filter binomial radius (0..2)
+    int tr1 = -1;        // Motion-compensated binomial radius (0..2)
+    int tr2 = -1;        // Final MDegrain radius (0..3)
+
+    // Shimmer repair levels (KeepOnlyBobShimmerFixes)
+    int rep0 = -1;       // 0..7
+    int rep1 = -1;       // 0..7
+    int rep2 = -1;       // 0..7
+    bool rep_chroma = true;
+
+    // Spatial interpolation
+    EdiMode edi_mode = EdiMode::EDI;
+    bool edi_mode_override = false;
+    int nn_size   = -1;  // NNEDI3 nsize (0..6)
+    int n_neurons = -1;  // NNEDI3 nns (0..4)
+    int edi_qual  = 1;   // NNEDI3 qual (1 or 2)
+    int nn_pscrn  = 2;   // NNEDI3 prescreener (0=none, 1=old, 2=new L0, 3=new L1, 4=new L2)
+    int nn_etype  = 0;   // NNEDI3 etype (0=ABS, 1=MSE)
+    std::string nnedi3_weights_path;
+
+    // Sharpness & limiting
+    float sharpness = -1.0f;  // Default 1.0 (0.2 if source_match > 0)
+    int smode   = -1;         // 0=off, 1=unsharp, 2=vertical+unsharp
+    int slmode  = -1;         // 0=off, 1=spatial pre, 2=temporal pre, 3=spatial post, 4=temporal post
+    int slrad   = -1;         // 1..3
+    float sovs  = 0.0f;       // Sharpness limit overshoot
+    int sbb     = -1;         // Back-blend (0..3)
+    float sv_thin = 0.0f;     // Vertical line thinning strength (QTGMC SVThin, default 0.0)
+    bool precise = false;
+    bool precise_override = false;
+
+    // Motion analysis
+    int srch_clip_pp = -1;    // 0..3
+    float luma_str   = 2.0f;  // DitherLumaRebuild dark boost strength on srchClip (1.0=off, 2.0=VS default)
+    float luma_amp   = 0.0625f; // DitherLumaRebuild curve amplitude (0.0625=VS default)
+    bool refine_motion = false; // MRecalculate 2nd ME pass at half block size (RefineMotion)
+    int subpel       = -1;    // 1=FPEL, 2=HPEL, 4=QPEL
+    int block_size   = -1;    // 8, 16, 32
+    int overlap      = -1;    // bs/2 or bs/4
+    int search_param = -1;    // Search radius per pyramid level
+    bool chroma_motion = false;
+    bool chroma_motion_override = false;
+    bool true_motion   = false;
+    float lambda       = -1.0f;
+    float th_sad1      = 640.0f;
+    float th_sad2      = 256.0f;
+    float th_scd1      = 180.0f;
+    int   th_scd2      = 98;
+
+    // Noise processing (QTGMC EZDenoise / EZKeepGrain / NoiseProcess)
+    int         noise_process = -1;     // 0=off, 1=denoise before deint, 2=extract & restore grain
+    float       ez_denoise    = 0.0f;   // >0 enables NoiseProcess=1 with sigma=ez_denoise
+    float       ez_keep_grain = 0.0f;   // >0 enables NoiseProcess=2 with grain preservation
+    NoisePreset noise_preset  = NoisePreset::Fast;
+    Denoiser    denoiser      = Denoiser::FFT3D;
+    bool        denoiser_override = false;
+    int         noise_tr      = -1;     // 0, 1, or 2 (temporal window T = 1, 3, 5)
+    bool        denoise_mc    = false;  // Motion-compensated temporal denoising
+    bool        denoise_mc_override = false;
+    float       sigma         = -1.0f;  // Noise strength (default 2.0 or from EZ*)
+    bool        chroma_noise  = false;  // Also denoise/restore U and V planes
+    float       grain_restore = -1.0f;  // Restore fine grain before TR2
+    float       noise_restore = -1.0f;  // Restore remaining noise after TR2
+    bool        stabilize_noise = false;
+    bool        stabilize_noise_override = false;
+    float       show_noise    = 0.0f;   // >0 visualizes extracted noise amplified by show_noise
+
+    // Multi-pass ME Fusion (M_QTGMC on GPU with shared EDI & pyramids)
+    MeFusionPreset me_fusion   = MeFusionPreset::Off;
+    FusionMode     fusion_mode = FusionMode::MostDiff;
+
+    // SourceMatch, Lossless & Border padding
+    int source_match  = 0;    // 0..3 (1=basic, 2=refined, 3=twice refined)
+    float match_enhance = 0.5f;
+    int lossless      = 0;    // 0=off, 1=true lossless, 2=pre-sharpen lossless
+    bool border       = false; // Pad 4 rows top & bottom during processing (QTGMC Border=True)
+
+    // Output control
+    int fps_divisor = 1;      // 1=double rate (bob), 2=same rate (SelectEven)
+    FieldOrder field_order = FieldOrder::Auto;
+
+    // Derived values computed by resolve()
+    float sharp_adj = 0.0f;
+    int   max_tr    = 1;
+
+    int fusion_branch_count() const {
+        switch (me_fusion) {
+            case MeFusionPreset::Off:    return 1;
+            case MeFusionPreset::Low:    return 2;
+            case MeFusionPreset::Medium: return 4;
+            case MeFusionPreset::High:   return 8;
+        }
+        return 1;
+    }
+
+    void resolve();
+    std::string summary() const;
+};
+
+Preset parse_preset(const std::string& name);
+std::string preset_name(Preset p);
+EdiMode parse_edi_mode(const std::string& name);
+std::string edi_mode_name(EdiMode m);
+Denoiser parse_denoiser(const std::string& name);
+std::string denoiser_name(Denoiser d);
+NoisePreset parse_noise_preset(const std::string& name);
+std::string noise_preset_name(NoisePreset p);
+MeFusionPreset parse_me_fusion(const std::string& name);
+std::string me_fusion_name(MeFusionPreset m);
+FusionMode parse_fusion_mode(const std::string& name);
+std::string fusion_mode_name(FusionMode m);
+
+} // namespace qtgmc

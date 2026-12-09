@@ -1,0 +1,1168 @@
+#include "qtgmc_pipeline.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+
+namespace qtgmc {
+
+namespace {
+
+class GpuTimer {
+public:
+    GpuTimer(hipStream_t stream, bool enabled, double& accum_ms)
+        : stream_(stream), enabled_(enabled), accum_(accum_ms) {
+        if (enabled_) {
+            HIP_CHECK(hipEventCreate(&start_));
+            HIP_CHECK(hipEventCreate(&stop_));
+            HIP_CHECK(hipEventRecord(start_, stream_));
+        }
+    }
+
+    ~GpuTimer() {
+        if (enabled_) {
+            (void)hipEventRecord(stop_, stream_);
+            (void)hipEventSynchronize(stop_);
+            float ms = 0.0f;
+            (void)hipEventElapsedTime(&ms, start_, stop_);
+            accum_ += static_cast<double>(ms);
+            (void)hipEventDestroy(start_);
+            (void)hipEventDestroy(stop_);
+        }
+    }
+
+private:
+    hipStream_t stream_;
+    bool        enabled_;
+    double&     accum_;
+    hipEvent_t  start_ = nullptr;
+    hipEvent_t  stop_  = nullptr;
+};
+
+struct MeBranchSpec {
+    int  block_size;
+    int  overlap;
+    bool use_pp;
+    bool true_motion;
+};
+
+std::vector<MeBranchSpec> get_fusion_branches(MeFusionPreset preset) {
+    switch (preset) {
+        case MeFusionPreset::Low:
+            return {
+                {16, 8, true, true},
+                { 8, 4, true, true}
+            };
+        case MeFusionPreset::Medium:
+            // Matches M_QTGMC / M_QTGMC_medhigh: {bs=16, bs=8} x {PP, NoPP}
+            return {
+                {16, 8, true,  true},
+                {16, 8, false, true},
+                { 8, 4, true,  true},
+                { 8, 4, false, true}
+            };
+        case MeFusionPreset::High:
+            // Matches M_QTGMC_high: {bs=16, bs=8} x {PP, NoPP} x {TrueMotion=true, false}
+            return {
+                {16, 8, true,  true},
+                {16, 8, false, true},
+                {16, 8, true,  false},
+                {16, 8, false, false},
+                { 8, 4, true,  true},
+                { 8, 4, false, true},
+                { 8, 4, true,  false},
+                { 8, 4, false, false}
+            };
+        case MeFusionPreset::Off:
+        default:
+            return {};
+    }
+}
+
+} // namespace
+
+QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, bool enable_profiling)
+    : fmt_(fmt), proc_fmt_(fmt), params_(params), profiling_(enable_profiling) {
+    params_.resolve();
+    fusion_branches_ = params_.fusion_branch_count();
+    border_pad_y_    = params_.border ? 4 : 0;
+    proc_fmt_.height = fmt_.height + 2 * border_pad_y_;
+
+    const bool uses_nnedi3 = (params_.edi_mode == EdiMode::NNEDI3 ||
+                              params_.edi_mode == EdiMode::BwdifNnedi3);
+    if (uses_nnedi3) {
+        if (params_.nnedi3_weights_path.empty()) {
+            params_.nnedi3_weights_path = find_default_nnedi3_weights();
+        }
+        if (params_.nnedi3_weights_path.empty()) {
+            throw std::invalid_argument(
+                "EdiMode=NNEDI3/BWDIF+NNEDI3 requires nnedi3_weights.bin (pass --nnedi3-weights <path> "
+                "or place nnedi3_weights.bin next to qtgmc-hip; or use --edi EDI / --edi BWDIF+EDI)");
+        }
+        nnedi3_weights_.load(params_.nnedi3_weights_path,
+                             params_.nn_size, params_.n_neurons, params_.edi_qual,
+                             params_.nn_etype, params_.nn_pscrn);
+        nnedi3_ws_.alloc(proc_fmt_.width, proc_fmt_.height);
+    }
+
+    HIP_CHECK(hipStreamCreateWithFlags(&compute_stream_, hipStreamNonBlocking));
+    HIP_CHECK(hipStreamCreateWithFlags(&transfer_stream_, hipStreamNonBlocking));
+
+    for (int i = 0; i < 2; ++i) {
+        d_raw_in_[i].alloc(fmt_);
+        d_raw_out_[i].alloc(fmt_);
+        h_out_[i].alloc(fmt_);
+        HIP_CHECK(hipEventCreateWithFlags(&ev_h2d_done_[i], hipEventDisableTiming));
+        HIP_CHECK(hipEventCreateWithFlags(&ev_unpack_done_[i], hipEventDisableTiming));
+        HIP_CHECK(hipEventRecord(ev_unpack_done_[i], compute_stream_));
+    }
+
+    scratch_a_.alloc(proc_fmt_);
+    scratch_b_.alloc(proc_fmt_);
+    scratch_c_.alloc(proc_fmt_);
+    scratch_d_.alloc(proc_fmt_);
+    scratch_e_.alloc(proc_fmt_);
+
+    const bool use_fusion  = (params_.me_fusion != MeFusionPreset::Off);
+    const bool need_nopp   = (params_.me_fusion == MeFusionPreset::Medium ||
+                              params_.me_fusion == MeFusionPreset::High);
+    const bool use_noise   = (params_.noise_process > 0);
+    const bool need_temporal_sl = (params_.slmode == 2 || params_.slmode == 4);
+    use_refine_ = params_.refine_motion && !use_fusion && (params_.block_size >= 8);
+
+    // Primary MV grid stored on FieldSlot:
+    //   - ME Fusion: always bs=16, ov=8
+    //   - RefineMotion: half-block grid (bs/2, max(ov/2, 2))
+    //   - Standard: (params_.block_size, params_.overlap)
+    const int slot_bs = use_fusion ? 16 : (use_refine_ ? std::max(params_.block_size / 2, 4) : params_.block_size);
+    const int slot_ov = use_fusion ? 8  : (use_refine_ ? std::max(params_.overlap / 2, 2)    : params_.overlap);
+
+    if (!use_fusion) {
+        me_ws_.alloc(proc_fmt_.width, proc_fmt_.height, params_.block_size, params_.overlap);
+        if (use_refine_) {
+            coarse_mv_tmp_.alloc(proc_fmt_.width, proc_fmt_.height, params_.block_size, params_.overlap);
+        }
+    } else {
+        me_ws_bs16_.alloc(proc_fmt_.width, proc_fmt_.height, 16, 8);
+        me_ws_bs8_.alloc(proc_fmt_.width, proc_fmt_.height, 8, 4);
+        for (int b = 0; b < fusion_branches_; ++b) {
+            fusion_cands_[b].alloc(proc_fmt_);
+        }
+        if (need_temporal_sl) {
+            fusion_tmin_.alloc(proc_fmt_);
+            fusion_tmax_.alloc(proc_fmt_);
+        }
+        for (int r = 0; r < params_.max_tr; ++r) {
+            branch_b_vec_16_[r].alloc(proc_fmt_.width, proc_fmt_.height, 16, 8);
+            branch_f_vec_16_[r].alloc(proc_fmt_.width, proc_fmt_.height, 16, 8);
+            branch_b_vec_8_[r].alloc(proc_fmt_.width, proc_fmt_.height, 8, 4);
+            branch_f_vec_8_[r].alloc(proc_fmt_.width, proc_fmt_.height, 8, 4);
+        }
+    }
+
+    if (use_noise) {
+        dn_wacc_.alloc(proc_fmt_);
+        dn_out_.alloc(proc_fmt_);
+        if (params_.denoise_mc && params_.noise_tr > 0) {
+            int n_mc = params_.noise_tr * 2;
+            for (int i = 0; i < n_mc; ++i) {
+                dn_mc_frames_[i].alloc(proc_fmt_);
+            }
+        }
+    }
+
+    // Safe ring buffer capacity preventing any slot aliasing across Stages A..D
+    int b_lookahead = std::max({params_.tr0, params_.noise_tr, 2});
+    ring_size_ = 2 * (b_lookahead + params_.max_tr + params_.tr2) + 12;
+    ring_.resize(static_cast<size_t>(ring_size_));
+
+    for (int i = 0; i < ring_size_; ++i) {
+        FieldSlot& s = ring_[static_cast<size_t>(i)];
+        s.src_interlaced.alloc(proc_fmt_);
+        s.bobbed.alloc(proc_fmt_);
+        s.edi.alloc(proc_fmt_);
+        if (use_noise) {
+            if (params_.noise_process == 1) s.edi_clean.alloc(proc_fmt_);
+            s.noise_raw.alloc(proc_fmt_);
+            if (params_.stabilize_noise) s.noise_final.alloc(proc_fmt_);
+        }
+        s.srch_clip.alloc(proc_fmt_);
+        s.pyramid.alloc(proc_fmt_.width, proc_fmt_.height);
+        if (need_nopp) {
+            s.srch_nopp.alloc(proc_fmt_);
+            s.pyramid_nopp.alloc(proc_fmt_.width, proc_fmt_.height);
+        }
+        s.pre_tr2.alloc(proc_fmt_);
+        if (need_temporal_sl) {
+            s.t_min.alloc(proc_fmt_);
+            s.t_max.alloc(proc_fmt_);
+        }
+        for (int r = 0; r < params_.max_tr; ++r) {
+            s.b_vec[r].alloc(proc_fmt_.width, proc_fmt_.height, slot_bs, slot_ov);
+            s.f_vec[r].alloc(proc_fmt_.width, proc_fmt_.height, slot_bs, slot_ov);
+        }
+    }
+}
+
+QtgmcPipeline::~QtgmcPipeline() {
+    if (compute_stream_)  (void)hipStreamSynchronize(compute_stream_);
+    if (transfer_stream_) (void)hipStreamSynchronize(transfer_stream_);
+
+    for (auto& s : ring_) {
+        s.src_interlaced.free();
+        s.bobbed.free();
+        s.edi.free();
+        s.edi_clean.free();
+        s.noise_raw.free();
+        s.noise_final.free();
+        s.srch_clip.free();
+        s.pyramid.free();
+        s.srch_nopp.free();
+        s.pyramid_nopp.free();
+        s.pre_tr2.free();
+        s.t_min.free();
+        s.t_max.free();
+        for (int r = 0; r < MAX_MV_RADIUS; ++r) {
+            s.b_vec[r].free();
+            s.f_vec[r].free();
+        }
+    }
+
+    for (int b = 0; b < MAX_FUSION_BRANCHES; ++b) fusion_cands_[b].free();
+    fusion_tmin_.free();
+    fusion_tmax_.free();
+    me_ws_bs8_.free();
+    me_ws_bs16_.free();
+    for (int r = 0; r < MAX_MV_RADIUS; ++r) {
+        branch_b_vec_8_[r].free();
+        branch_f_vec_8_[r].free();
+        branch_b_vec_16_[r].free();
+        branch_f_vec_16_[r].free();
+    }
+
+    dn_wacc_.free();
+    dn_out_.free();
+    for (int i = 0; i < 4; ++i) dn_mc_frames_[i].free();
+
+    me_ws_.free();
+    coarse_mv_tmp_.free();
+    scratch_a_.free();
+    scratch_b_.free();
+    scratch_c_.free();
+    scratch_d_.free();
+    scratch_e_.free();
+    nnedi3_weights_.free();
+    nnedi3_ws_.free();
+
+    for (int i = 0; i < 2; ++i) {
+        d_raw_in_[i].free();
+        d_raw_out_[i].free();
+        h_out_[i].free();
+        if (ev_h2d_done_[i])    (void)hipEventDestroy(ev_h2d_done_[i]);
+        if (ev_unpack_done_[i]) (void)hipEventDestroy(ev_unpack_done_[i]);
+    }
+
+    if (compute_stream_)  (void)hipStreamDestroy(compute_stream_);
+    if (transfer_stream_) (void)hipStreamDestroy(transfer_stream_);
+}
+
+void QtgmcPipeline::push_interlaced_frame(const PinnedHostFrame& host_in,
+                                          const OutputCallback& on_output) {
+    int buf = io_buf_idx_ & 1;
+    io_buf_idx_ ^= 1;
+
+    {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_h2d_unpack);
+        HIP_CHECK(hipStreamWaitEvent(transfer_stream_, ev_unpack_done_[buf], 0));
+        for (int p = 0; p < 3; ++p) {
+            size_t row_bytes = static_cast<size_t>(host_in.width[p]) * fmt_.bytes_per_sample();
+            HIP_CHECK(hipMemcpy2DAsync(d_raw_in_[buf].ptr[p], d_raw_in_[buf].stride[p],
+                                       host_in.ptr[p], host_in.stride[p],
+                                       row_bytes, host_in.height[p],
+                                       hipMemcpyHostToDevice, transfer_stream_));
+        }
+        HIP_CHECK(hipEventRecord(ev_h2d_done_[buf], transfer_stream_));
+        HIP_CHECK(hipStreamWaitEvent(compute_stream_, ev_h2d_done_[buf], 0));
+        kernels::launch_unpack_to_float(d_raw_in_[buf], scratch_e_, fmt_, compute_stream_, border_pad_y_);
+        HIP_CHECK(hipEventRecord(ev_unpack_done_[buf], compute_stream_));
+        HIP_CHECK(hipEventSynchronize(ev_h2d_done_[buf]));
+    }
+
+    const int first_parity  = (fmt_.order == FieldOrder::BFF) ? 1 : 0;
+    const int second_parity = first_parity ^ 1;
+
+    run_stage_a(next_field_in_, first_parity, scratch_e_);
+    next_field_in_++;
+    advance_pipeline(next_field_in_ - 1, false, &on_output);
+
+    run_stage_a(next_field_in_, second_parity, scratch_e_);
+    next_field_in_++;
+    advance_pipeline(next_field_in_ - 1, false, &on_output);
+}
+
+void QtgmcPipeline::flush(const OutputCallback& on_output) {
+    if (next_field_in_ == 0) return;
+    advance_pipeline(next_field_in_ - 1, true, &on_output);
+    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+}
+
+void QtgmcPipeline::advance_pipeline(int64_t max_valid_field, bool flushing,
+                                     const OutputCallback* on_output) {
+    const bool edi_needs_neighbors =
+        (params_.edi_mode == EdiMode::BWDIF || params_.edi_mode == EdiMode::Yadif ||
+         params_.edi_mode == EdiMode::BwdifNnedi3 || params_.edi_mode == EdiMode::BwdifEdi);
+    const bool non_mc_denoise = (params_.noise_process > 0 && !params_.denoise_mc);
+    const int stage_b_lookahead = std::max({
+        params_.tr0,
+        edi_needs_neighbors ? 2 : 0,
+        non_mc_denoise ? params_.noise_tr : 0
+    });
+
+    bool progress = true;
+    while (progress) {
+        progress = false;
+
+        while (next_stage_b_ < next_field_in_ &&
+               (flushing || max_valid_field >= next_stage_b_ + stage_b_lookahead)) {
+            run_stage_b(next_stage_b_, max_valid_field);
+            next_stage_b_++;
+            progress = true;
+        }
+
+        while (next_stage_c_ < next_stage_b_ &&
+               (flushing || (next_stage_b_ - 1) >= next_stage_c_ + params_.max_tr)) {
+            run_stage_c(next_stage_c_, max_valid_field);
+            next_stage_c_++;
+            progress = true;
+        }
+
+        while (next_stage_d_ < next_stage_c_ &&
+               (flushing || (next_stage_c_ - 1) >= next_stage_d_ + params_.tr2)) {
+            run_stage_d(next_stage_d_, max_valid_field, on_output);
+            next_stage_d_++;
+            progress = true;
+        }
+    }
+}
+
+// ============================================================================
+// Stage A: Store raw field + compute Bob + spatial EDI (when single-field)
+// ============================================================================
+void QtgmcPipeline::run_stage_a(int64_t field_idx, int parity, const GpuFrame& uploaded_frame) {
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    slot.field_idx    = field_idx;
+    slot.parity       = parity;
+    slot.stage_a_done = false;
+    slot.stage_b_done = false;
+    slot.stage_c_done = false;
+
+    GpuTimer t(compute_stream_, profiling_, stats_.ms_spatial_edi);
+
+    for (int p = 0; p < 3; ++p) {
+        kernels::launch_copy_plane(uploaded_frame.planes[p], slot.src_interlaced.planes[p], compute_stream_);
+        kernels::launch_bob_catmull_rom(slot.src_interlaced.planes[p], slot.bobbed.planes[p],
+                                        parity, compute_stream_);
+
+        if (params_.edi_mode == EdiMode::Bob) {
+            kernels::launch_copy_plane(slot.bobbed.planes[p], slot.edi.planes[p], compute_stream_);
+        } else if (params_.edi_mode == EdiMode::EDI || params_.edi_mode == EdiMode::BwdifEdi) {
+            int max_angle = (p == 0) ? 7 : 4;
+            kernels::launch_edi_directional(slot.src_interlaced.planes[p], slot.edi.planes[p],
+                                            parity, max_angle, compute_stream_);
+        } else if (params_.edi_mode == EdiMode::NNEDI3 || params_.edi_mode == EdiMode::BwdifNnedi3) {
+            kernels::launch_nnedi3(slot.src_interlaced.planes[p], slot.edi.planes[p],
+                                   parity, nnedi3_weights_, nnedi3_ws_, compute_stream_);
+        }
+    }
+
+    slot.stage_a_done = true;
+}
+
+// ============================================================================
+// Helper: GPU 3D Noise Processing (FFT3D / DFTTest / NLMeans + StabilizeNoise)
+// ============================================================================
+void QtgmcPipeline::run_field_denoise(int64_t field_idx, int64_t total_fields, bool use_mc) {
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    GpuTimer t(compute_stream_, profiling_, stats_.ms_denoise);
+
+    const int max_planes = params_.chroma_noise ? 3 : 1;
+    const int n_frames   = 1 + 2 * params_.noise_tr; // 1, 3, or 5
+
+    // Note: if BWDIF/Yadif ran in Stage B and !use_mc, neighbor edi[k+noise_tr] may not have
+    // completed Stage B yet; in that edge case fall back to bobbed for unready future slots.
+    auto get_edi_or_bob = [&](int64_t idx, int p) -> const GpuPlane& {
+        const FieldSlot& ns = ring_[static_cast<size_t>(slot_of(clamp_field_idx(idx, total_fields)))];
+        if ((params_.edi_mode == EdiMode::BWDIF || params_.edi_mode == EdiMode::Yadif ||
+             params_.edi_mode == EdiMode::BwdifNnedi3 || params_.edi_mode == EdiMode::BwdifEdi) &&
+            !ns.stage_b_done) {
+            return ns.bobbed.planes[p];
+        }
+        return ns.edi.planes[p];
+    };
+
+    for (int p = 0; p < 3; ++p) {
+        if (p >= max_planes) {
+            // Untouched chroma plane when !chroma_noise
+            if (params_.noise_process == 1) {
+                kernels::launch_copy_plane(slot.edi.planes[p], slot.edi_clean.planes[p], compute_stream_);
+            }
+            HIP_CHECK(hipMemsetAsync(slot.noise_raw.planes[p].ptr, 0,
+                                     static_cast<size_t>(slot.noise_raw.planes[p].stride) *
+                                         slot.noise_raw.planes[p].height * sizeof(float),
+                                     compute_stream_));
+            if (params_.stabilize_noise && slot.noise_final.planes[p].valid()) {
+                HIP_CHECK(hipMemsetAsync(slot.noise_final.planes[p].ptr, 0,
+                                         static_cast<size_t>(slot.noise_final.planes[p].stride) *
+                                             slot.noise_final.planes[p].height * sizeof(float),
+                                         compute_stream_));
+            }
+            continue;
+        }
+
+        // Build temporal stack with center frame ALWAYS at index 0:
+        //   T=1: [f(0)]
+        //   T=3: [f(0), f(+1), f(-1)]
+        //   T=5: [f(0), f(+1), f(+2), f(-2), f(-1)]
+        const GpuPlane* stack[5];
+        stack[0] = &slot.edi.planes[p];
+
+        if (params_.noise_tr >= 1) {
+            float csx = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_x()));
+            float csy = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_y()));
+
+            if (use_mc) {
+                const GpuPlane& fp1 = get_edi_or_bob(field_idx + 1, p);
+                const GpuPlane& fm1 = get_edi_or_bob(field_idx - 1, p);
+                kernels::launch_mcompensate(slot.edi.planes[p], fp1, slot.f_vec[0], params_.th_scd2,
+                                            csx, csy, dn_mc_frames_[0].planes[p], compute_stream_);
+                kernels::launch_mcompensate(slot.edi.planes[p], fm1, slot.b_vec[0], params_.th_scd2,
+                                            csx, csy, dn_mc_frames_[1].planes[p], compute_stream_);
+                if (params_.noise_tr == 1) {
+                    stack[1] = &dn_mc_frames_[0].planes[p];
+                    stack[2] = &dn_mc_frames_[1].planes[p];
+                } else {
+                    const GpuPlane& fp2 = get_edi_or_bob(field_idx + 2, p);
+                    const GpuPlane& fm2 = get_edi_or_bob(field_idx - 2, p);
+                    kernels::launch_mcompensate(slot.edi.planes[p], fp2, slot.f_vec[1], params_.th_scd2,
+                                                csx, csy, dn_mc_frames_[2].planes[p], compute_stream_);
+                    kernels::launch_mcompensate(slot.edi.planes[p], fm2, slot.b_vec[1], params_.th_scd2,
+                                                csx, csy, dn_mc_frames_[3].planes[p], compute_stream_);
+                    stack[1] = &dn_mc_frames_[0].planes[p]; // +1
+                    stack[2] = &dn_mc_frames_[2].planes[p]; // +2
+                    stack[3] = &dn_mc_frames_[3].planes[p]; // -2
+                    stack[4] = &dn_mc_frames_[1].planes[p]; // -1
+                }
+            } else {
+                if (params_.noise_tr == 1) {
+                    stack[1] = &get_edi_or_bob(field_idx + 1, p);
+                    stack[2] = &get_edi_or_bob(field_idx - 1, p);
+                } else {
+                    stack[1] = &get_edi_or_bob(field_idx + 1, p);
+                    stack[2] = &get_edi_or_bob(field_idx + 2, p);
+                    stack[3] = &get_edi_or_bob(field_idx - 2, p);
+                    stack[4] = &get_edi_or_bob(field_idx - 1, p);
+                }
+            }
+        }
+
+        GpuPlane& denoised_dst = (params_.noise_process == 1) ? slot.edi_clean.planes[p]
+                                                              : dn_out_.planes[p];
+
+        if (params_.denoiser == Denoiser::NLMeans) {
+            kernels::launch_denoise_nlmeans(stack, n_frames, params_.sigma,
+                                            denoised_dst, compute_stream_);
+        } else {
+            bool is_dfttest = (params_.denoiser == Denoiser::DFTTest);
+            kernels::launch_denoise_fft3d(stack, n_frames, params_.sigma, is_dfttest,
+                                          denoised_dst, dn_wacc_.planes[p], compute_stream_);
+        }
+
+        // Extract raw noise = orig_edi - denoised (centered at 0.0)
+        kernels::launch_sub_diff(slot.edi.planes[p], denoised_dst,
+                                 slot.noise_raw.planes[p], compute_stream_);
+    }
+}
+
+// ============================================================================
+// Stage B: 3-field EDI (if BWDIF/Yadif) + TR0 + Rep0 + SrchClipPP + Pyramids
+//          + Non-MC Noise Processing (when noise_process > 0 && !denoise_mc)
+// ============================================================================
+void QtgmcPipeline::run_stage_b(int64_t field_idx, int64_t max_valid_field) {
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    const int64_t total_fields = max_valid_field + 1;
+
+    // 1. If EdiMode is BWDIF, BWDIF+NNEDI3, BWDIF+EDI, or Yadif, compute edi[k] now that k-2..k+2 exist
+    if (params_.edi_mode == EdiMode::BWDIF || params_.edi_mode == EdiMode::Yadif ||
+        params_.edi_mode == EdiMode::BwdifNnedi3 || params_.edi_mode == EdiMode::BwdifEdi) {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_spatial_edi);
+        FieldSlot& prev2_s = ring_[static_cast<size_t>(slot_of(clamp_field_idx(field_idx - 2, total_fields)))];
+        FieldSlot& prev1_s = ring_[static_cast<size_t>(slot_of(clamp_field_idx(field_idx - 1, total_fields)))];
+        FieldSlot& next1_s = ring_[static_cast<size_t>(slot_of(clamp_field_idx(field_idx + 1, total_fields)))];
+        FieldSlot& next2_s = ring_[static_cast<size_t>(slot_of(clamp_field_idx(field_idx + 2, total_fields)))];
+
+        const bool is_hybrid = (params_.edi_mode == EdiMode::BwdifNnedi3 ||
+                                params_.edi_mode == EdiMode::BwdifEdi);
+        for (int p = 0; p < 3; ++p) {
+            if (params_.edi_mode == EdiMode::BWDIF) {
+                kernels::launch_bwdif(prev2_s.src_interlaced.planes[p],
+                                      prev1_s.src_interlaced.planes[p],
+                                      slot.src_interlaced.planes[p],
+                                      next1_s.src_interlaced.planes[p],
+                                      next2_s.src_interlaced.planes[p],
+                                      slot.edi.planes[p], slot.parity, compute_stream_, nullptr);
+            } else if (is_hybrid) {
+                // Stage A already placed GPU NNEDI3 (or EDI) spatial estimate in slot.edi
+                kernels::launch_bwdif(prev2_s.src_interlaced.planes[p],
+                                      prev1_s.src_interlaced.planes[p],
+                                      slot.src_interlaced.planes[p],
+                                      next1_s.src_interlaced.planes[p],
+                                      next2_s.src_interlaced.planes[p],
+                                      scratch_a_.planes[p], slot.parity, compute_stream_,
+                                      &slot.edi.planes[p]);
+                kernels::launch_copy_plane(scratch_a_.planes[p], slot.edi.planes[p], compute_stream_);
+            } else {
+                bool rep_yadif = (params_.preset == Preset::UltraFast);
+                kernels::launch_yadif(prev2_s.src_interlaced.planes[p],
+                                      prev1_s.src_interlaced.planes[p],
+                                      slot.src_interlaced.planes[p],
+                                      next1_s.src_interlaced.planes[p],
+                                      next2_s.src_interlaced.planes[p],
+                                      &slot.bobbed.planes[p],
+                                      slot.edi.planes[p], slot.parity, rep_yadif, compute_stream_);
+            }
+        }
+    }
+
+    // 2. Build srchClip (TR0 -> Rep0 -> SrchClipPP) + shared Gaussian Pyramid(s)
+    {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_prefilter_pyr);
+        const bool need_nopp = slot.srch_nopp.planes[0].valid();
+        const int max_planes = params_.chroma_motion ? 3 : 1;
+
+        for (int p = 0; p < max_planes; ++p) {
+            const GpuPlane* win[5];
+            if (params_.tr0 == 0) {
+                win[0] = &slot.bobbed.planes[p];
+            } else if (params_.tr0 == 1) {
+                win[0] = &ring_[static_cast<size_t>(slot_of(clamp_field_idx(field_idx - 1, total_fields)))].bobbed.planes[p];
+                win[1] = &slot.bobbed.planes[p];
+                win[2] = &ring_[static_cast<size_t>(slot_of(clamp_field_idx(field_idx + 1, total_fields)))].bobbed.planes[p];
+            } else {
+                for (int d = -2; d <= 2; ++d) {
+                    int64_t ni = clamp_field_idx(field_idx + d, total_fields);
+                    win[d + 2] = &ring_[static_cast<size_t>(slot_of(ni))].bobbed.planes[p];
+                }
+            }
+            kernels::launch_binomial_temporal_smooth(win, params_.tr0, scratch_a_.planes[p],
+                                                     28.0f, compute_stream_);
+
+            bool do_rep0 = (params_.rep0 > 0) && (p == 0 || (params_.rep_chroma && params_.chroma_motion));
+            if (do_rep0) {
+                kernels::launch_keep_only_bob_shimmer_fixes(scratch_a_.planes[p], slot.bobbed.planes[p],
+                                                            scratch_b_.planes[p],
+                                                            scratch_c_.planes[p], scratch_d_.planes[p],
+                                                            params_.rep0, compute_stream_);
+            } else {
+                kernels::launch_copy_plane(scratch_a_.planes[p], scratch_b_.planes[p], compute_stream_);
+            }
+
+            // Save SrchClipPP=0 (repair0 + optional DitherLumaRebuild) for M_QTGMC NoPP branches
+            if (need_nopp) {
+                kernels::launch_srch_clip_pp(scratch_b_.planes[p], slot.bobbed.planes[p],
+                                             slot.srch_nopp.planes[p], scratch_c_.planes[p],
+                                             0, params_.luma_str, params_.luma_amp, (p == 0),
+                                             compute_stream_);
+            }
+
+            kernels::launch_srch_clip_pp(scratch_b_.planes[p], slot.bobbed.planes[p],
+                                         slot.srch_clip.planes[p], scratch_c_.planes[p],
+                                         params_.srch_clip_pp, params_.luma_str, params_.luma_amp,
+                                         (p == 0), compute_stream_);
+        }
+
+        kernels::launch_build_pyramid(slot.srch_clip.planes[0], slot.pyramid, compute_stream_);
+        if (need_nopp) {
+            kernels::launch_build_pyramid(slot.srch_nopp.planes[0], slot.pyramid_nopp, compute_stream_);
+        }
+    }
+
+    // 3. Non-MC Denoising runs right here in Stage B so edi_clean is ready for ALL neighbors in Stage C!
+    if (params_.noise_process > 0 && !params_.denoise_mc) {
+        run_field_denoise(field_idx, total_fields, false);
+    }
+
+    slot.stage_b_done = true;
+}
+
+// ============================================================================
+// Helper: Stage C Post-ME Processing (tMin/tMax + TR1 + Rep1 + SourceMatch
+//         + Lossless=2 + Resharpen + BackBlend + SL1/2) -> dst_pre_tr2
+// ============================================================================
+void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fields,
+                                            const MotionField* b_vecs, const MotionField* f_vecs,
+                                            bool write_slot_minmax, GpuFrame& dst_pre_tr2) {
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    const bool temporal_sl = (params_.slmode == 2 || params_.slmode == 4);
+    GpuFrame& tmin_dst = write_slot_minmax ? slot.t_min : fusion_tmin_;
+    GpuFrame& tmax_dst = write_slot_minmax ? slot.t_max : fusion_tmax_;
+
+    const GpuFrame& curr_edi = active_edi_for(slot);
+
+    for (int p = 0; p < 3; ++p) {
+        float csx = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_x()));
+        float csy = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_y()));
+
+        const GpuPlane* b_refs[MAX_MV_RADIUS];
+        const GpuPlane* f_refs[MAX_MV_RADIUS];
+        const MotionField* b_mvs[MAX_MV_RADIUS];
+        const MotionField* f_mvs[MAX_MV_RADIUS];
+        for (int r = 0; r < params_.max_tr; ++r) {
+            int64_t bi = clamp_field_idx(field_idx - (r + 1), total_fields);
+            int64_t fi = clamp_field_idx(field_idx + (r + 1), total_fields);
+            const FieldSlot& bs_slot = ring_[static_cast<size_t>(slot_of(bi))];
+            const FieldSlot& fs_slot = ring_[static_cast<size_t>(slot_of(fi))];
+            b_refs[r] = &active_edi_for(bs_slot).planes[p];
+            f_refs[r] = &active_edi_for(fs_slot).planes[p];
+            b_mvs[r]  = &b_vecs[r];
+            f_mvs[r]  = &f_vecs[r];
+        }
+
+        // Temporal Min/Max (tMin, tMax) for SLMode 2/4
+        if (temporal_sl) {
+            const GpuPlane* mm_refs[4];
+            const MotionField* mm_mvs[4];
+            int mm_cnt = 2;
+            mm_refs[0] = b_refs[0]; mm_mvs[0] = b_mvs[0];
+            mm_refs[1] = f_refs[0]; mm_mvs[1] = f_mvs[0];
+            if (params_.slrad > 1 && params_.max_tr >= 3) {
+                mm_refs[2] = b_refs[2]; mm_mvs[2] = b_mvs[2];
+                mm_refs[3] = f_refs[2]; mm_mvs[3] = f_mvs[2];
+                mm_cnt = 4;
+            }
+            kernels::launch_temporal_minmax(curr_edi.planes[p], mm_refs, mm_mvs, mm_cnt,
+                                            params_.th_scd2, csx, csy,
+                                            tmin_dst.planes[p], tmax_dst.planes[p],
+                                            compute_stream_);
+        }
+
+        // TR1 motion-compensated binomial smooth -> scratch_a_
+        if (params_.tr1 > 0) {
+            kernels::launch_mdegrain(curr_edi.planes[p],
+                                     b_refs, b_mvs, f_refs, f_mvs,
+                                     params_.tr1, params_.th_sad1, params_.th_scd1, params_.th_scd2,
+                                     true, csx, csy, scratch_a_.planes[p], compute_stream_);
+        } else {
+            kernels::launch_copy_plane(curr_edi.planes[p], scratch_a_.planes[p], compute_stream_);
+        }
+
+        // Rep1 -> scratch_b_
+        if (params_.rep1 > 0 && (p == 0 || params_.rep_chroma)) {
+            kernels::launch_keep_only_bob_shimmer_fixes(scratch_a_.planes[p], curr_edi.planes[p],
+                                                        scratch_b_.planes[p],
+                                                        scratch_c_.planes[p], scratch_d_.planes[p],
+                                                        params_.rep1, compute_stream_);
+        } else {
+            kernels::launch_copy_plane(scratch_a_.planes[p], scratch_b_.planes[p], compute_stream_);
+        }
+
+        // Optional SourceMatch (1=basic, 2=refined with MatchEnhance, 3=twice refined)
+        if (params_.source_match >= 1) {
+            constexpr float S = 0.5f;
+            float err_adj = (params_.tr1 == 0) ? 1.0f :
+                            (params_.tr1 == 1) ? (2.0f / (1.0f + S)) :
+                                                 (8.0f / (3.0f + 5.0f * S));
+            kernels::launch_source_match_update(slot.src_interlaced.planes[p],
+                                                scratch_b_.planes[p],
+                                                scratch_c_.planes[p],
+                                                slot.parity, err_adj, compute_stream_);
+            if (params_.edi_mode == EdiMode::NNEDI3 || params_.edi_mode == EdiMode::BwdifNnedi3) {
+                kernels::launch_nnedi3(scratch_c_.planes[p], scratch_d_.planes[p],
+                                       slot.parity, nnedi3_weights_, nnedi3_ws_, compute_stream_);
+            } else {
+                kernels::launch_edi_directional(scratch_c_.planes[p], scratch_d_.planes[p],
+                                                slot.parity, (p == 0) ? 7 : 4, compute_stream_);
+            }
+            if (params_.tr1 > 0) {
+                kernels::launch_mdegrain(scratch_d_.planes[p],
+                                         b_refs, b_mvs, f_refs, f_mvs,
+                                         params_.tr1, params_.th_sad1, params_.th_scd1, params_.th_scd2,
+                                         true, csx, csy, scratch_b_.planes[p], compute_stream_);
+            } else {
+                kernels::launch_copy_plane(scratch_d_.planes[p], scratch_b_.planes[p], compute_stream_);
+            }
+            if (params_.source_match >= 2) {
+                // Stage 2: MatchEnhance pre-sharpen + residual difference interpolation & merge
+                if (params_.match_enhance > 0.0f) {
+                    kernels::launch_source_match_enhance(scratch_b_.planes[p], scratch_c_.planes[p],
+                                                         params_.match_enhance, compute_stream_);
+                } else {
+                    kernels::launch_copy_plane(scratch_b_.planes[p], scratch_c_.planes[p], compute_stream_);
+                }
+                if (params_.source_match == 2) {
+                    kernels::launch_source_match_refine(slot.src_interlaced.planes[p],
+                                                        scratch_c_.planes[p],
+                                                        scratch_b_.planes[p],
+                                                        slot.parity, 0.75f, compute_stream_);
+                } else {
+                    // Stage 3: twice-refined residual match
+                    kernels::launch_source_match_refine(slot.src_interlaced.planes[p],
+                                                        scratch_c_.planes[p],
+                                                        scratch_d_.planes[p],
+                                                        slot.parity, 0.75f, compute_stream_);
+                    kernels::launch_source_match_refine(slot.src_interlaced.planes[p],
+                                                        scratch_d_.planes[p],
+                                                        scratch_b_.planes[p],
+                                                        slot.parity, 0.50f, compute_stream_);
+                }
+            }
+        }
+
+        // Optional Lossless == 2
+        if (params_.lossless == 2) {
+            kernels::launch_make_lossless(scratch_b_.planes[p], slot.src_interlaced.planes[p],
+                                          scratch_c_.planes[p], scratch_d_.planes[p],
+                                          slot.parity, compute_stream_);
+            kernels::launch_copy_plane(scratch_c_.planes[p], scratch_b_.planes[p], compute_stream_);
+        }
+
+        // Resharpen -> scratch_a_
+        if (params_.smode > 0 && params_.sharp_adj != 0.0f) {
+            kernels::launch_resharpen(scratch_b_.planes[p], scratch_a_.planes[p],
+                                      params_.smode, params_.sharp_adj, params_.precise,
+                                      compute_stream_);
+        } else {
+            kernels::launch_copy_plane(scratch_b_.planes[p], scratch_a_.planes[p], compute_stream_);
+        }
+
+        // Optional SVThin (QTGMC vertical thinning on luma, qtgmc.py lines 1022-1037)
+        if (p == 0 && params_.sv_thin > 0.0f) {
+            kernels::launch_svthin(scratch_b_.planes[0], scratch_a_.planes[0],
+                                   scratch_c_.planes[0], scratch_d_.planes[0],
+                                   params_.sv_thin, compute_stream_);
+            kernels::launch_copy_plane(scratch_c_.planes[0], scratch_a_.planes[0], compute_stream_);
+        }
+
+        // BackBlend 1 (Sbb == 1 or 3, luma only) -> scratch_c_
+        if (p == 0 && (params_.sbb == 1 || params_.sbb == 3)) {
+            kernels::launch_backblend(scratch_a_.planes[p], scratch_b_.planes[p],
+                                      scratch_c_.planes[p], scratch_d_.planes[p], compute_stream_);
+        } else {
+            kernels::launch_copy_plane(scratch_a_.planes[p], scratch_c_.planes[p], compute_stream_);
+        }
+
+        // Sharpness Limiting 1 (SLMode 1 spatial, 2 temporal) -> scratch_a_
+        if (params_.slmode == 1) {
+            kernels::launch_sharp_limit_spatial(scratch_c_.planes[p], curr_edi.planes[p],
+                                                scratch_a_.planes[p], params_.slrad, compute_stream_);
+        } else if (params_.slmode == 2) {
+            kernels::launch_sharp_limit_temporal(scratch_c_.planes[p],
+                                                 tmin_dst.planes[p], tmax_dst.planes[p],
+                                                 scratch_a_.planes[p], params_.sovs, compute_stream_);
+        } else {
+            kernels::launch_copy_plane(scratch_c_.planes[p], scratch_a_.planes[p], compute_stream_);
+        }
+
+        // BackBlend 2 (Sbb == 2 or 3, luma only) -> dst_pre_tr2
+        if (p == 0 && params_.sbb >= 2) {
+            kernels::launch_backblend(scratch_a_.planes[p], scratch_b_.planes[p],
+                                      dst_pre_tr2.planes[p], scratch_d_.planes[p], compute_stream_);
+        } else {
+            kernels::launch_copy_plane(scratch_a_.planes[p], dst_pre_tr2.planes[p], compute_stream_);
+        }
+    }
+}
+
+// ============================================================================
+// Stage C: Motion Estimation (Single-Pass OR Shared-Pyramid M_QTGMC Fusion)
+//          + MC Denoising / StabilizeNoise + TR1/Post + GrainRestore -> pre_tr2
+// ============================================================================
+void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    const int64_t total_fields = max_valid_field + 1;
+
+    if (params_.me_fusion == MeFusionPreset::Off) {
+        // ---- Standard Single-Pass QTGMC ----
+        {
+            GpuTimer t(compute_stream_, profiling_, stats_.ms_motion_est);
+            for (int r = 1; r <= params_.max_tr; ++r) {
+                int64_t bi = clamp_field_idx(field_idx - r, total_fields);
+                int64_t fi = clamp_field_idx(field_idx + r, total_fields);
+                const FieldSlot& bs_slot = ring_[static_cast<size_t>(slot_of(bi))];
+                const FieldSlot& fs_slot = ring_[static_cast<size_t>(slot_of(fi))];
+
+                const GpuPlane* cu = params_.chroma_motion ? &slot.srch_clip.planes[1] : nullptr;
+                const GpuPlane* cv = params_.chroma_motion ? &slot.srch_clip.planes[2] : nullptr;
+                const GpuPlane* bu = params_.chroma_motion ? &bs_slot.srch_clip.planes[1] : nullptr;
+                const GpuPlane* bv = params_.chroma_motion ? &bs_slot.srch_clip.planes[2] : nullptr;
+                const GpuPlane* fu = params_.chroma_motion ? &fs_slot.srch_clip.planes[1] : nullptr;
+                const GpuPlane* fv = params_.chroma_motion ? &fs_slot.srch_clip.planes[2] : nullptr;
+
+                if (use_refine_) {
+                    kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
+                                                    bs_slot.srch_clip.planes[0], bs_slot.pyramid,
+                                                    cu, bu, cv, bv,
+                                                    coarse_mv_tmp_, me_ws_, params_, compute_stream_);
+                    kernels::launch_motion_recalculate(slot.srch_clip.planes[0], slot.pyramid,
+                                                       bs_slot.srch_clip.planes[0], bs_slot.pyramid,
+                                                       cu, bu, cv, bv,
+                                                       coarse_mv_tmp_, slot.b_vec[r - 1], params_, compute_stream_);
+
+                    kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
+                                                    fs_slot.srch_clip.planes[0], fs_slot.pyramid,
+                                                    cu, fu, cv, fv,
+                                                    coarse_mv_tmp_, me_ws_, params_, compute_stream_);
+                    kernels::launch_motion_recalculate(slot.srch_clip.planes[0], slot.pyramid,
+                                                       fs_slot.srch_clip.planes[0], fs_slot.pyramid,
+                                                       cu, fu, cv, fv,
+                                                       coarse_mv_tmp_, slot.f_vec[r - 1], params_, compute_stream_);
+                } else {
+                    kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
+                                                    bs_slot.srch_clip.planes[0], bs_slot.pyramid,
+                                                    cu, bu, cv, bv,
+                                                    slot.b_vec[r - 1], me_ws_, params_, compute_stream_);
+
+                    kernels::launch_motion_estimate(slot.srch_clip.planes[0], slot.pyramid,
+                                                    fs_slot.srch_clip.planes[0], fs_slot.pyramid,
+                                                    cu, fu, cv, fv,
+                                                    slot.f_vec[r - 1], me_ws_, params_, compute_stream_);
+                }
+            }
+        }
+
+        // Motion-compensated denoising runs right after ME
+        if (params_.noise_process > 0 && params_.denoise_mc) {
+            run_field_denoise(field_idx, total_fields, true);
+        }
+
+        {
+            GpuTimer t(compute_stream_, profiling_, stats_.ms_tr1_post);
+            run_stage_c_branch_post(field_idx, total_fields,
+                                    slot.b_vec, slot.f_vec, true, slot.pre_tr2);
+        }
+    } else {
+        // ---- Shared-Pyramid GPU M_QTGMC Multi-Pass ME Fusion ----
+        const auto branches = get_fusion_branches(params_.me_fusion);
+        bool first_bs16_done = false;
+
+        for (size_t bi_idx = 0; bi_idx < branches.size(); ++bi_idx) {
+            const MeBranchSpec& br = branches[bi_idx];
+
+            QTGMCParams bparams = params_;
+            bparams.block_size  = br.block_size;
+            bparams.overlap     = br.overlap;
+            bparams.true_motion = br.true_motion;
+            bparams.lambda      = (br.true_motion ? 1000.0f : 100.0f) *
+                                  static_cast<float>(br.block_size * br.block_size) / 64.0f;
+
+            const bool is_bs16 = (br.block_size == 16);
+            kernels::MeWorkspace& ws = is_bs16 ? me_ws_bs16_ : me_ws_bs8_;
+            MotionField* b_vecs = is_bs16 ? (first_bs16_done ? branch_b_vec_16_ : slot.b_vec)
+                                          : branch_b_vec_8_;
+            MotionField* f_vecs = is_bs16 ? (first_bs16_done ? branch_f_vec_16_ : slot.f_vec)
+                                          : branch_f_vec_8_;
+
+            // 1. Motion estimation for this branch on shared PP or NoPP pyramid
+            {
+                GpuTimer t(compute_stream_, profiling_, stats_.ms_motion_est);
+                const GpuFrame&   curr_srch = br.use_pp ? slot.srch_clip : slot.srch_nopp;
+                const GpuPyramid& curr_pyr  = br.use_pp ? slot.pyramid   : slot.pyramid_nopp;
+
+                for (int r = 1; r <= params_.max_tr; ++r) {
+                    int64_t b_f = clamp_field_idx(field_idx - r, total_fields);
+                    int64_t f_f = clamp_field_idx(field_idx + r, total_fields);
+                    const FieldSlot& bs_slot = ring_[static_cast<size_t>(slot_of(b_f))];
+                    const FieldSlot& fs_slot = ring_[static_cast<size_t>(slot_of(f_f))];
+
+                    const GpuFrame&   b_srch = br.use_pp ? bs_slot.srch_clip : bs_slot.srch_nopp;
+                    const GpuPyramid& b_pyr  = br.use_pp ? bs_slot.pyramid   : bs_slot.pyramid_nopp;
+                    const GpuFrame&   f_srch = br.use_pp ? fs_slot.srch_clip : fs_slot.srch_nopp;
+                    const GpuPyramid& f_pyr  = br.use_pp ? fs_slot.pyramid   : fs_slot.pyramid_nopp;
+
+                    const GpuPlane* cu = params_.chroma_motion ? &curr_srch.planes[1] : nullptr;
+                    const GpuPlane* cv = params_.chroma_motion ? &curr_srch.planes[2] : nullptr;
+                    const GpuPlane* bu = params_.chroma_motion ? &b_srch.planes[1] : nullptr;
+                    const GpuPlane* bv = params_.chroma_motion ? &b_srch.planes[2] : nullptr;
+                    const GpuPlane* fu = params_.chroma_motion ? &f_srch.planes[1] : nullptr;
+                    const GpuPlane* fv = params_.chroma_motion ? &f_srch.planes[2] : nullptr;
+
+                    kernels::launch_motion_estimate(curr_srch.planes[0], curr_pyr,
+                                                    b_srch.planes[0], b_pyr,
+                                                    cu, bu, cv, bv,
+                                                    b_vecs[r - 1], ws, bparams, compute_stream_);
+
+                    kernels::launch_motion_estimate(curr_srch.planes[0], curr_pyr,
+                                                    f_srch.planes[0], f_pyr,
+                                                    cu, fu, cv, fv,
+                                                    f_vecs[r - 1], ws, bparams, compute_stream_);
+
+                    // Merge min-SAD into slot.b_vec / slot.f_vec across bs=16 branches for Stage D TR2!
+                    if (is_bs16 && first_bs16_done) {
+                        kernels::launch_merge_mv_min_sad(slot.b_vec[r - 1], b_vecs[r - 1],
+                                                         slot.b_vec[r - 1], params_.th_scd1, compute_stream_);
+                        kernels::launch_merge_mv_min_sad(slot.f_vec[r - 1], f_vecs[r - 1],
+                                                         slot.f_vec[r - 1], params_.th_scd1, compute_stream_);
+                    }
+                }
+            }
+
+            // Run MC denoising once (immediately after first primary bs=16 branch ME finishes!)
+            if (bi_idx == 0 && params_.noise_process > 0 && params_.denoise_mc) {
+                run_field_denoise(field_idx, total_fields, true);
+            }
+
+            // 2. Branch TR1 + Resharpen + SL -> fusion_cands_[bi_idx]
+            {
+                GpuTimer t(compute_stream_, profiling_, stats_.ms_tr1_post);
+                bool write_slot_mm = (bi_idx == 0);
+                run_stage_c_branch_post(field_idx, total_fields,
+                                        b_vecs, f_vecs, write_slot_mm, fusion_cands_[bi_idx]);
+            }
+
+            if (is_bs16) first_bs16_done = true;
+        }
+
+        // 3. Fuse all K candidate frames into slot.pre_tr2 in a single GPU pass!
+        {
+            GpuTimer t(compute_stream_, profiling_, stats_.ms_me_fusion);
+            const int k = static_cast<int>(branches.size());
+            for (int p = 0; p < 3; ++p) {
+                const GpuPlane* cands[MAX_FUSION_BRANCHES];
+                for (int i = 0; i < k; ++i) cands[i] = &fusion_cands_[i].planes[p];
+                kernels::launch_me_fusion_select(cands, k, slot.bobbed.planes[p],
+                                                 params_.fusion_mode,
+                                                 slot.pre_tr2.planes[p],
+                                                 scratch_a_.planes[p], scratch_b_.planes[p],
+                                                 compute_stream_);
+            }
+        }
+    }
+
+    // StabilizeNoise (QTGMC.avsi line 834) & GrainRestore (before TR2)
+    if (params_.noise_process > 0) {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_denoise);
+        const int max_planes = params_.chroma_noise ? 3 : 1;
+
+        if (params_.stabilize_noise) {
+            int64_t prev_idx = clamp_field_idx(field_idx - 1, total_fields);
+            const FieldSlot& prev_slot = ring_[static_cast<size_t>(slot_of(prev_idx))];
+            for (int p = 0; p < max_planes; ++p) {
+                float csx = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_x()));
+                float csy = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_y()));
+                kernels::launch_mcompensate(slot.noise_raw.planes[p], prev_slot.noise_raw.planes[p],
+                                            slot.b_vec[0], params_.th_scd2, csx, csy,
+                                            scratch_a_.planes[p], compute_stream_);
+                kernels::launch_stabilize_noise(slot.noise_raw.planes[p], scratch_a_.planes[p],
+                                                slot.noise_final.planes[p], compute_stream_);
+            }
+        }
+
+        if (params_.grain_restore > 0.0f) {
+            const GpuFrame& n_src = active_noise_for(slot);
+            for (int p = 0; p < max_planes; ++p) {
+                kernels::launch_restore_noise(slot.pre_tr2.planes[p], n_src.planes[p],
+                                              params_.grain_restore, slot.pre_tr2.planes[p],
+                                              compute_stream_);
+            }
+        }
+    }
+
+    slot.stage_c_done = true;
+}
+
+// ============================================================================
+// Stage D: Final TR2 MDegrain + Rep2 + SLMode(3,4) + Lossless=1
+//          + NoiseRestore / ShowNoise + Pack & D2H
+// ============================================================================
+void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
+                                const OutputCallback* on_output) {
+    stats_.fields_processed++;
+
+    if (params_.fps_divisor > 1 && (field_idx % params_.fps_divisor) != 0) {
+        return;
+    }
+
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    const int64_t total_fields = max_valid_field + 1;
+    const GpuFrame& curr_edi   = active_edi_for(slot);
+
+    {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_tr2_final);
+
+        if (params_.show_noise > 0.0f) {
+            const GpuFrame& n_src = active_noise_for(slot);
+            const int max_planes  = params_.chroma_noise ? 3 : 1;
+            for (int p = 0; p < 3; ++p) {
+                if (p < max_planes) {
+                    kernels::launch_show_noise(n_src.planes[p], params_.show_noise,
+                                               scratch_b_.planes[p], compute_stream_);
+                } else {
+                    kernels::launch_show_noise(n_src.planes[p], 0.0f,
+                                               scratch_b_.planes[p], compute_stream_);
+                }
+            }
+        } else {
+            for (int p = 0; p < 3; ++p) {
+                float csx = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_x()));
+                float csy = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_y()));
+
+                // 1. Final TR2 MDegrain (1..3) on pre_tr2 neighbors -> scratch_a_
+                if (params_.tr2 > 0) {
+                    const GpuPlane* b_refs[MAX_MV_RADIUS];
+                    const GpuPlane* f_refs[MAX_MV_RADIUS];
+                    const MotionField* b_mvs[MAX_MV_RADIUS];
+                    const MotionField* f_mvs[MAX_MV_RADIUS];
+                    for (int r = 0; r < params_.tr2; ++r) {
+                        int64_t bi = clamp_field_idx(field_idx - (r + 1), total_fields);
+                        int64_t fi = clamp_field_idx(field_idx + (r + 1), total_fields);
+                        b_refs[r] = &ring_[static_cast<size_t>(slot_of(bi))].pre_tr2.planes[p];
+                        f_refs[r] = &ring_[static_cast<size_t>(slot_of(fi))].pre_tr2.planes[p];
+                        b_mvs[r]  = &slot.b_vec[r];
+                        f_mvs[r]  = &slot.f_vec[r];
+                    }
+                    kernels::launch_mdegrain(slot.pre_tr2.planes[p],
+                                             b_refs, b_mvs, f_refs, f_mvs,
+                                             params_.tr2, params_.th_sad2, params_.th_scd1, params_.th_scd2,
+                                             false, csx, csy, scratch_a_.planes[p], compute_stream_);
+                } else {
+                    kernels::launch_copy_plane(slot.pre_tr2.planes[p], scratch_a_.planes[p], compute_stream_);
+                }
+
+                // 2. Rep2: KeepOnlyBobShimmerFixes vs edi -> scratch_b_
+                if (params_.rep2 > 0 && (p == 0 || params_.rep_chroma)) {
+                    kernels::launch_keep_only_bob_shimmer_fixes(scratch_a_.planes[p], curr_edi.planes[p],
+                                                                scratch_b_.planes[p],
+                                                                scratch_c_.planes[p], scratch_d_.planes[p],
+                                                                params_.rep2, compute_stream_);
+                } else {
+                    kernels::launch_copy_plane(scratch_a_.planes[p], scratch_b_.planes[p], compute_stream_);
+                }
+
+                // 3. Sharpness Limiting 2 (SLMode 3 spatial, 4 temporal) -> scratch_a_
+                if (params_.slmode == 3) {
+                    kernels::launch_sharp_limit_spatial(scratch_b_.planes[p], curr_edi.planes[p],
+                                                        scratch_a_.planes[p], params_.slrad, compute_stream_);
+                } else if (params_.slmode == 4) {
+                    kernels::launch_sharp_limit_temporal(scratch_b_.planes[p],
+                                                         slot.t_min.planes[p], slot.t_max.planes[p],
+                                                         scratch_a_.planes[p], params_.sovs, compute_stream_);
+                } else {
+                    kernels::launch_copy_plane(scratch_b_.planes[p], scratch_a_.planes[p], compute_stream_);
+                }
+
+                // 4. Optional Lossless == 1 -> scratch_b_
+                if (params_.lossless == 1) {
+                    kernels::launch_make_lossless(scratch_a_.planes[p], slot.src_interlaced.planes[p],
+                                                  scratch_b_.planes[p], scratch_d_.planes[p],
+                                                  slot.parity, compute_stream_);
+                } else {
+                    kernels::launch_copy_plane(scratch_a_.planes[p], scratch_b_.planes[p], compute_stream_);
+                }
+
+                // 5. Optional NoiseRestore (after TR2, QTGMC.avsi line 972)
+                if (params_.noise_process > 0 && params_.noise_restore > 0.0f &&
+                    (p == 0 || params_.chroma_noise)) {
+                    const GpuFrame& n_src = active_noise_for(slot);
+                    kernels::launch_restore_noise(scratch_b_.planes[p], n_src.planes[p],
+                                                  params_.noise_restore, scratch_b_.planes[p],
+                                                  compute_stream_);
+                }
+            }
+        }
+    }
+
+    // 6. Pack float32 -> raw format & download to pinned host frame
+    int out_buf = static_cast<int>(stats_.frames_output & 1);
+    {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_pack_d2h);
+        kernels::launch_pack_from_float(scratch_b_, d_raw_out_[out_buf], fmt_, compute_stream_, border_pad_y_);
+        if (on_output && *on_output) {
+            for (int p = 0; p < 3; ++p) {
+                size_t row_bytes = static_cast<size_t>(h_out_[out_buf].width[p]) * fmt_.bytes_per_sample();
+                HIP_CHECK(hipMemcpy2DAsync(h_out_[out_buf].ptr[p], h_out_[out_buf].stride[p],
+                                           d_raw_out_[out_buf].ptr[p], d_raw_out_[out_buf].stride[p],
+                                           row_bytes, h_out_[out_buf].height[p],
+                                           hipMemcpyDeviceToHost, compute_stream_));
+            }
+            HIP_CHECK(hipStreamSynchronize(compute_stream_));
+        }
+    }
+
+    stats_.frames_output++;
+    if (on_output && *on_output) {
+        (*on_output)(h_out_[out_buf], field_idx);
+    }
+}
+
+// ============================================================================
+// Built-in Synthetic GPU Benchmark (Moving Diagonal Grating + Interlacing)
+// ============================================================================
+PipelineStats QtgmcPipeline::run_benchmark(int num_interlaced_frames) {
+    PinnedHostFrame synth;
+    synth.alloc(fmt_);
+
+    auto fill_frame = [&](int fidx) {
+        int w = fmt_.width, h = fmt_.height;
+        int bd = fmt_.bit_depth();
+        float maxv = static_cast<float>((1 << bd) - 1);
+        for (int y = 0; y < h; ++y) {
+            float t = static_cast<float>(2 * fidx + (y & 1));
+            float shift = 2.5f * t;
+            if (bd == 8) {
+                uint8_t* row = synth.ptr[0] + y * synth.stride[0];
+                for (int x = 0; x < w; ++x) {
+                    float v = 128.0f + 90.0f * std::sin(0.08f * (x - shift) + 0.05f * y)
+                                     + 20.0f * std::cos(0.35f * (x + 0.5f * y - shift));
+                    row[x] = static_cast<uint8_t>(std::clamp(v, 16.0f, 235.0f));
+                }
+            } else {
+                uint16_t* row = reinterpret_cast<uint16_t*>(synth.ptr[0] + y * synth.stride[0]);
+                for (int x = 0; x < w; ++x) {
+                    float v = (0.5f + 0.35f * std::sin(0.08f * (x - shift) + 0.05f * y)) * maxv;
+                    row[x] = static_cast<uint16_t>(std::clamp(v, 0.0f, maxv));
+                }
+            }
+        }
+        for (int p = 1; p < 3; ++p) {
+            int cw = fmt_.plane_width(p), ch = fmt_.plane_height(p);
+            for (int y = 0; y < ch; ++y) {
+                if (bd == 8) {
+                    std::memset(synth.ptr[p] + y * synth.stride[p], 128, static_cast<size_t>(cw));
+                } else {
+                    uint16_t mid = static_cast<uint16_t>(1 << (bd - 1));
+                    uint16_t* row = reinterpret_cast<uint16_t*>(synth.ptr[p] + y * synth.stride[p]);
+                    for (int x = 0; x < cw; ++x) row[x] = mid;
+                }
+            }
+        }
+    };
+
+    std::vector<PinnedHostFrame> frames(4);
+    for (int i = 0; i < 4; ++i) {
+        frames[static_cast<size_t>(i)].alloc(fmt_);
+        fill_frame(i);
+        for (int p = 0; p < 3; ++p) {
+            std::memcpy(frames[static_cast<size_t>(i)].ptr[p], synth.ptr[p],
+                        static_cast<size_t>(synth.stride[p]) * synth.height[p]);
+        }
+    }
+    synth.free();
+
+    OutputCallback noop_cb = [](const PinnedHostFrame&, int64_t) {};
+
+    auto t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < num_interlaced_frames; ++f) {
+        push_interlaced_frame(frames[static_cast<size_t>(f & 3)], noop_cb);
+    }
+    flush(noop_cb);
+    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+    auto t1 = std::chrono::steady_clock::now();
+
+    stats_.ms_total_wall = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    for (auto& fr : frames) fr.free();
+    return stats_;
+}
+
+} // namespace qtgmc

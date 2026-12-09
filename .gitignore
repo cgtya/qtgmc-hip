@@ -1,0 +1,31 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+
+# Compiled objects & binaries
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+qtgmc-hip
+
+# Generated CUDA stubs & Ninja artifacts
+cuda_stubs/
+.ninja_deps
+.ninja_log
+
+# External weights & test artifacts
+nnedi3_weights.bin
+*.mkv
+*.mp4
+*.y4m
+*.log
+
+# Editor & IDE files
+.vscode/
+.idea/
+compile_commands.json
+*.swp
+*~
