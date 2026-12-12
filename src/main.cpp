@@ -55,6 +55,15 @@ static void print_usage(const char* prog) {
         "  --block-size <8|16|32>    Motion estimation block size\n"
         "  --source-match <0..3>     SourceMatch refinement passes (0=off, 1=basic, 2=refined, 3=2x refined)\n"
         "  --match-enhance <float>   SourceMatch=2/3 pre-sharpen enhance (default: 0.5)\n"
+        "  --match-preset <preset>   SourceMatch main-interpolation preset, Placebo..UltraFast, not slower\n"
+        "                            than --preset (default: 3 steps faster than --preset)\n"
+        "  --match-preset2 <preset>  SourceMatch=2/3 refined-match preset (default: 2 steps faster than\n"
+        "                            --match-preset)\n"
+        "  --match-edi <mode>        SourceMatch main-interpolation EDI (default: --edi mode, Yadif when\n"
+        "                            the match preset is UltraFast); --edi then drives the basic match\n"
+        "  --match-edi2 <mode>       SourceMatch=2/3 refined-match EDI (default: NNEDI3, Bob when\n"
+        "                            --match-preset2 is UltraFast)\n"
+        "  --match-tr2 <0|1|2>       SourceMatch=2/3 refined-match temporal radius (default: 1)\n"
         "  --lossless <0|1|2>        Lossless source-field injection (default: 0)\n"
         "  --border                  Pad 4 rows top & bottom during processing (prevents border flicker)\n\n"
         "GPU Noise Processing (QTGMC NoiseProcess / EZDenoise / EZKeepGrain):\n"
@@ -219,6 +228,30 @@ int main(int argc, char** argv) {
                 params.block_size = std::stoi(need_val(i));
             } else if (arg == "--source-match") {
                 params.source_match = std::stoi(need_val(i));
+            } else if (arg == "--match-preset") {
+                const Preset mp = parse_preset(need_val(i));
+                if (mp == Preset::Draft) {
+                    throw std::invalid_argument("--match-preset must be Placebo..UltraFast (Draft is not supported)");
+                }
+                params.match_preset = static_cast<int>(mp);
+            } else if (arg == "--match-preset2") {
+                const Preset mp = parse_preset(need_val(i));
+                if (mp == Preset::Draft) {
+                    throw std::invalid_argument("--match-preset2 must be Placebo..UltraFast (Draft is not supported)");
+                }
+                params.match_preset2 = static_cast<int>(mp);
+            } else if (arg == "--match-edi") {
+                params.match_edi = parse_edi_mode(need_val(i));
+                params.match_edi_override = true;
+            } else if (arg == "--match-edi2") {
+                params.match_edi2 = parse_edi_mode(need_val(i));
+                params.match_edi2_override = true;
+            } else if (arg == "--match-tr2") {
+                const std::string v = need_val(i);
+                if (v != "0" && v != "1" && v != "2") {
+                    throw std::invalid_argument("--match-tr2 must be 0, 1, or 2 (got '" + v + "')");
+                }
+                params.match_tr2 = std::stoi(v);
             } else if (arg == "--match-enhance") {
                 params.match_enhance = std::stof(need_val(i));
             } else if (arg == "--lossless") {
@@ -287,6 +320,10 @@ int main(int argc, char** argv) {
             params.nnedi3_weights_path = find_default_nnedi3_weights(argv[0]);
         }
         params.resolve();
+        if (params.match_edi2_nnedi3_fallback) {
+            std::cerr << "[Warning] nnedi3_weights.bin not found: SourceMatch MatchEdi2 falls back from "
+                         "NNEDI3 to EDI (pass --nnedi3-weights <path> or --match-edi2 <mode>)\n";
+        }
         std::cerr << "[Config] " << params.summary() << "\n";
 
         if (benchmark) {

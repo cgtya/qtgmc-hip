@@ -153,7 +153,8 @@ void launch_sharp_limit_temporal(const GpuPlane& src, const GpuPlane& tmin,
 void launch_sharp_limit_spatial(const GpuPlane& src, const GpuPlane& edi_ref,
                                 GpuPlane& dst, int slrad, hipStream_t stream);
 
-// SourceMatch Stage 1: update source fields P0' = P0 + k * (P0 - P1)
+// SourceMatch Stage 1: update source fields P0' = P0 + k * (P0 - P1).
+// error_adjust <= 0 (MatchTR1 == 0, QTGMC match1Update = Source) copies src_orig verbatim.
 void launch_source_match_update(const GpuPlane& src_orig, const GpuPlane& deint,
                                 GpuPlane& dst_updated, int parity,
                                 float error_adjust, hipStream_t stream);
@@ -162,10 +163,19 @@ void launch_source_match_update(const GpuPlane& src_orig, const GpuPlane& deint,
 void launch_source_match_enhance(const GpuPlane& match1, GpuPlane& dst,
                                  float match_enhance, hipStream_t stream);
 
-// SourceMatch Stage 2/3: signed residual diff interpolation & anti-combing merge
-void launch_source_match_refine(const GpuPlane& src_orig, const GpuPlane& base,
-                                GpuPlane& dst, int parity, float weight,
-                                hipStream_t stream);
+// SourceMatch +128-centered difference planes (QTGMC 8-bit mt_makediff / mt_adddiff, D1=(a)).
+// The constant is always 128.0f (never a bit-depth dependent neutral value): the pipeline keeps
+// every plane as [0,255] float and the downstream EDI / MDegrain kernels clamp to [0,255].
+// dst = clamp(a - b + 128, 0, 255)                      (match2Diff = MakeDiff(Source, match2Clip))
+void launch_make_diff_centered(const GpuPlane& a, const GpuPlane& b,
+                               GpuPlane& dst, hipStream_t stream);
+// dst = clamp(a + d - 128, 0, 255)                      (AddDiff(match1Shp, match3))
+void launch_add_diff_centered(const GpuPlane& a, const GpuPlane& d,
+                              GpuPlane& dst, hipStream_t stream);
+// Full-frame SourceMatch extrapolation: dst = clamp(x * (adj + 1) - y * adj, 0, 255)
+// (match3Update; the +128 offset of centered inputs is preserved since (adj + 1) - adj = 1)
+void launch_sm_extrapolate(const GpuPlane& x, const GpuPlane& y, float adj,
+                           GpuPlane& dst, hipStream_t stream);
 
 // QTGMC SVThin: thin 1px widened horizontal edges (luma plane only)
 void launch_svthin(const GpuPlane& lossed1, const GpuPlane& resharp,

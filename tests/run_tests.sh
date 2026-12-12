@@ -81,6 +81,58 @@ expect_cfg "Slower SM1 --tr2 0" "TR0/1/2=2/2/0 " --preset Slower --source-match 
 expect_cfg "Fast SM1 (auto TR2)" "TR0/1/2=2/1/1 " --preset Fast --source-match 1
 pass "SourceMatch keeps explicit --tr2 0 (2/2/0), auto TR2=1 otherwise"
 
+# 3b. Phase 3 SourceMatch configuration & validation
+# run_bench <args...>: tiny synthetic benchmark; sets BENCH_RC and BENCH_ERR (stderr)
+run_bench() {
+    BENCH_RC=0
+    BENCH_ERR="$("$BIN" --benchmark --bench-frames 2 --bench-size 160x96 "$@" 2>&1 >/dev/null)" || BENCH_RC=$?
+}
+expect_reject() {
+    local label="$1"; shift
+    run_bench "$@"
+    [[ "$BENCH_RC" -ne 0 ]] || fail "$label: expected rejection (rc != 0) for: $*"
+    grep -q '^\[Error\]' <<<"$BENCH_ERR" || fail "$label: no [Error] line for: $*"
+}
+expect_reject "Draft + SourceMatch"            --preset Draft --source-match 1
+expect_reject "MatchPreset slower than Preset" --preset Fast --source-match 1 --match-preset Slower
+expect_reject "D3-c ME Fusion + SourceMatch"   --preset Slower --me-fusion low --source-match 1
+pass "SourceMatch rejects Draft, MatchPreset < Preset and --me-fusion (D3-c)"
+
+expect_cfg "Slower SM2 MatchEdi2" "MatchEdi2=NNEDI3(" --preset Slower --source-match 2
+expect_cfg "Slower SM2 MatchTR2"  "MatchTR2=1 "       --preset Slower --source-match 2
+expect_cfg "Medium SM2 MatchEdi2" "MatchEdi2=Bob "    --preset Medium --source-match 2
+expect_cfg "Fast SM2 --match-tr2 2 (B5)" "MatchTR2=2 " --preset Fast --source-match 2 --match-tr2 2
+pass "SourceMatch [Config]: Slower MatchEdi2=NNEDI3/MatchTR2=1, Medium MatchEdi2=Bob, B5 MatchTR2=2"
+
+# Main EDI = NNEDI3 without weights: a hard [Error] only, no redundant MatchEdi2 [Warning]
+run_bench --edi NNEDI3 --nnedi3-weights /nonexistent --source-match 2
+[[ "$BENCH_RC" -ne 0 ]] && grep -q '^\[Error\]' <<<"$BENCH_ERR" \
+    || fail "NNEDI3 w/o weights + SM2: expected [Error] and rc != 0 (rc=$BENCH_RC)"
+! grep -q '^\[Warning\]' <<<"$BENCH_ERR" || fail "NNEDI3 w/o weights + SM2: unexpected [Warning]: $BENCH_ERR"
+# T2: main EDI needs no weights -> MatchEdi2 NNEDI3 falls back to EDI with a [Warning], run succeeds
+run_bench --edi EDI --nnedi3-weights /nonexistent --source-match 2 --preset Slower
+[[ "$BENCH_RC" -eq 0 ]] || fail "T2 EDI + SM2 w/o weights: rc=$BENCH_RC :: $BENCH_ERR"
+grep -q '^\[Warning\].*MatchEdi2 falls back from NNEDI3 to EDI' <<<"$BENCH_ERR" \
+    || fail "T2 EDI + SM2 w/o weights: missing MatchEdi2 -> EDI [Warning]: $BENCH_ERR"
+pass "Missing NNEDI3 weights: main NNEDI3 -> [Error] only; T2 --edi EDI -> MatchEdi2 EDI fallback [Warning], rc=0"
+
+# SM0 zero-cost ring (no SourceMatch sub-rings) and SM1/2/3 sub-ring sizes (Slower: L1=TR1=2, MatchTR2=1)
+for spec in "0:ring=11 src=8 sm=0/0/0" "1:sm=6/0/0" "2:sm=6/4/0" "3:sm=6/4/4"; do
+    sm="${spec%%:*}"; want="${spec#*:}"
+    run_bench --preset Slower --source-match "$sm"
+    [[ "$BENCH_RC" -eq 0 ]] || fail "Ring SM$sm: benchmark failed (rc=$BENCH_RC)"
+    ring="$(grep -m1 '^\[Ring\]' <<<"$BENCH_ERR" || true)"
+    grep -qF -- "$want" <<<"$ring" || fail "Ring SM$sm: expected '$want' in: ${ring:-<no [Ring] line>}"
+done
+pass "[Ring] Slower: SM0 ring=11 src=8 sm=0/0/0 (zero cost), SM1 6/0/0, SM2 6/4/0, SM3 6/4/4"
+
+# B1 (TR1=0) and H5 + SM3 (explicit --tr2 0) edge configurations run cleanly
+for args in "--preset Slower --source-match 1 --tr1 0" "--preset Slower --source-match 3 --tr2 0"; do
+    run_bench $args
+    [[ "$BENCH_RC" -eq 0 ]] || fail "SourceMatch edge config failed: $args :: $(tail -n 3 <<<"$BENCH_ERR")"
+done
+pass "SourceMatch B1 (SM1 --tr1 0) and H5+SM3 (--tr2 0) run cleanly"
+
 # 4. D-4: TR0 frame-level scene-change detection (28/255) on a synthetic hard cut.
 # Static progressive content (8 dark + 8 bright frames, flagged TFF) -> the ideal output is the
 # source frame doubled. Without TR0 SCD the binomial-smoothed search clip blends the bright scene
@@ -122,13 +174,32 @@ if [[ -f "$IN" && -f "$GT" ]] && command -v ffmpeg >/dev/null && command -v ffpr
         local avg
         avg="$(ffmpeg -i "$out" -i "$GT" -lavfi psnr -f null - 2>&1 | grep -oE 'average:[0-9.]+' | tail -1 | cut -d: -f2)"
         awk -v a="$avg" -v m="$min_psnr" 'BEGIN{ exit !(a + 0 >= m + 0) }' || fail "$label: PSNR $avg < $min_psnr"
+        LAST_PSNR="$avg"
         pass "$label (300 frames, PSNR avg=${avg} dB >= ${min_psnr} dB)"
     }
+    # md5 of the decoded video stream (PSNR / md5 checks use .mkv: .y4m fps metadata breaks psnr pairing)
+    video_md5() { ffmpeg -v error -i "$1" -map 0:v -f md5 - ; }
 
     check_psnr "Slower default" 38.0 --preset Slower
+    SM0_PSNR="$LAST_PSNR"
     check_psnr "BWDIF+NNEDI3 + SourceMatch2 + Lossless1" 39.3 --preset Slower --edi BWDIF+NNEDI3 --source-match 2 --lossless 1
     check_psnr "DenoiseMC (NoiseProcess=1, Slow)" 37.0 --preset Fast --ez-denoise 2.0 --noise-preset Slow
     check_psnr "ME Fusion Low Median" 38.5 --preset Fast --me-fusion low --fusion-mode median
+
+    # Phase 3: full SourceMatch 1/2/3 (Slower). Each level must beat SM0 and produce a distinct output;
+    # SM2 >= SM1 is deliberately not required in general (Medium uses MatchEdi2=Bob, 3C note (a))
+    declare -A SM_MD5=()
+    for spec in "1:38.7" "2:39.0" "3:39.0"; do
+        sm="${spec%%:*}"
+        check_psnr "Slower SourceMatch=$sm" "${spec#*:}" --preset Slower --source-match "$sm"
+        ge "$LAST_PSNR" "$SM0_PSNR" && [[ "$LAST_PSNR" != "$SM0_PSNR" ]] \
+            || fail "Slower SourceMatch=$sm: PSNR $LAST_PSNR not above SM0 $SM0_PSNR"
+        SM_MD5[$sm]="$(video_md5 "$TMPDIR/out.mkv")"
+    done
+    [[ "${SM_MD5[1]}" != "${SM_MD5[2]}" && "${SM_MD5[2]}" != "${SM_MD5[3]}" && "${SM_MD5[1]}" != "${SM_MD5[3]}" ]] \
+        || fail "Slower SourceMatch 1/2/3 outputs not pairwise distinct: ${SM_MD5[*]}"
+    pass "Slower SourceMatch 1/2/3: all above SM0 (${SM0_PSNR} dB), outputs pairwise distinct"
+    check_psnr "Medium SourceMatch=2 (MatchEdi2=Bob)" 38.3 --preset Medium --source-match 2
 
     # Short clean clip (first 16 interlaced frames) shared by the H1 / H3 / D-1 checks
     CLIP="$TMPDIR/clip16.y4m"; NOISY="$TMPDIR/noisy16.y4m"; OUT_C="$TMPDIR/clip_out.y4m"
@@ -162,6 +233,14 @@ if [[ -f "$IN" && -f "$GT" ]] && command -v ffmpeg >/dev/null && command -v ffpr
     ge "$sm" "$(awk -v r="$raw" 'BEGIN{ print r + 0.8 }')" \
         || fail "H1 SourceMatch=1: source lines ${sm} dB not >= raw noisy ${raw} dB + 0.8"
     pass "H1 EZDenoise 3 + SourceMatch=1: source lines ${sm} dB vs raw noisy ${raw} dB (>= +0.8 dB)"
+    for lvl in 2 3; do
+        "$BIN" -i "$NOISY" -o "$OUT_C" --preset Slower --ez-denoise 3 --source-match "$lvl" >/dev/null 2>&1 \
+            || fail "H1 SourceMatch=$lvl: run failed"
+        sm="$(field_psnr "$OUT_C")"
+        ge "$sm" "$(awk -v r="$raw" 'BEGIN{ print r + 0.8 }')" \
+            || fail "H1 SourceMatch=$lvl: source lines ${sm} dB not >= raw noisy ${raw} dB + 0.8"
+        pass "H1 EZDenoise 3 + SourceMatch=$lvl: source lines ${sm} dB vs raw noisy ${raw} dB (>= +0.8 dB)"
+    done
 
     # H3 / D-1: RepYadif (Yadif + luma-only Repair mode 2) vs plain Yadif
     plane_md5() { ffmpeg -v error -i "$1" -vf "extractplanes=$2" -f md5 - ; }
@@ -179,6 +258,27 @@ if [[ -f "$IN" && -f "$GT" ]] && command -v ffmpeg >/dev/null && command -v ffpr
             || fail "D-1: UltraFast RepYadif changed chroma plane $pl (Repair must be luma-only)"
     done
     pass "D-1 UltraFast: RepYadif vs Yadif luma differs, U/V bit-identical (luma-only Repair)"
+
+    # Phase 3 short clips: 1 / 3 interlaced frames x SM {1,2,3} x MatchTR2 {0,1,2} x FPSDiv {1,2},
+    # plus B1 (SM1 --tr1 0) and H5+SM3 (--tr2 0): exact frame count, no crash, no SmRing / [Error]
+    for n in 1 3; do
+        SHORT="$TMPDIR/short$n.y4m"
+        ffmpeg -v error -y -i "$IN" -frames:v "$n" -f yuv4mpegpipe "$SHORT"
+        cases=()
+        for lvl in 1 2 3; do for t in 0 1 2; do for fd in 1 2; do
+            cases+=("$fd|--source-match $lvl --match-tr2 $t --fps-divisor $fd")
+        done; done; done
+        cases+=("1|--source-match 1 --tr1 0" "1|--source-match 3 --tr2 0")
+        for c in "${cases[@]}"; do
+            fd="${c%%|*}"; args="${c#*|}"
+            err="$("$BIN" -i "$SHORT" -o "$TMPDIR/short_out.y4m" --preset Slower $args 2>&1 >/dev/null)" \
+                || fail "Short clip ($n fr) $args: run failed :: $(tail -n 3 <<<"$err")"
+            ! grep -qE 'SmRing|^\[Error\]' <<<"$err" || fail "Short clip ($n fr) $args: $err"
+            got="$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$TMPDIR/short_out.y4m")"
+            [[ "$got" == "$(( 2 * n / fd ))" ]] || fail "Short clip ($n fr) $args: expected $(( 2 * n / fd )) frames, got $got"
+        done
+    done
+    pass "Short clips (1/3 frames) x SM 1-3 x MatchTR2 0-2 x FPSDiv 1/2 + B1 + H5/SM3: exact frame counts, no errors"
 
     # Verify color_range, SAR, and progressive field_order metadata preserved
     OUT_META="$TMPDIR/meta.mkv"

@@ -218,6 +218,15 @@ struct QTGMCParams {
     // SourceMatch, Lossless & Border padding
     int source_match  = 0;    // 0..3 (1=basic, 2=refined, 3=twice refined)
     float match_enhance = 0.5f;
+
+    // SourceMatch user inputs (QTGMC.avsi:263-291, 349-391 / qtgmc.py:397-413, 471-512)
+    int match_preset  = -1;   // Preset index 0..9 (Placebo..UltraFast) for the basic match; -1 = auto
+    int match_preset2 = -1;   // Preset index 0..9 for the refined match (SM >= 2); -1 = auto
+    EdiMode match_edi  = EdiMode::NNEDI3;  // --match-edi: main-path EDI when SM > 0 (see resolve())
+    bool match_edi_override  = false;
+    EdiMode match_edi2 = EdiMode::NNEDI3;  // --match-edi2: refined-match EDI (SM >= 2)
+    bool match_edi2_override = false;
+    int match_tr2 = -1;       // Refined-match MDegrain radius 0..2; -1 = auto (1)
     int lossless      = 0;    // 0=off, 1=true lossless, 2=pre-sharpen lossless
     bool border       = false; // Pad 4 rows top & bottom during processing (QTGMC Border=True)
 
@@ -228,6 +237,57 @@ struct QTGMCParams {
     // Derived values computed by resolve()
     float sharp_adj = 0.0f;
     int   max_tr    = 1;
+
+    // SourceMatch values resolved by resolve() (SM > 0 only; Phase 3B/3C pipeline inputs).
+    // With SM > 0 the main path (edi_mode / nn_size / n_neurons / edi_qual) is swapped to the
+    // MatchPreset tables and the user's/preset's values move to the basic match (match1):
+    //   match_edi + match_nn_size / match_n_neurons / match_edi_qual   -> match1Edi
+    //   match_edi2 + match_nn_size2 / match_n_neurons2 / match_edi_qual2 -> match2Edi (SM >= 2)
+    int  resolved_match_preset1 = -1;
+    int  resolved_match_preset2 = -1;
+    int  match_nn_size    = 1;
+    int  match_n_neurons  = 1;
+    int  match_edi_qual   = 1;
+    int  match_nn_size2   = 1;
+    int  match_n_neurons2 = 0;
+    int  match_edi_qual2  = 1;
+    bool match_edi2_is_default = false;       // MatchEdi2=NNEDI3 came from the preset table, not the user
+    bool match_edi2_nnedi3_fallback = false;  // default NNEDI3 MatchEdi2 fell back to EDI (no weights)
+
+    // resolve() idempotency: raw user values of every field resolve() swaps in place, captured on
+    // the first call and restored at the start of each later call (main.cpp and the pipeline
+    // constructor both call resolve(); re-swapping already swapped values would undo the swap).
+    bool    sm_resolved_          = false;
+    EdiMode sm_raw_edi_mode_      = EdiMode::EDI;
+    int     sm_raw_nn_size_       = -1;
+    int     sm_raw_n_neurons_     = -1;
+    int     sm_raw_edi_qual_      = 1;
+    EdiMode sm_raw_match_edi_     = EdiMode::NNEDI3;
+    EdiMode sm_raw_match_edi2_    = EdiMode::NNEDI3;
+    int     sm_raw_match_tr2_     = -1;
+
+    // QTGMC errorAdjust for MatchTR1 / MatchTR2 (MatchEnhance-independent S = 0.5):
+    // Select(tr, 1.0, 2 / (1 + S), 8 / (3 + 5 S)) = 1.0, 1.3333, 1.4545
+    static constexpr float sm_error_adjust(int tr) {
+        return tr <= 0 ? 1.0f : (tr == 1 ? 2.0f / 1.5f : 8.0f / 5.5f);
+    }
+
+    static constexpr bool edi_uses_nnedi3(EdiMode m) {
+        return m == EdiMode::NNEDI3 || m == EdiMode::BwdifNnedi3;
+    }
+    // Any active interpolation (main, match1 with SM >= 1, match2 with SM >= 2) runs NNEDI3
+    bool needs_nnedi3_weights() const {
+        return edi_uses_nnedi3(edi_mode) ||
+               (source_match >= 1 && edi_uses_nnedi3(match_edi)) ||
+               (source_match >= 2 && edi_uses_nnedi3(match_edi2));
+    }
+    // As needs_nnedi3_weights(), but a preset-default MatchEdi2=NNEDI3 is not a hard requirement
+    // (it falls back to EDI with a warning when nnedi3_weights.bin is missing)
+    bool nnedi3_strictly_required() const {
+        return edi_uses_nnedi3(edi_mode) ||
+               (source_match >= 1 && edi_uses_nnedi3(match_edi)) ||
+               (source_match >= 2 && edi_uses_nnedi3(match_edi2) && !match_edi2_is_default);
+    }
 
     int fusion_branch_count() const {
         switch (me_fusion) {
@@ -254,6 +314,11 @@ struct QTGMCParams {
 
     void resolve();
     std::string summary() const;
+
+private:
+    void resolve_source_match(int preset_idx);
+
+public:
 };
 
 Preset parse_preset(const std::string& name);

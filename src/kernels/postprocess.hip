@@ -277,7 +277,7 @@ __global__ void source_match_update_kernel(const float* __restrict__ orig,  int 
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
-    if ((y & 1) == parity) {
+    if ((y & 1) == parity && err_adj > 0.0f) {
         float p0 = orig[y * so + x];
         float p1 = deint[y * sd_in + x];
         float p0_new = p0 + (p0 - p1) * err_adj;
@@ -303,47 +303,33 @@ __global__ void source_match_enhance_kernel(const float* __restrict__ src, int s
     dst[y * sd + x] = fminf(fmaxf(c + (c - blur) * enhance, 0.0f), 255.0f);
 }
 
-// Single-pass authentic SourceMatch=2/3 residual difference interpolation + anti-combing merge
-__global__ void source_match_refine_kernel(const float* __restrict__ orig, int so,
-                                           const float* __restrict__ base, int sb,
-                                           float* __restrict__ dst,        int sd,
-                                           int w, int h, int parity, float weight) {
+// +128-centered difference helpers (QTGMC 8-bit mt_makediff / mt_adddiff) and the full-frame
+// SourceMatch extrapolation (match3Update). Plain per-pixel ops over the whole plane.
+__global__ void make_diff_centered_kernel(const float* __restrict__ a, int sa,
+                                          const float* __restrict__ b, int sb,
+                                          float* __restrict__ dst, int sd, int w, int h) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
+    dst[y * sd + x] = fminf(fmaxf(a[y * sa + x] - b[y * sb + x] + 128.0f, 0.0f), 255.0f);
+}
 
-    float b = base[y * sb + x];
-    if ((y & 1) == parity) {
-        float d = orig[y * so + x] - b;
-        dst[y * sd + x] = fminf(fmaxf(b + weight * d, 0.0f), 255.0f);
-        return;
-    }
+__global__ void add_diff_centered_kernel(const float* __restrict__ a, int sa,
+                                         const float* __restrict__ d, int sdd,
+                                         float* __restrict__ dst, int sd, int w, int h) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    dst[y * sd + x] = fminf(fmaxf(a[y * sa + x] + d[y * sdd + x] - 128.0f, 0.0f), 255.0f);
+}
 
-    auto clamp_fy = [&](int yy) {
-        if (h <= 1) return 0;
-        int max_y = ((h - 1 - parity) >= 0) ? (parity + ((h - 1 - parity) & ~1)) : parity;
-        if (yy < parity) return parity;
-        if (yy > max_y)  return max_y;
-        return yy;
-    };
-
-    int ym3 = clamp_fy(y - 3);
-    int ym1 = clamp_fy(y - 1);
-    int yp1 = clamp_fy(y + 1);
-    int yp3 = clamp_fy(y + 3);
-
-    float d_m3 = orig[ym3 * so + x] - base[ym3 * sb + x];
-    float d_m1 = orig[ym1 * so + x] - base[ym1 * sb + x];
-    float d_p1 = orig[yp1 * so + x] - base[yp1 * sb + x];
-    float d_p3 = orig[yp3 * so + x] - base[yp3 * sb + x];
-
-    // Signed Catmull-Rom residual interpolation strictly bounded to [d_m1, d_p1] (zero combing!)
-    float d_interp = (-d_m3 + 9.0f * (d_m1 + d_p1) - d_p3) * 0.0625f;
-    float d_lo = fminf(d_m1, d_p1);
-    float d_hi = fmaxf(d_m1, d_p1);
-    d_interp = fminf(fmaxf(d_interp, d_lo), d_hi);
-
-    dst[y * sd + x] = fminf(fmaxf(b + weight * d_interp, 0.0f), 255.0f);
+__global__ void sm_extrapolate_kernel(const float* __restrict__ xs, int sx,
+                                      const float* __restrict__ ys, int sy,
+                                      float* __restrict__ dst, int sd, int w, int h, float adj) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    dst[y * sd + x] = fminf(fmaxf(xs[y * sx + x] * (adj + 1.0f) - ys[y * sy + x] * adj, 0.0f), 255.0f);
 }
 
 // ============================================================================
@@ -601,6 +587,33 @@ void launch_source_match_update(const GpuPlane& src_orig, const GpuPlane& deint,
                        dst_updated.width, dst_updated.height, parity, error_adjust);
 }
 
+void launch_make_diff_centered(const GpuPlane& a, const GpuPlane& b,
+                               GpuPlane& dst, hipStream_t stream) {
+    dim3 block(32, 8);
+    dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
+    hipLaunchKernelGGL(make_diff_centered_kernel, grid, block, 0, stream,
+                       a.ptr, a.stride, b.ptr, b.stride,
+                       dst.ptr, dst.stride, dst.width, dst.height);
+}
+
+void launch_add_diff_centered(const GpuPlane& a, const GpuPlane& d,
+                              GpuPlane& dst, hipStream_t stream) {
+    dim3 block(32, 8);
+    dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
+    hipLaunchKernelGGL(add_diff_centered_kernel, grid, block, 0, stream,
+                       a.ptr, a.stride, d.ptr, d.stride,
+                       dst.ptr, dst.stride, dst.width, dst.height);
+}
+
+void launch_sm_extrapolate(const GpuPlane& x, const GpuPlane& y, float adj,
+                           GpuPlane& dst, hipStream_t stream) {
+    dim3 block(32, 8);
+    dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
+    hipLaunchKernelGGL(sm_extrapolate_kernel, grid, block, 0, stream,
+                       x.ptr, x.stride, y.ptr, y.stride,
+                       dst.ptr, dst.stride, dst.width, dst.height, adj);
+}
+
 void launch_source_match_enhance(const GpuPlane& match1, GpuPlane& dst,
                                  float match_enhance, hipStream_t stream) {
     dim3 block(32, 8);
@@ -608,16 +621,6 @@ void launch_source_match_enhance(const GpuPlane& match1, GpuPlane& dst,
     hipLaunchKernelGGL(source_match_enhance_kernel, grid, block, 0, stream,
                        match1.ptr, match1.stride, dst.ptr, dst.stride,
                        dst.width, dst.height, match_enhance);
-}
-
-void launch_source_match_refine(const GpuPlane& src_orig, const GpuPlane& base,
-                                GpuPlane& dst, int parity, float weight,
-                                hipStream_t stream) {
-    dim3 block(32, 8);
-    dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
-    hipLaunchKernelGGL(source_match_refine_kernel, grid, block, 0, stream,
-                       src_orig.ptr, src_orig.stride, base.ptr, base.stride,
-                       dst.ptr, dst.stride, dst.width, dst.height, parity, weight);
 }
 
 void launch_svthin(const GpuPlane& lossed1, const GpuPlane& resharp,

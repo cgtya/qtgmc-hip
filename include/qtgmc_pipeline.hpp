@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstdint>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -89,6 +90,57 @@ private:
         bool stage_c_done   = false;
     };
 
+    // Small per-field sub-ring for SourceMatch intermediates (match1Edi, ...), indexed by field
+    // modulo its own size. Size 0 (SourceMatch off / inactive stage) allocates nothing.
+    // T1: every slot remembers the field it holds; read_slot() verifies the tag against the
+    // *clamped* field index it is asked for, so producer/consumer aliasing can never pass silently.
+    struct SmRing {
+        std::vector<GpuFrame> frames;
+        std::vector<int64_t>  tags;
+        int size = 0;
+
+        void alloc(int n, const VideoFormat& fmt) {
+            destroy();
+            if (n <= 0) return;
+            frames.resize(static_cast<size_t>(n));
+            tags.assign(static_cast<size_t>(n), -1);
+            size = n;
+            for (auto& f : frames) f.alloc(fmt);
+        }
+
+        void destroy() noexcept {
+            for (auto& f : frames) f.free();
+            frames.clear();
+            tags.clear();
+            size = 0;
+        }
+
+        GpuFrame& write_slot(int64_t field_idx) {
+            if (size <= 0 || field_idx < 0) {
+                throw std::logic_error("SmRing::write_slot: invalid field " + std::to_string(field_idx));
+            }
+            const size_t i = static_cast<size_t>(field_idx % size);
+            tags[i] = field_idx;
+            return frames[i];
+        }
+
+        // clamped_field_idx must already be clamp_field_idx(idx, total_fields)
+        const GpuFrame& read_slot(int64_t clamped_field_idx) const {
+            const bool ok = size > 0 && clamped_field_idx >= 0 &&
+                            tags[static_cast<size_t>(clamped_field_idx % size)] == clamped_field_idx;
+            assert(ok && "SmRing::read_slot: tag mismatch (sub-ring aliasing)");
+            if (!ok) {
+                throw std::logic_error("SmRing::read_slot: field " + std::to_string(clamped_field_idx) +
+                                       " is not resident (tag " +
+                                       (size > 0 && clamped_field_idx >= 0
+                                            ? std::to_string(tags[static_cast<size_t>(clamped_field_idx % size)])
+                                            : std::string("n/a")) +
+                                       ", size " + std::to_string(size) + ")");
+            }
+            return frames[static_cast<size_t>(clamped_field_idx % size)];
+        }
+    };
+
     int slot_of(int64_t idx) const {
         int64_t m = idx % ring_size_;
         return static_cast<int>(m < 0 ? m + ring_size_ : m);
@@ -152,16 +204,73 @@ private:
 
     void run_primary_me(int64_t field_idx, int64_t total_fields);
 
-    // Helper: run TR1 + Rep1 + SourceMatch + Lossless=2 + Resharpen + BackBlend + SL1/2
-    // for a given MV set into dst_pre_tr2
-    void run_stage_c_branch_post(int64_t field_idx, int64_t total_fields,
-                                 const MotionField* b_vecs, const MotionField* f_vecs,
-                                 bool write_slot_minmax, GpuFrame& dst_pre_tr2);
+    // SourceMatch stage S1 (SM >= 1): match1 = MDegrain(match1Edi, match1Edi(n +- r)).
+    //   SM1: post chain -> GrainRestore -> slot.pre_tr2
+    //   SM >= 2: match1Shp -> slot.pre_tr2 (T5 alias), match2Diff (+128) -> MatchEdi2 ->
+    //            sm_m2_[n]  (MatchTR2 == 0: AddDiff(match1Shp, match2Edi) -> post chain here)
+    void run_stage_sm1(int64_t field_idx, int64_t max_valid_field);
+    // SourceMatch stage S2 (SM >= 2, MatchTR2 > 0): match2 = MDegrain(match2Edi(n +- r)).
+    //   SM2: AddDiff(match1Shp, match2) -> post chain -> GrainRestore -> slot.pre_tr2
+    //   SM3: match3Update = extrapolate(match2Edi, match2) -> sm_m3_[n]
+    void run_stage_sm2(int64_t field_idx, int64_t max_valid_field);
+    // SourceMatch stage S3 (SM == 3, MatchTR2 > 0): match3 = MDegrain(match3Update(n +- r)),
+    //   AddDiff(match1Shp, match3) -> post chain -> GrainRestore -> slot.pre_tr2
+    void run_stage_sm3(int64_t field_idx, int64_t max_valid_field);
+    // match_n = MDegrain(sub-ring[n], sub-ring[n +- r]) with the slot MVs, radius tr -> dst
+    void run_sm_mdegrain(int64_t field_idx, int64_t total_fields, const SmRing& ring, int tr,
+                         GpuFrame& dst);
+    // AddDiff(slot.pre_tr2 = match1Shp, diff) -> scratch_b_ -> post chain -> pre_tr2 -> GrainRestore (T5)
+    void finish_sm_stage(int64_t field_idx, const GpuFrame& diff);
+
+    // Stage C core for a given MV set: tMin/tMax + TR1 MDegrain + Rep1 -> repair1_out
+    // (tMin/tMax go to the slot when write_slot_minmax, else to the fusion scratch pair)
+    void run_c_tr1_core(int64_t field_idx, int64_t total_fields,
+                        const MotionField* b_vecs, const MotionField* f_vecs,
+                        bool write_slot_minmax, GpuFrame& repair1_out);
+
+    // Stage C post chain: Lossless=2 + Resharpen + SVThin + BackBlend1 + SL1 + BackBlend2
+    // on match_in (repair1 or the SourceMatch result) -> dst_pre_tr2.
+    // slot_minmax selects the tMin/tMax pair written by run_c_tr1_core.
+    void run_c_post_chain(int64_t field_idx, const GpuFrame& match_in, GpuFrame& dst_pre_tr2,
+                          bool slot_minmax = true);
+
+    // SourceMatch C_TR1 tail: match1Update (skipped when TR1 == 0, B1) + MatchEdi -> sm_m1_[n]
+    // (repair1 is read from scratch_b_)
+    void run_c_sm1_match_edi(int64_t field_idx);
+
+    // SourceMatch spatial interpolation of a whole frame (all planes) for a given EdiMode (D2=(a)):
+    // NNEDI3 / BWDIF+NNEDI3 -> NNEDI3 (EDI when no weights), Bob -> Catmull-Rom Bob, every other
+    // mode (EDI and the 4-field BWDIF / BWDIF+EDI / Yadif / RepYadif) -> spatial EDI
+    void run_sm_interpolate(EdiMode mode, const Nnedi3GpuWeights* weights,
+                            const GpuFrame& src, GpuFrame& dst, int parity, hipStream_t stream);
+
+    // GrainRestore on slot.pre_tr2 (noise_process > 0 && grain_restore > 0)
+    void apply_grain_restore(FieldSlot& slot);
+
+    // Loads (or shares an already loaded) NNEDI3 weight set for (nsize, nns, qual)
+    const Nnedi3GpuWeights* acquire_nnedi3(int nsize, int nns, int qual);
+
+    // SourceMatch stage lookaheads: L1 = MatchTR1 (= TR1), L2 = MatchTR2 (SM >= 2),
+    // L3 = MatchTR2 (SM == 3); 0 when the stage is inactive
+    int sm_lookahead1() const { return (params_.source_match >= 1) ? params_.tr1 : 0; }
+    int sm_lookahead2() const { return (params_.source_match >= 2) ? params_.match_tr2 : 0; }
+    int sm_lookahead3() const { return (params_.source_match == 3) ? params_.match_tr2 : 0; }
+
+    // Last Stage C sub-stage cursor that feeds Stage D
+    // (SM0: C, SM1 or MatchTR2 == 0: S1, SM2: S2, SM3: S3)
+    int64_t c_final_cursor() const {
+        if (params_.source_match == 0) return next_stage_c_;
+        if (params_.source_match == 1 || params_.match_tr2 == 0) return next_sm1_;
+        return (params_.source_match == 2) ? next_sm2_ : next_sm3_;
+    }
 
     // Helper: run GPU denoising for current field (non-MC in Stage B, MC in Stage C)
     void run_field_denoise(int64_t field_idx, int64_t total_fields, bool use_mc);
 
     void advance_pipeline(int64_t max_valid_field, bool flushing, const OutputCallback* on_output);
+    // SourceMatch > 0 scheduler: B -> (C1) -> C_TR1 -> S1 -> (S2) -> (S3) -> D with sub-ring
+    // backpressure and a lockstep (one step per stage per round) flush
+    void advance_pipeline_sm(int64_t max_valid_field, bool flushing, const OutputCallback* on_output);
 
     VideoFormat fmt_;       // External I/O format (original width x height)
     VideoFormat proc_fmt_;  // Internal processing format (height + 8 when params_.border is true)
@@ -198,8 +307,22 @@ private:
     // DitherLumaRebuild level handling: true unless the source is flagged full (PC) range
     bool                 tv_range_  = true;
     MotionField          coarse_mv_tmp_; // Used when RefineMotion (MRecalculate) is active
-    Nnedi3GpuWeights nnedi3_weights_;
-    Nnedi3Workspace  nnedi3_ws_;
+    // Up to 3 distinct NNEDI3 weight sets (main EDI, MatchEdi, MatchEdi2); identical
+    // (nsize, nns, qual) configurations share one set. One workspace serves all of them.
+    static constexpr int MAX_NNEDI3_SETS = 3;
+    Nnedi3GpuWeights        nnedi3_pool_[MAX_NNEDI3_SETS];
+    int                     nnedi3_pool_count_ = 0;
+    const Nnedi3GpuWeights* nnedi3_main_   = nullptr;
+    const Nnedi3GpuWeights* nnedi3_match1_ = nullptr;
+    const Nnedi3GpuWeights* nnedi3_match2_ = nullptr;
+    Nnedi3Workspace         nnedi3_ws_;
+
+    // SourceMatch sub-rings (size 0 = no VRAM): m1 = match1Edi (L1 + L1 + 2 when SM >= 1),
+    // m2 = match2Edi (L2 + L2 + 2 when SM >= 2 && MatchTR2 > 0),
+    // m3 = match3Update (L3 + L3 + 2 when SM == 3 && MatchTR2 > 0)
+    SmRing sm_m1_;
+    SmRing sm_m2_;
+    SmRing sm_m3_;
 
     // Optional Noise Processing scratch buffers (allocated only when noise_process > 0)
     GpuFrame dn_out_;
@@ -228,6 +351,9 @@ private:
     int64_t next_stage_b_    = 0;
     int64_t next_stage_c1_   = 0;
     int64_t next_stage_c_    = 0;
+    int64_t next_sm1_        = 0;   // SourceMatch S1 (SM >= 1)
+    int64_t next_sm2_        = 0;   // SourceMatch S2 (SM >= 2 && MatchTR2 > 0)
+    int64_t next_sm3_        = 0;   // SourceMatch S3 (SM == 3 && MatchTR2 > 0)
     int64_t next_stage_d_    = 0;
 };
 

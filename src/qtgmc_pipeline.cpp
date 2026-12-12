@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 
 namespace qtgmc {
 
@@ -96,25 +97,58 @@ std::vector<MeBranchSpec> get_fusion_branches(MeFusionPreset preset) {
 QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, bool enable_profiling)
     : fmt_(fmt), proc_fmt_(fmt), params_(params), profiling_(enable_profiling) {
     try {
+    // Discover the weights before resolve(): a preset-default MatchEdi2=NNEDI3 only falls back to
+    // EDI when no nnedi3_weights.bin can be found at all
+    if (params_.nnedi3_weights_path.empty()) {
+        params_.nnedi3_weights_path = find_default_nnedi3_weights();
+    }
     params_.resolve();
+    // D3=(c): resolve() rejects ME Fusion + SourceMatch; the stage C fusion path relies on it
+    if (params_.source_match > 0 && params_.me_fusion != MeFusionPreset::Off) {
+        throw std::logic_error("QtgmcPipeline: ME Fusion cannot be combined with SourceMatch");
+    }
     fusion_branches_ = params_.fusion_branch_count();
     border_pad_y_    = params_.border ? 4 : 0;
     proc_fmt_.height = fmt_.height + 2 * border_pad_y_;
 
-    const bool uses_nnedi3 = (params_.edi_mode == EdiMode::NNEDI3 ||
-                              params_.edi_mode == EdiMode::BwdifNnedi3);
-    if (uses_nnedi3) {
-        if (params_.nnedi3_weights_path.empty()) {
-            params_.nnedi3_weights_path = find_default_nnedi3_weights();
-        }
-        if (params_.nnedi3_weights_path.empty()) {
+    // T2: a preset-default MatchEdi2=NNEDI3 (the only non-strict NNEDI3 user) must not break a
+    // command without usable weights: fall back to EDI with a warning. The main EDI and an
+    // explicit NNEDI3 MatchEdi / MatchEdi2 still require the weights.
+    auto fall_back_match_edi2 = [&](const std::string& why) {
+        std::cerr << "[Warning] " << why << ": SourceMatch MatchEdi2 falls back from NNEDI3 to EDI "
+                     "(pass --nnedi3-weights <path> or --match-edi2 <mode>)\n";
+        params_.match_edi2                 = EdiMode::EDI;
+        params_.match_edi2_nnedi3_fallback = true;
+    };
+    if (params_.needs_nnedi3_weights() && params_.nnedi3_weights_path.empty()) {
+        if (params_.nnedi3_strictly_required()) {
             throw std::invalid_argument(
                 "EdiMode=NNEDI3/BWDIF+NNEDI3 requires nnedi3_weights.bin (pass --nnedi3-weights <path> "
                 "or place nnedi3_weights.bin next to qtgmc-hip; or use --edi EDI / --edi BWDIF+EDI)");
         }
-        nnedi3_weights_.load(params_.nnedi3_weights_path,
-                             params_.nn_size, params_.n_neurons, params_.edi_qual,
-                             params_.nn_etype, params_.nn_pscrn);
+        fall_back_match_edi2("nnedi3_weights.bin not found");
+    }
+    if (QTGMCParams::edi_uses_nnedi3(params_.edi_mode)) {
+        nnedi3_main_ = acquire_nnedi3(params_.nn_size, params_.n_neurons, params_.edi_qual);
+    }
+    if (params_.source_match >= 1 && QTGMCParams::edi_uses_nnedi3(params_.match_edi)) {
+        nnedi3_match1_ = acquire_nnedi3(params_.match_nn_size, params_.match_n_neurons,
+                                        params_.match_edi_qual);
+    }
+    if (params_.source_match >= 2 && QTGMCParams::edi_uses_nnedi3(params_.match_edi2)) {
+        if (params_.nnedi3_strictly_required()) {
+            nnedi3_match2_ = acquire_nnedi3(params_.match_nn_size2, params_.match_n_neurons2,
+                                            params_.match_edi_qual2);
+        } else {
+            try {
+                nnedi3_match2_ = acquire_nnedi3(params_.match_nn_size2, params_.match_n_neurons2,
+                                                params_.match_edi_qual2);
+            } catch (const std::exception& e) {
+                fall_back_match_edi2(std::string("cannot load NNEDI3 weights (") + e.what() + ")");
+            }
+        }
+    }
+    if (nnedi3_pool_count_ > 0) {
         nnedi3_ws_.alloc(proc_fmt_.width, proc_fmt_.height);
     }
 
@@ -199,7 +233,11 @@ QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, 
     // Tight, exact ring buffer capacity (cuts VRAM ~45-50% while preventing all slot aliasing)
     const int b_lookahead = stage_b_lookahead();
     const bool need_mc_clean = (params_.noise_process == 1 && params_.denoise_mc);
-    const int pipeline_depth = b_lookahead + (need_mc_clean ? 2 : 1) * params_.max_tr + params_.tr2;
+    // SourceMatch: S1 lags C_TR1 by L1 = MatchTR1 (= TR1), S2 lags S1 by L2 = MatchTR2 (SM >= 2)
+    // and S3 lags S2 by L3 = MatchTR2 (SM == 3) fields (SM0: +0, SM1: +L1 only)
+    const int sm_depth       = sm_lookahead1() + sm_lookahead2() + sm_lookahead3();
+    const int pipeline_depth = b_lookahead + (need_mc_clean ? 2 : 1) * params_.max_tr + params_.tr2 +
+                               sm_depth;
     const int back_ref       = std::max({params_.tr2, params_.max_tr, b_lookahead});
     ring_size_     = pipeline_depth + back_ref + 4;
     src_ring_size_ = (ring_size_ + 1) / 2 + 2;
@@ -236,10 +274,41 @@ QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, 
             s.f_vec[r].alloc(proc_fmt_.width, proc_fmt_.height, slot_bs, slot_ov);
         }
     }
+
+    // SourceMatch sub-rings: each holds the window [n - L, n + L] of its consumer plus the
+    // producer lead (L + L + 2). SM0 allocates nothing; m2 / m3 exist only for SM >= 2 / SM == 3
+    // with MatchTR2 > 0 (MatchTR2 == 0 takes the S1 shortcut without any sub-ring).
+    if (params_.source_match >= 1) {
+        const int L1 = sm_lookahead1();
+        sm_m1_.alloc(L1 + L1 + 2, proc_fmt_);
+    }
+    if (params_.source_match >= 2 && params_.match_tr2 > 0) {
+        const int L2 = sm_lookahead2();
+        sm_m2_.alloc(L2 + L2 + 2, proc_fmt_);
+    }
+    if (params_.source_match == 3 && params_.match_tr2 > 0) {
+        const int L3 = sm_lookahead3();
+        sm_m3_.alloc(L3 + L3 + 2, proc_fmt_);
+    }
     } catch (...) {
         destroy();
         throw;
     }
+}
+
+const Nnedi3GpuWeights* QtgmcPipeline::acquire_nnedi3(int nsize, int nns, int qual) {
+    const int q = (qual >= 2) ? 2 : 1;   // Nnedi3GpuWeights::load normalizes qual the same way
+    for (int i = 0; i < nnedi3_pool_count_; ++i) {
+        const Nnedi3GpuWeights& w = nnedi3_pool_[i];
+        if (w.loaded && w.nsize == nsize && w.nns == nns && w.qual == q) return &w;
+    }
+    if (nnedi3_pool_count_ >= MAX_NNEDI3_SETS) {
+        throw std::logic_error("QtgmcPipeline: more than 3 distinct NNEDI3 weight sets requested");
+    }
+    Nnedi3GpuWeights& w = nnedi3_pool_[nnedi3_pool_count_];
+    w.load(params_.nnedi3_weights_path, nsize, nns, qual, params_.nn_etype, params_.nn_pscrn);
+    ++nnedi3_pool_count_;
+    return &w;
 }
 
 int QtgmcPipeline::stage_b_lookahead() const {
@@ -302,7 +371,12 @@ void QtgmcPipeline::destroy() noexcept {
     scratch_c_.free();
     scratch_d_.free();
     scratch_e_.free();
-    nnedi3_weights_.free();
+    sm_m1_.destroy();
+    sm_m2_.destroy();
+    sm_m3_.destroy();
+    for (auto& w : nnedi3_pool_) w.free();
+    nnedi3_pool_count_ = 0;
+    nnedi3_main_ = nnedi3_match1_ = nnedi3_match2_ = nullptr;
     nnedi3_ws_.free();
 
     for (int i = 0; i < 2; ++i) {
@@ -388,6 +462,10 @@ void QtgmcPipeline::flush(const OutputCallback& on_output) {
 
 void QtgmcPipeline::advance_pipeline(int64_t max_valid_field, bool flushing,
                                      const OutputCallback* on_output) {
+    if (params_.source_match > 0) {
+        advance_pipeline_sm(max_valid_field, flushing, on_output);
+        return;
+    }
     const int b_lookahead = stage_b_lookahead();
     const bool need_mc_clean = (params_.noise_process == 1 && params_.denoise_mc);
 
@@ -434,6 +512,107 @@ void QtgmcPipeline::advance_pipeline(int64_t max_valid_field, bool flushing,
     }
 }
 
+// SourceMatch > 0 scheduler. Each stage of field n waits until its producer cursor has passed
+// min(n + lookahead, last_field) (last_field = the final field while flushing, unbounded otherwise):
+//   B(n):     next_field_in_ - 1 >= n + b_lookahead
+//   C1(n):    next_stage_b_  - 1 >= n + max_tr                      (NoiseProcess=1 + DenoiseMC)
+//   C_TR1(n): next_stage_c1_ / next_stage_b_ - 1 >= n + max_tr  &&  backpressure (T1)
+//   S1(n):    next_stage_c_  - 1 >= n + L1                          (L1 = MatchTR1 = TR1)
+//   S2(n):    next_sm1_      - 1 >= n + L2   (SM >= 2 && MatchTR2 > 0, L2 = MatchTR2)
+//   S3(n):    next_sm2_      - 1 >= n + L3   (SM == 3 && MatchTR2 > 0, L3 = MatchTR2)
+//   D(n):     c_final_cursor() - 1 >= n + tr2
+// T1 backpressure: a producer writing field n into a sub-ring of size L + L + 2 overwrites the
+// slot of field n - size, while its consumer still needs fields >= next_consumer - L, so the
+// producer may only run while n - next_consumer < size - L (= L + 2):
+//   C_TR1 -> sm_m1_ -> S1,  S1 -> sm_m2_ -> S2,  S2 -> sm_m3_ -> S3.
+// While flushing every stage advances at most one field per round (lockstep), so no producer
+// races ahead of its consumer through the end-of-stream clamps.
+void QtgmcPipeline::advance_pipeline_sm(int64_t max_valid_field, bool flushing,
+                                        const OutputCallback* on_output) {
+    const int  b_lookahead   = stage_b_lookahead();
+    const bool need_mc_clean = (params_.noise_process == 1 && params_.denoise_mc);
+    const int  L1            = sm_lookahead1();
+    const int  L2            = sm_lookahead2();
+    const int  L3            = sm_lookahead3();
+    const bool use_s2        = (params_.source_match >= 2 && params_.match_tr2 > 0);
+    const bool use_s3        = (params_.source_match == 3 && params_.match_tr2 > 0);
+    const int64_t m1_lead    = static_cast<int64_t>(sm_m1_.size) - L1;   // = L1 + 2
+    const int64_t m2_lead    = static_cast<int64_t>(sm_m2_.size) - L2;   // = L2 + 2 (S2 active)
+    const int64_t m3_lead    = static_cast<int64_t>(sm_m3_.size) - L3;   // = L3 + 2 (S3 active)
+    const int64_t last_field = flushing ? max_valid_field : std::numeric_limits<int64_t>::max();
+    const int64_t max_steps  = flushing ? 1 : std::numeric_limits<int64_t>::max();
+
+    // producer cursor (one past its last finished field) covers field n plus its lookahead
+    auto ready = [&](int64_t producer, int64_t n, int lookahead) {
+        return producer - 1 >= std::min(n + lookahead, last_field);
+    };
+
+    bool progress = true;
+    while (progress) {
+        progress = false;
+
+        for (int64_t k = 0; k < max_steps && next_stage_b_ < next_field_in_ &&
+                            ready(next_field_in_, next_stage_b_, b_lookahead); ++k) {
+            run_stage_b(next_stage_b_, max_valid_field);
+            next_stage_b_++;
+            progress = true;
+        }
+
+        if (need_mc_clean) {
+            for (int64_t k = 0; k < max_steps && next_stage_c1_ < next_stage_b_ &&
+                                ready(next_stage_b_, next_stage_c1_, params_.max_tr); ++k) {
+                run_stage_c1(next_stage_c1_, max_valid_field);
+                next_stage_c1_++;
+                progress = true;
+            }
+        }
+
+        const int64_t c_producer = need_mc_clean ? next_stage_c1_ : next_stage_b_;
+        for (int64_t k = 0; k < max_steps && next_stage_c_ < c_producer &&
+                            ready(c_producer, next_stage_c_, params_.max_tr) &&
+                            (next_stage_c_ - next_sm1_) < m1_lead; ++k) {
+            run_stage_c(next_stage_c_, max_valid_field);
+            next_stage_c_++;
+            progress = true;
+        }
+
+        for (int64_t k = 0; k < max_steps && next_sm1_ < next_stage_c_ &&
+                            ready(next_stage_c_, next_sm1_, L1) &&
+                            (!use_s2 || (next_sm1_ - next_sm2_) < m2_lead); ++k) {
+            run_stage_sm1(next_sm1_, max_valid_field);
+            next_sm1_++;
+            progress = true;
+        }
+
+        if (use_s2) {
+            for (int64_t k = 0; k < max_steps && next_sm2_ < next_sm1_ &&
+                                ready(next_sm1_, next_sm2_, L2) &&
+                                (!use_s3 || (next_sm2_ - next_sm3_) < m3_lead); ++k) {
+                run_stage_sm2(next_sm2_, max_valid_field);
+                next_sm2_++;
+                progress = true;
+            }
+        }
+
+        if (use_s3) {
+            for (int64_t k = 0; k < max_steps && next_sm3_ < next_sm2_ &&
+                                ready(next_sm2_, next_sm3_, L3); ++k) {
+                run_stage_sm3(next_sm3_, max_valid_field);
+                next_sm3_++;
+                progress = true;
+            }
+        }
+
+        const int64_t d_producer = c_final_cursor();
+        for (int64_t k = 0; k < max_steps && next_stage_d_ < d_producer &&
+                            ready(d_producer, next_stage_d_, params_.tr2); ++k) {
+            run_stage_d(next_stage_d_, max_valid_field, on_output);
+            next_stage_d_++;
+            progress = true;
+        }
+    }
+}
+
 // ============================================================================
 // Stage A: Store raw field + compute Bob + spatial EDI (when single-field)
 // ============================================================================
@@ -467,7 +646,7 @@ void QtgmcPipeline::run_stage_a(int64_t field_idx, int parity, const GpuFrame& u
                                             parity, max_angle, compute_stream_);
         } else if (params_.edi_mode == EdiMode::NNEDI3 || params_.edi_mode == EdiMode::BwdifNnedi3) {
             kernels::launch_nnedi3(src_interlaced.planes[p], slot.edi.planes[p],
-                                   parity, nnedi3_weights_, nnedi3_ws_, compute_stream_);
+                                   parity, *nnedi3_main_, nnedi3_ws_, compute_stream_);
         }
     }
 
@@ -728,25 +907,18 @@ void QtgmcPipeline::run_stage_b(int64_t field_idx, int64_t max_valid_field) {
 }
 
 // ============================================================================
-// Helper: Stage C Post-ME Processing (tMin/tMax + TR1 + Rep1 + SourceMatch
-//         + Lossless=2 + Resharpen + BackBlend + SL1/2) -> dst_pre_tr2
+// Helper: Stage C core (tMin/tMax + TR1 MDegrain + Rep1) -> repair1_out
 // ============================================================================
-void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fields,
-                                            const MotionField* b_vecs, const MotionField* f_vecs,
-                                            bool write_slot_minmax, GpuFrame& dst_pre_tr2) {
+void QtgmcPipeline::run_c_tr1_core(int64_t field_idx, int64_t total_fields,
+                                   const MotionField* b_vecs, const MotionField* f_vecs,
+                                   bool write_slot_minmax, GpuFrame& repair1_out) {
     FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
     const bool temporal_sl = (params_.slmode == 2 || params_.slmode == 4);
     GpuFrame& tmin_dst = write_slot_minmax ? slot.t_min : fusion_tmin_;
     GpuFrame& tmax_dst = write_slot_minmax ? slot.t_max : fusion_tmax_;
 
-    const GpuFrame& curr_edi = active_edi_for(slot);
-
-    // H1: with NoiseProcess=1 the whole pipeline works on the denoised clip, so SourceMatch and
-    // Lossless=2 must take their "source" lines from edi_clean (whose known-parity rows are the
-    // denoised source lines) instead of the raw noisy field, or they re-inject the noise.
-    // The SM/Lossless kernels only read known-parity rows of this reference.
     require_edi_clean(slot);
-    const GpuFrame& src_interlaced = (params_.noise_process == 1) ? curr_edi : src_frame_of(field_idx);
+    const GpuFrame& curr_edi = active_edi_for(slot);
 
     for (int p = 0; p < 3; ++p) {
         float csx = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_x()));
@@ -795,72 +967,46 @@ void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fie
             kernels::launch_copy_plane(curr_edi.planes[p], scratch_a_.planes[p], compute_stream_);
         }
 
-        // Rep1 -> scratch_b_
+        // Rep1 -> repair1_out
         if (params_.rep1 > 0 && (p == 0 || params_.rep_chroma)) {
             float dz = 255.0f / static_cast<float>(fmt_.max_val());
             kernels::launch_keep_only_bob_shimmer_fixes(scratch_a_.planes[p], curr_edi.planes[p],
-                                                        scratch_b_.planes[p],
+                                                        repair1_out.planes[p],
                                                         scratch_c_.planes[p], scratch_d_.planes[p],
                                                         params_.rep1, compute_stream_, dz);
         } else {
-            kernels::launch_copy_plane(scratch_a_.planes[p], scratch_b_.planes[p], compute_stream_);
+            kernels::launch_copy_plane(scratch_a_.planes[p], repair1_out.planes[p], compute_stream_);
         }
+    }
+}
 
-        // Optional SourceMatch (1=basic, 2=refined with MatchEnhance, 3=twice refined)
-        if (params_.source_match >= 1) {
-            constexpr float S = 0.5f;
-            float err_adj = (params_.tr1 == 0) ? 1.0f :
-                            (params_.tr1 == 1) ? (2.0f / (1.0f + S)) :
-                                                 (8.0f / (3.0f + 5.0f * S));
-            kernels::launch_source_match_update(src_interlaced.planes[p],
-                                                scratch_b_.planes[p],
-                                                scratch_c_.planes[p],
-                                                slot.parity, err_adj, compute_stream_);
-            if (params_.edi_mode == EdiMode::NNEDI3 || params_.edi_mode == EdiMode::BwdifNnedi3) {
-                kernels::launch_nnedi3(scratch_c_.planes[p], scratch_d_.planes[p],
-                                       slot.parity, nnedi3_weights_, nnedi3_ws_, compute_stream_);
-            } else {
-                kernels::launch_edi_directional(scratch_c_.planes[p], scratch_d_.planes[p],
-                                                slot.parity, (p == 0) ? 7 : 4, compute_stream_);
-            }
-            if (params_.tr1 > 0) {
-                kernels::launch_mdegrain(scratch_d_.planes[p],
-                                         b_refs, b_mvs, f_refs, f_mvs,
-                                         params_.tr1, params_.eff_th_sad1(), params_.th_scd2,
-                                         true, csx, csy, scratch_b_.planes[p], compute_stream_);
-            } else {
-                kernels::launch_copy_plane(scratch_d_.planes[p], scratch_b_.planes[p], compute_stream_);
-            }
-            if (params_.source_match >= 2) {
-                // Stage 2: MatchEnhance pre-sharpen + residual difference interpolation & merge
-                if (params_.match_enhance > 0.0f) {
-                    kernels::launch_source_match_enhance(scratch_b_.planes[p], scratch_c_.planes[p],
-                                                         params_.match_enhance, compute_stream_);
-                } else {
-                    kernels::launch_copy_plane(scratch_b_.planes[p], scratch_c_.planes[p], compute_stream_);
-                }
-                if (params_.source_match == 2) {
-                    kernels::launch_source_match_refine(src_interlaced.planes[p],
-                                                        scratch_c_.planes[p],
-                                                        scratch_b_.planes[p],
-                                                        slot.parity, 0.75f, compute_stream_);
-                } else {
-                    // Stage 3: twice-refined residual match
-                    kernels::launch_source_match_refine(src_interlaced.planes[p],
-                                                        scratch_c_.planes[p],
-                                                        scratch_d_.planes[p],
-                                                        slot.parity, 0.75f, compute_stream_);
-                    kernels::launch_source_match_refine(src_interlaced.planes[p],
-                                                        scratch_d_.planes[p],
-                                                        scratch_b_.planes[p],
-                                                        slot.parity, 0.50f, compute_stream_);
-                }
-            }
+// ============================================================================
+// Helper: Stage C post chain (Lossless=2 + Resharpen + SVThin + BackBlend + SL1)
+//         match_in -> dst_pre_tr2
+// ============================================================================
+void QtgmcPipeline::run_c_post_chain(int64_t field_idx, const GpuFrame& match_in,
+                                     GpuFrame& dst_pre_tr2, bool slot_minmax) {
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    const GpuFrame& tmin_src = slot_minmax ? slot.t_min : fusion_tmin_;
+    const GpuFrame& tmax_src = slot_minmax ? slot.t_max : fusion_tmax_;
+
+    // H1: with NoiseProcess=1 the whole pipeline works on the denoised clip, so SourceMatch and
+    // Lossless=2 must take their "source" lines from edi_clean (whose known-parity rows are the
+    // denoised source lines) instead of the raw noisy field, or they re-inject the noise.
+    // The SM/Lossless kernels only read known-parity rows of this reference.
+    require_edi_clean(slot);
+    const GpuFrame& curr_edi = active_edi_for(slot);
+    const GpuFrame& src_ref  = (params_.noise_process == 1) ? curr_edi : src_frame_of(field_idx);
+
+    for (int p = 0; p < 3; ++p) {
+        // The chain reads its input ("lossed1") from scratch_b_
+        if (&match_in != &scratch_b_) {
+            kernels::launch_copy_plane(match_in.planes[p], scratch_b_.planes[p], compute_stream_);
         }
 
         // Optional Lossless == 2
         if (params_.lossless == 2) {
-            kernels::launch_make_lossless(scratch_b_.planes[p], src_interlaced.planes[p],
+            kernels::launch_make_lossless(scratch_b_.planes[p], src_ref.planes[p],
                                           scratch_c_.planes[p], scratch_d_.planes[p],
                                           slot.parity, compute_stream_);
             kernels::launch_copy_plane(scratch_c_.planes[p], scratch_b_.planes[p], compute_stream_);
@@ -897,7 +1043,7 @@ void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fie
                                                 scratch_a_.planes[p], params_.slrad, compute_stream_);
         } else if (params_.slmode == 2) {
             kernels::launch_sharp_limit_temporal(scratch_c_.planes[p],
-                                                 tmin_dst.planes[p], tmax_dst.planes[p],
+                                                 tmin_src.planes[p], tmax_src.planes[p],
                                                  scratch_a_.planes[p], params_.sovs, compute_stream_);
         } else {
             kernels::launch_copy_plane(scratch_c_.planes[p], scratch_a_.planes[p], compute_stream_);
@@ -911,6 +1057,254 @@ void QtgmcPipeline::run_stage_c_branch_post(int64_t field_idx, int64_t total_fie
             kernels::launch_copy_plane(scratch_a_.planes[p], dst_pre_tr2.planes[p], compute_stream_);
         }
     }
+}
+
+// ============================================================================
+// Helper: SourceMatch spatial interpolation (QTGMC_Interpolate for MatchEdi / MatchEdi2, D2=(a))
+// ============================================================================
+void QtgmcPipeline::run_sm_interpolate(EdiMode mode, const Nnedi3GpuWeights* weights,
+                                       const GpuFrame& src, GpuFrame& dst, int parity,
+                                       hipStream_t stream) {
+    for (int p = 0; p < 3; ++p) {
+        switch (mode) {
+            case EdiMode::NNEDI3:
+            case EdiMode::BwdifNnedi3:
+                if (weights && weights->loaded) {
+                    kernels::launch_nnedi3(src.planes[p], dst.planes[p], parity, *weights,
+                                           nnedi3_ws_, stream);
+                } else {
+                    kernels::launch_edi_directional(src.planes[p], dst.planes[p], parity,
+                                                    (p == 0) ? 7 : 4, stream);
+                }
+                break;
+            case EdiMode::Bob:
+                kernels::launch_bob_catmull_rom(src.planes[p], dst.planes[p], parity, stream);
+                break;
+            case EdiMode::EDI:
+            case EdiMode::BwdifEdi:
+            case EdiMode::BWDIF:
+            case EdiMode::Yadif:
+            case EdiMode::RepYadif:
+            default:
+                kernels::launch_edi_directional(src.planes[p], dst.planes[p], parity,
+                                                (p == 0) ? 7 : 4, stream);
+                break;
+        }
+    }
+}
+
+// ============================================================================
+// Helper: SourceMatch C_TR1 tail (QTGMC match1Update + match1Edi) -> sm_m1_[field_idx]
+// repair1 (bobbed TR1 result) is in scratch_b_
+// ============================================================================
+void QtgmcPipeline::run_c_sm1_match_edi(int64_t field_idx) {
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    // H1: "Source" = denoised source lines (edi_clean) when NoiseProcess=1
+    require_edi_clean(slot);
+    const GpuFrame& src_ref = (params_.noise_process == 1) ? active_edi_for(slot)
+                                                           : src_frame_of(field_idx);
+    GpuFrame& m1_edi = sm_m1_.write_slot(field_idx);
+
+    if (params_.tr1 == 0) {
+        // B1: MatchTR1 == 0 -> match1Update = Source (no error adjustment at all)
+        run_sm_interpolate(params_.match_edi, nnedi3_match1_, src_ref, m1_edi, slot.parity,
+                           compute_stream_);
+    } else {
+        const float err_adj = QTGMCParams::sm_error_adjust(params_.tr1);
+        for (int p = 0; p < 3; ++p) {
+            kernels::launch_source_match_update(src_ref.planes[p], scratch_b_.planes[p],
+                                                scratch_c_.planes[p], slot.parity, err_adj,
+                                                compute_stream_);
+        }
+        run_sm_interpolate(params_.match_edi, nnedi3_match1_, scratch_c_, m1_edi, slot.parity,
+                           compute_stream_);
+    }
+}
+
+// ============================================================================
+// Helper: GrainRestore on slot.pre_tr2 (before TR2)
+// ============================================================================
+void QtgmcPipeline::apply_grain_restore(FieldSlot& slot) {
+    const int max_planes = params_.chroma_noise ? 3 : 1;
+    const GpuFrame& n_src = active_noise_for(slot);
+    for (int p = 0; p < max_planes; ++p) {
+        kernels::launch_restore_noise(slot.pre_tr2.planes[p], n_src.planes[p],
+                                      params_.grain_restore, slot.pre_tr2.planes[p],
+                                      compute_stream_);
+    }
+}
+
+// ============================================================================
+// Helper: SourceMatch binomial MDegrain of a sub-ring (QTGMC match1 / match2 / match3):
+//   dst = MDegrain(ring[n], ring[n - r], ring[n + r]) with the slot MVs of field n, radius tr
+//   (tr == 0 copies ring[n]). All three SM MDegrains use ThSAD1 (x1.5 with ChromaMotion).
+// ============================================================================
+void QtgmcPipeline::run_sm_mdegrain(int64_t field_idx, int64_t total_fields, const SmRing& ring,
+                                    int tr, GpuFrame& dst) {
+    const FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    const GpuFrame& curr = ring.read_slot(clamp_field_idx(field_idx, total_fields));
+
+    if (tr == 0) {
+        for (int p = 0; p < 3; ++p) {
+            kernels::launch_copy_plane(curr.planes[p], dst.planes[p], compute_stream_);
+        }
+        return;
+    }
+
+    const GpuFrame* nb_b[MAX_MV_RADIUS];
+    const GpuFrame* nb_f[MAX_MV_RADIUS];
+    for (int r = 1; r <= tr; ++r) {
+        nb_b[r - 1] = &ring.read_slot(clamp_field_idx(field_idx - r, total_fields));
+        nb_f[r - 1] = &ring.read_slot(clamp_field_idx(field_idx + r, total_fields));
+    }
+    for (int p = 0; p < 3; ++p) {
+        float csx = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_x()));
+        float csy = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_y()));
+        const GpuPlane* b_refs[MAX_MV_RADIUS];
+        const GpuPlane* f_refs[MAX_MV_RADIUS];
+        const MotionField* b_mvs[MAX_MV_RADIUS];
+        const MotionField* f_mvs[MAX_MV_RADIUS];
+        for (int r = 0; r < tr; ++r) {
+            b_refs[r] = &nb_b[r]->planes[p];
+            f_refs[r] = &nb_f[r]->planes[p];
+            b_mvs[r]  = &slot.b_vec[r];
+            f_mvs[r]  = &slot.f_vec[r];
+        }
+        kernels::launch_mdegrain(curr.planes[p], b_refs, b_mvs, f_refs, f_mvs,
+                                 tr, params_.eff_th_sad1(), params_.th_scd2,
+                                 true, csx, csy, dst.planes[p], compute_stream_);
+    }
+}
+
+// ============================================================================
+// Helper: last SourceMatch stage for SM >= 2 (T5):
+//   scratch_b_ = AddDiff(match1Shp = slot.pre_tr2, diff) -> post chain -> slot.pre_tr2
+//   -> GrainRestore. AddDiff reads pre_tr2 and writes scratch_b_ only; the post chain reads
+//   scratch_b_ and writes pre_tr2 only as its last step, so the alias is never read stale.
+// ============================================================================
+void QtgmcPipeline::finish_sm_stage(int64_t field_idx, const GpuFrame& diff) {
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_tr1_post);
+        for (int p = 0; p < 3; ++p) {
+            kernels::launch_add_diff_centered(slot.pre_tr2.planes[p], diff.planes[p],
+                                              scratch_b_.planes[p], compute_stream_);
+        }
+        run_c_post_chain(field_idx, scratch_b_, slot.pre_tr2, true);
+    }
+    if (params_.noise_process > 0 && params_.grain_restore > 0.0f) {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_denoise);
+        apply_grain_restore(slot);
+    }
+}
+
+// ============================================================================
+// Stage S1 (SourceMatch >= 1): match1 = binomial MDegrain over match1Edi(n - L1 .. n + L1)
+//   (O-1: the neighbors are the neighbors' own match1Edi, QTGMC.avsi ApplySourceMatch)
+//   SM1:      post chain + GrainRestore -> slot.pre_tr2
+//   SM >= 2:  match1Shp -> slot.pre_tr2 (T5 alias), match2Diff = MakeDiff(Source, match1Shp)
+//             (+128 centered) -> MatchEdi2 -> match2Edi (sm_m2_[n]; MatchTR2 == 0: final here)
+// ============================================================================
+void QtgmcPipeline::run_stage_sm1(int64_t field_idx, int64_t max_valid_field) {
+    FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+    const int64_t total_fields = max_valid_field + 1;
+
+    if (params_.source_match == 1) {
+        {
+            GpuTimer t(compute_stream_, profiling_, stats_.ms_tr1_post);
+            run_sm_mdegrain(field_idx, total_fields, sm_m1_, sm_lookahead1(), scratch_b_);   // match1
+            run_c_post_chain(field_idx, scratch_b_, slot.pre_tr2, true);
+        }
+        // T5: GrainRestore runs in the last SourceMatch stage, right before Stage D reads pre_tr2
+        if (params_.noise_process > 0 && params_.grain_restore > 0.0f) {
+            GpuTimer t(compute_stream_, profiling_, stats_.ms_denoise);
+            apply_grain_restore(slot);
+        }
+        QTGMC_CHECK_KERNEL();
+        return;
+    }
+
+    // ---- SM >= 2 (QTGMC.avsi:1263-1297) ----
+    {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_tr1_post);
+        run_sm_mdegrain(field_idx, total_fields, sm_m1_, sm_lookahead1(), scratch_b_);       // match1
+
+        // match1Shp = match1 + (match1 - RG12(match1)) * MatchEnhance -> slot.pre_tr2 (T5 alias:
+        // pre_tr2 is not read by Stage D before the last SM stage of this field has finished)
+        for (int p = 0; p < 3; ++p) {
+            if (params_.match_enhance > 0.0f) {
+                kernels::launch_source_match_enhance(scratch_b_.planes[p], slot.pre_tr2.planes[p],
+                                                     params_.match_enhance, compute_stream_);
+            } else {
+                kernels::launch_copy_plane(scratch_b_.planes[p], slot.pre_tr2.planes[p],
+                                           compute_stream_);
+            }
+        }
+
+        // H1: "Source" = denoised source lines (edi_clean) when NoiseProcess=1
+        require_edi_clean(slot);
+        const GpuFrame& src_ref = (params_.noise_process == 1) ? active_edi_for(slot)
+                                                               : src_frame_of(field_idx);
+        // match2Diff = MakeDiff(Source, match2Clip) (+128 centered, all planes); MatchEdi2 only
+        // keeps the field's own parity rows of it, so match2Clip = match1Shp itself
+        for (int p = 0; p < 3; ++p) {
+            kernels::launch_make_diff_centered(src_ref.planes[p], slot.pre_tr2.planes[p],
+                                               scratch_c_.planes[p], compute_stream_);
+        }
+
+        if (params_.match_tr2 > 0) {
+            // match2Edi -> sm_m2_[n]; S2 (and S3) finish the chain
+            run_sm_interpolate(params_.match_edi2, nnedi3_match2_, scratch_c_,
+                               sm_m2_.write_slot(field_idx), slot.parity, compute_stream_);
+            QTGMC_CHECK_KERNEL();
+            return;
+        }
+        // MatchTR2 == 0 (QTGMC.avsi:1280-1297): match2 = match3Update = match3 = match2Edi
+        run_sm_interpolate(params_.match_edi2, nnedi3_match2_, scratch_c_, scratch_d_,
+                           slot.parity, compute_stream_);
+    }
+    finish_sm_stage(field_idx, scratch_d_);
+    QTGMC_CHECK_KERNEL();
+}
+
+// ============================================================================
+// Stage S2 (SourceMatch >= 2, MatchTR2 > 0): match2 = MDegrain(match2Edi(n - L2 .. n + L2))
+//   SM2: AddDiff(match1Shp, match2) -> post chain -> GrainRestore -> slot.pre_tr2
+//   SM3: match3Update = clamp(match2Edi * (a2 + 1) - match2 * a2) -> sm_m3_[n]
+// ============================================================================
+void QtgmcPipeline::run_stage_sm2(int64_t field_idx, int64_t max_valid_field) {
+    const int64_t total_fields = max_valid_field + 1;
+    {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_tr1_post);
+        run_sm_mdegrain(field_idx, total_fields, sm_m2_, sm_lookahead2(), scratch_a_);       // match2
+        if (params_.source_match == 3) {
+            const GpuFrame& m2_edi = sm_m2_.read_slot(clamp_field_idx(field_idx, total_fields));
+            GpuFrame& m3_upd = sm_m3_.write_slot(field_idx);
+            const float err_adj2 = QTGMCParams::sm_error_adjust(params_.match_tr2);
+            for (int p = 0; p < 3; ++p) {
+                kernels::launch_sm_extrapolate(m2_edi.planes[p], scratch_a_.planes[p], err_adj2,
+                                               m3_upd.planes[p], compute_stream_);
+            }
+            QTGMC_CHECK_KERNEL();
+            return;
+        }
+    }
+    finish_sm_stage(field_idx, scratch_a_);
+    QTGMC_CHECK_KERNEL();
+}
+
+// ============================================================================
+// Stage S3 (SourceMatch == 3, MatchTR2 > 0): match3 = MDegrain(match3Update(n - L3 .. n + L3)),
+//   AddDiff(match1Shp, match3) -> post chain -> GrainRestore -> slot.pre_tr2
+// ============================================================================
+void QtgmcPipeline::run_stage_sm3(int64_t field_idx, int64_t max_valid_field) {
+    const int64_t total_fields = max_valid_field + 1;
+    {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_tr1_post);
+        run_sm_mdegrain(field_idx, total_fields, sm_m3_, sm_lookahead3(), scratch_a_);       // match3
+    }
+    finish_sm_stage(field_idx, scratch_a_);
+    QTGMC_CHECK_KERNEL();
 }
 
 // ============================================================================
@@ -999,6 +1393,10 @@ void QtgmcPipeline::run_stage_c1(int64_t field_idx, int64_t max_valid_field) {
 void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
     FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
     const int64_t total_fields = max_valid_field + 1;
+    // SourceMatch > 0: this is stage C_TR1 (ME + TR1 core -> repair1 -> match1Update + match1Edi);
+    // the post chain and GrainRestore move to the last SourceMatch stage (T5).
+    // D3=(c): ME Fusion + SourceMatch is rejected by QTGMCParams::resolve().
+    const bool use_sm = (params_.source_match > 0);
 
     if (params_.me_fusion == MeFusionPreset::Off) {
         // ---- Standard Single-Pass QTGMC ----
@@ -1013,8 +1411,10 @@ void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
 
         {
             GpuTimer t(compute_stream_, profiling_, stats_.ms_tr1_post);
-            run_stage_c_branch_post(field_idx, total_fields,
-                                    slot.b_vec, slot.f_vec, true, slot.pre_tr2);
+            run_c_tr1_core(field_idx, total_fields, slot.b_vec, slot.f_vec, true, scratch_b_);
+            if (!use_sm) {
+                run_c_post_chain(field_idx, scratch_b_, slot.pre_tr2, true);
+            }
         }
     } else {
         // ---- Shared-Pyramid GPU M_QTGMC Multi-Pass ME Fusion ----
@@ -1092,8 +1492,8 @@ void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
             {
                 GpuTimer t(compute_stream_, profiling_, stats_.ms_tr1_post);
                 bool write_slot_mm = (bi_idx == 0);
-                run_stage_c_branch_post(field_idx, total_fields,
-                                        b_vecs, f_vecs, write_slot_mm, fusion_cands_[bi_idx]);
+                run_c_tr1_core(field_idx, total_fields, b_vecs, f_vecs, write_slot_mm, scratch_b_);
+                run_c_post_chain(field_idx, scratch_b_, fusion_cands_[bi_idx], write_slot_mm);
             }
 
             if (is_bs16) first_bs16_done = true;
@@ -1115,7 +1515,14 @@ void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
         }
     }
 
-    // StabilizeNoise (QTGMC.avsi line 834) & GrainRestore (before TR2)
+    // SourceMatch: match1Update + MatchEdi on repair1 (scratch_b_) -> sm_m1_[field_idx]
+    if (use_sm) {
+        GpuTimer t(compute_stream_, profiling_, stats_.ms_tr1_post);
+        run_c_sm1_match_edi(field_idx);
+    }
+
+    // StabilizeNoise (QTGMC.avsi line 834) & GrainRestore (before TR2; with SourceMatch the
+    // GrainRestore runs in stage S1 instead)
     if (params_.noise_process > 0) {
         GpuTimer t(compute_stream_, profiling_, stats_.ms_denoise);
         const int max_planes = params_.chroma_noise ? 3 : 1;
@@ -1134,13 +1541,8 @@ void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
             }
         }
 
-        if (params_.grain_restore > 0.0f) {
-            const GpuFrame& n_src = active_noise_for(slot);
-            for (int p = 0; p < max_planes; ++p) {
-                kernels::launch_restore_noise(slot.pre_tr2.planes[p], n_src.planes[p],
-                                              params_.grain_restore, slot.pre_tr2.planes[p],
-                                              compute_stream_);
-            }
+        if (!use_sm && params_.grain_restore > 0.0f) {
+            apply_grain_restore(slot);
         }
     }
 
@@ -1163,7 +1565,7 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
     FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
     const int64_t total_fields = max_valid_field + 1;
     const GpuFrame& curr_edi   = active_edi_for(slot);
-    // H1: Lossless=1 reference = denoised source lines when NoiseProcess=1 (see run_stage_c_branch_post)
+    // H1: Lossless=1 reference = denoised source lines when NoiseProcess=1 (see run_c_post_chain)
     require_edi_clean(slot);
     const GpuFrame& src_ref    = (params_.noise_process == 1) ? curr_edi : src_frame_of(field_idx);
 
@@ -1290,6 +1692,10 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
 // Built-in Synthetic GPU Benchmark (Moving Diagonal Grating + Interlacing)
 // ============================================================================
 PipelineStats QtgmcPipeline::run_benchmark(int num_interlaced_frames) {
+    // Read-only ring-capacity report (benchmark only; lets tests assert SM0 allocates no sub-ring)
+    std::cerr << "[Ring] ring=" << ring_size_ << " src=" << src_ring_size_ << " sm=" << sm_m1_.size
+              << "/" << sm_m2_.size << "/" << sm_m3_.size << "\n";
+
     // Local RAII owner so pinned host memory is released on every exit path (incl. exceptions)
     struct ScopedPinned {
         PinnedHostFrame f;

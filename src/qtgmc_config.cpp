@@ -150,6 +150,30 @@ void QTGMCParams::resolve() {
         throw std::invalid_argument("QTGMC: --ez-denoise and --ez-keep-grain cannot be used together");
     }
 
+    // Idempotency: the SourceMatch block below swaps edi_mode / nn_size / n_neurons / edi_qual /
+    // match_edi in place (and fills match_edi2 / match_tr2). Capture their raw user values on the
+    // first call and restore them on every later call, so the whole resolution is recomputed from
+    // identical inputs (a plain "skip if resolved" guard is not enough: the EdiMode preset default
+    // below would overwrite the swapped main EDI on the 2nd call).
+    if (!sm_resolved_) {
+        sm_raw_edi_mode_   = edi_mode;
+        sm_raw_nn_size_    = nn_size;
+        sm_raw_n_neurons_  = n_neurons;
+        sm_raw_edi_qual_   = edi_qual;
+        sm_raw_match_edi_  = match_edi;
+        sm_raw_match_edi2_ = match_edi2;
+        sm_raw_match_tr2_  = match_tr2;
+        sm_resolved_       = true;
+    } else {
+        edi_mode   = sm_raw_edi_mode_;
+        nn_size    = sm_raw_nn_size_;
+        n_neurons  = sm_raw_n_neurons_;
+        edi_qual   = sm_raw_edi_qual_;
+        match_edi  = sm_raw_match_edi_;
+        match_edi2 = sm_raw_match_edi2_;
+        match_tr2  = sm_raw_match_tr2_;
+    }
+
     // Exact QTGMC.avsi preset tables (Placebo=0 .. Draft=10)
     //                                 Pla  VSlo Sler Slow Med  Fast Fter VFst SFst UFst Drft
     static constexpr int T_TR0[11]  = { 2,   2,   2,   2,   2,   2,   1,   1,   1,   1,   0 };
@@ -260,6 +284,15 @@ void QTGMCParams::resolve() {
     source_match = std::clamp(source_match, 0, 3);
     lossless     = std::clamp(lossless, 0, 2);
 
+    // D3=(c): ME Fusion + SourceMatch did not pass the D3 quality gate (Fusion+SM1 >= SM1 - 0.05 dB),
+    // so the combination is rejected instead of silently running a lower-quality path
+    if (source_match > 0 && me_fusion != MeFusionPreset::Off) {
+        throw std::invalid_argument("QTGMC: --me-fusion cannot be combined with --source-match >= 1 "
+                                    "(use --me-fusion off or --source-match 0)");
+    }
+
+    resolve_source_match(p);
+
     if (!chroma_motion_override) chroma_motion = T_CM[p];
     if (!precise_override)       precise       = T_Prc[p];
 
@@ -321,12 +354,121 @@ void QTGMCParams::resolve() {
     int needed_sl    = temporal_sl ? ((slrad > 1) ? 3 : 1) : 0;
     int needed_noise = (noise_process > 0 && denoise_mc) ? noise_tr : 0;
     int needed_stab  = stabilize_noise ? 1 : 0;
-    max_tr = std::max({1, tr1, tr2, needed_sl, needed_noise, needed_stab});
+    // QTGMC.avsi:481 / qtgmc.py:592 include MatchTR2 in maxTR; it only drives MVs for SM >= 2,
+    // so SM0 / SM1 keep their HEAD radius
+    int needed_match = (source_match >= 2) ? match_tr2 : 0;
+    max_tr = std::max({1, tr1, tr2, needed_sl, needed_noise, needed_stab, needed_match});
     if (max_tr > 3) max_tr = 3;
 
     if (fps_divisor < 1) {
         throw std::invalid_argument("QTGMC: --fps-divisor must be >= 1");
     }
+}
+
+// SourceMatch parameter resolution (QTGMC.avsi:263-291, 349-391 / qtgmc.py:397-413, 471-512).
+// Runs after the main preset defaults; preset_idx is the main pNum (Placebo=0 .. Draft=10, the
+// Preset enum values are the AVS/VS pNum indices 1:1).
+void QTGMCParams::resolve_source_match(int preset_idx) {
+    const int p = preset_idx;
+    // MatchPreset / MatchPreset2 accept Placebo..UltraFast only (AVS: Assert(mpNum < 10))
+    constexpr int kMaxMatchPreset = static_cast<int>(Preset::UltraFast);   // 9
+    // Basic / refined source-match tables, indexed by mpNum (QTGMC.avsi:355-358, 371-374)
+    //                                  Pla  VSlo Sler Slow Med  Fast Fter VFst SFst UFst
+    static constexpr int T_MNNSz[10] = { 1,   1,   1,   1,   5,   5,   4,   4,   4,   4 };
+    static constexpr int T_MNNeu[10] = { 2,   2,   1,   1,   1,   0,   0,   0,   0,   0 };
+    static constexpr int T_MEdiQ[10] = { 1,   1,   1,   1,   1,   1,   1,   1,   1,   1 };
+
+    auto check_mp = [&](int mp, const char* opt) {
+        if (mp != -1 && (mp < 0 || mp > kMaxMatchPreset)) {
+            throw std::invalid_argument(std::string("QTGMC: ") + opt +
+                " must be Placebo..UltraFast (Draft is not supported for source-match)");
+        }
+    };
+    check_mp(match_preset, "--match-preset");
+    check_mp(match_preset2, "--match-preset2");
+    if (match_tr2 != -1 && (match_tr2 < 0 || match_tr2 > 2)) {
+        throw std::invalid_argument("QTGMC: --match-tr2 must be 0, 1, or 2");
+    }
+    if (match_tr2 < 0) match_tr2 = (source_match > 0) ? 1 : 0;   // QTGMC MatchTR2 default = 1
+
+    match_edi2_is_default      = false;
+    match_edi2_nnedi3_fallback = false;
+    if (source_match == 0) {
+        resolved_match_preset1 = -1;
+        resolved_match_preset2 = -1;
+        return;
+    }
+
+    if (preset == Preset::Draft) {
+        throw std::invalid_argument(
+            "QTGMC: --source-match cannot be used with --preset Draft "
+            "(QTGMC: 'MatchPreset' cannot use a slower setting than 'Preset')");
+    }
+    const int mp1 = (match_preset >= 0) ? match_preset : std::min(p + 3, kMaxMatchPreset);
+    if (mp1 < p) {
+        throw std::invalid_argument(
+            "QTGMC: --match-preset " + preset_name(static_cast<Preset>(mp1)) +
+            " cannot use a slower setting than --preset " + preset_name(preset));
+    }
+    const int mp2 = (match_preset2 >= 0) ? match_preset2 : std::min(mp1 + 2, kMaxMatchPreset);
+    resolved_match_preset1 = mp1;
+    resolved_match_preset2 = mp2;
+
+    // NN swap (QTGMC.avsi:349-363): the user's / preset's NNEDI3 settings go to the basic match,
+    // the main interpolation uses the faster MatchPreset table
+    match_nn_size   = nn_size;
+    match_n_neurons = n_neurons;
+    match_edi_qual  = edi_qual;
+    nn_size   = T_MNNSz[mp1];
+    n_neurons = T_MNNeu[mp1];
+    edi_qual  = T_MEdiQ[mp1];
+
+    // EdiMode swap (QTGMC.avsi:364-366): main = MatchEdi ?? (mpNum1 < 9 ? EdiMode : "Yadif"),
+    // MatchEdi = the user's / preset's EdiMode
+    const EdiMode temp_edi = edi_mode;
+    edi_mode  = match_edi_override ? match_edi
+                                   : ((mp1 < kMaxMatchPreset) ? temp_edi : EdiMode::Yadif);
+    match_edi = temp_edi;
+
+    // Refined match (QTGMC.avsi:368-374 / qtgmc.py:494-502, VS table: NNEDI3 for mpNum2 < 9,
+    // "" (= Bob) for Ultra Fast)
+    match_nn_size2   = T_MNNSz[mp2];
+    match_n_neurons2 = T_MNNeu[mp2];
+    match_edi_qual2  = T_MEdiQ[mp2];
+    if (!match_edi2_override) {
+        if (mp2 < kMaxMatchPreset) {
+            match_edi2            = EdiMode::NNEDI3;
+            match_edi2_is_default = true;
+            // Missing nnedi3_weights.bin must not break a command that worked before
+            // (e.g. --edi EDI --source-match 2): a preset-default MatchEdi2 falls back to EDI
+            // (only when nothing else strictly needs NNEDI3: then the run fails with a clean
+            // error instead of a pointless fallback warning first)
+            if (source_match >= 2 && nnedi3_weights_path.empty() && !nnedi3_strictly_required()) {
+                match_edi2                 = EdiMode::EDI;
+                match_edi2_nnedi3_fallback = true;
+            }
+        } else {
+            match_edi2 = EdiMode::Bob;
+        }
+    }
+}
+
+static std::string edi_desc(EdiMode m, int nn_size, int n_neurons, int qual) {
+    std::string s = edi_mode_name(m);
+    if (m == EdiMode::NNEDI3 || m == EdiMode::BwdifNnedi3) {
+        static constexpr const char* NNSZ_STR[7] = {"8x6","16x6","32x6","48x6","8x4","16x4","32x4"};
+        static constexpr int NNS_NUM[5] = {16, 32, 64, 128, 256};
+        s += std::string("(") + NNSZ_STR[std::clamp(nn_size, 0, 6)] +
+             ",nns=" + std::to_string(NNS_NUM[std::clamp(n_neurons, 0, 4)]) +
+             ",q=" + std::to_string(qual) + ")";
+    }
+    return s;
+}
+
+static std::string compact_preset_name(int idx) {
+    std::string s = preset_name(static_cast<Preset>(idx));
+    s.erase(std::remove(s.begin(), s.end(), ' '), s.end());
+    return s;
 }
 
 std::string QTGMCParams::summary() const {
@@ -364,6 +506,15 @@ std::string QTGMCParams::summary() const {
     }
     oss << " | SrcMatch=" << source_match << " Lossless=" << lossless
         << " | FPSDiv=" << fps_divisor;
+    if (source_match > 0) {
+        // Resolved source-match settings (main EdiMode above is the swapped MatchPreset one)
+        oss << " | SM: MatchTR2=" << match_tr2
+            << " MatchEdi=" << edi_desc(match_edi, match_nn_size, match_n_neurons, match_edi_qual);
+        oss << " MatchEdi2=" << edi_desc(match_edi2, match_nn_size2, match_n_neurons2, match_edi_qual2)
+            << (match_edi2_nnedi3_fallback ? "(no-weights-fallback)" : "");
+        oss << " MP=" << compact_preset_name(resolved_match_preset1)
+            << "/" << compact_preset_name(resolved_match_preset2);
+    }
     return oss.str();
 }
 

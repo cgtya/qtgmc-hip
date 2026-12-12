@@ -31,7 +31,7 @@ cmake -B build-cuda -G Ninja -DQTGMC_BACKEND=CUDA -DCMAKE_CUDA_ARCHITECTURES="na
 | **720i / 1080i (HD)** | Genel en iyi kalite ("Altın Ayar") | `--preset Slower --edi BWDIF+NNEDI3 --source-match 2 --refine-motion --lossless 1` | FFmpeg BWDIF'ten +0.6 dB daha yüksek PSNR, %89 nokta kontrastı, ~95–100 GPU FPS |
 | **720i / 1080i (HD)** | Hızlı dönüştürme / canlıya yakın | `--preset Fast --edi BWDIF+NNEDI3` | ~220–270 GPU FPS (1080p), çok yüksek VMAF (98.8–99.6), hafif ve keskin |
 | **720i / 1080i (HD)** | Film / doğal grenli kaynak | `--preset Slower --edi BWDIF+NNEDI3 --source-match 2 --ez-keep-grain 0.8 --stabilize-noise --lossless 1` | Film grenini plastikleştirmeden korur ve zamansal olarak sabitler |
-| **720i / 1080i (HD)** | Çok karmaşık/hızlı spor & aksiyon | `--preset Slower --edi BWDIF+NNEDI3 --me-fusion medium --fusion-mode adaptive --source-match 2` | 4 farklı ME ölçeğiyle zorlu çapraz hareketlerde blok hatasını en aza indirir |
+| **720i / 1080i (HD)** | Çok karmaşık/hızlı spor & aksiyon | `--preset Slower --edi BWDIF+NNEDI3 --me-fusion medium --fusion-mode adaptive --lossless 1` | 4 farklı ME ölçeğiyle zorlu çapraz hareketlerde blok hatasını en aza indirir (`--me-fusion` ile `--source-match` birlikte kullanılamaz) |
 | **2160i (4K UHD)** | Hızlı + çok yüksek kalite (Önerilen) | `--preset Fast --edi BWDIF+NNEDI3 --block-size 32` | RX 9070 XT'de **60–75 GPU FPS** (gerçek zamanlı!), yüksek VMAF (99.1+) |
 | **2160i (4K UHD)** | Maksimum arşiv kalitesi | `--preset Slower --edi BWDIF+NNEDI3 --block-size 32 --refine-motion --source-match 2 --lossless 1` | 4K hareket genliğine uygun 32→16 ME ızgarası + kayıpsız kaynak satırı |
 | **Her Çözünürlük** | Anime / çizgi film / keskin hatlar | `--preset Slower --edi NNEDI3 --nsize 1 --nns 2 --qual 2 --source-match 2 --sharpness 0.5 --svthin 0.5` | Saf NNEDI3 çapraz çizgilerde merdivenlenmeyi yok eder, `SVThin` çizgi kalınlaşmasını engeller |
@@ -118,11 +118,12 @@ Eğer kaynakta çok fazla ince yatay çizgi (panjur, tuğla, şeritli gömlek) t
 ./qtgmc-hip -i sports_1080i.mkv -o sports_1080p.mp4 \
   --preset Slower --edi BWDIF+NNEDI3 \
   --me-fusion medium --fusion-mode adaptive \
-  --source-match 2 --lossless 1 \
+  --lossless 1 \
   --crf 14
 ```
 - `--me-fusion low` (2× geçiş) veya `medium` (4× geçiş): Hem 16×16 hem 8×8 blok boyutlarıyla, hem ön-filtreli hem ön-filtresiz hareket kestirimi yapıp piksel bazında en tutarlı sonucu seçer.
 - *Not:* `--me-fusion` aktifken kendi 16×16 + 8×8 birleşimini yaptığı için `--refine-motion` kullanmanıza gerek yoktur (otomatik devre dışı kalır).
+- *Not:* `--me-fusion`, `--source-match 1..3` ile **birlikte kullanılamaz** (`D3`): Fusion+SourceMatch kalite kapısını geçemediği için bu kombinasyon net bir `[Error]` ile reddedilir. Fusion'da kaynak sadakati için `--lossless 1` kullanın.
 
 ---
 
@@ -199,10 +200,13 @@ Ekranda gri zemin üzerinde **sadece karıncalanma/gürültü** görünüyorsa `
 | :--- | :--- | :--- |
 | `--preset` | `Placebo`, `VerySlow`, `Slower` *(vars.)*, `Slow`, `Medium`, `Fast`, `Faster`, `VeryFast`, `SuperFast`, `UltraFast`, `Draft` | `TR0/TR1/TR2`, `Rep`, `NNEDI3` boyutu ve ME hassasiyetini toplu ayarlar. Pratikte **`Fast`** (hızlı/keskin) ve **`Slower`** (en dengeli kaliteli) işlerin %95'ini görür. `VerySlow`/`Placebo` hızı belirgin düşürürken çoğu videoda gözle görülür fark çok azdır; bu iki preset varsayılan olarak `NoiseProcess=2` açar (`--noise-process 0` ile kapatılır). |
 | `--edi` | `NNEDI3` *(vars.)*, `BWDIF+NNEDI3`, `BWDIF+EDI`, `EDI`, `BWDIF`, `Yadif`, `RepYadif`, `Bob` | **Çoğu gerçek video için `BWDIF+NNEDI3` en iyi seçimdir** (statik dokuda BWDIF keskinliği + harekette NNEDI3 temizliği). Anime ve çok gürültülü VHS için saf `NNEDI3` tercih edin. `Yadif` = mode 3 (uzamsal denetimsiz) düz Yadif; `RepYadif` (`UltraFast` varsayılanı) = mode 3 + Bob'a karşı yalnızca luma `Repair` mode 2 (kroma dokunulmaz) — ikisi ayrı modlardır. |
-| `--source-match` | `0` *(vars.)*, `1`, `2`, `3` | Çıktıyı orijinal kaynak alanlarla karşılaştırıp kaybedilen keskinliği geri yükler. **`2`** en iyi kalite/hız noktasıdır (`MatchEnhance` + artık fark iyileştirmesi). **`3`** ekstra geçişle çok küçük (+0.03–0.08 dB) artış verir. `1+` açıkken `TR2=0` olan preset'lerde `TR2` otomatik `1`'e çıkar; açıkça verilen `--tr2 0` ise korunur. |
+| `--source-match` | `0` *(vars.)*, `1`, `2`, `3` | Tam QTGMC `SourceMatch` paritesi: çıktıyı orijinal kaynak alanlarla karşılaştırıp kaybedilen keskinliği geri yükler (ayrıntı: aşağıdaki *SourceMatch* bölümü). **`2`** en iyi kalite/hız noktasıdır (`Slower` 360p Jellyfish: SM0 38.52 → SM1 38.96 → **SM2 39.19** dB). **`3`** ek `errorAdjust2` + ikinci MDegrain geçişi yapar; sonuç içeriğe göre SM2 ile aynı düzeydedir (39.15 dB). `1+` açıkken `TR2=0` olan preset'lerde `TR2` otomatik `1`'e çıkar; açıkça verilen `--tr2 0` ise korunur. `--preset Draft` ve `--me-fusion` ile kullanılamaz. |
+| `--match-tr2` | `0`, `1` *(vars.)*, `2` | SM2/SM3 rafine eşleşmenin (`match2`/`match3`) MDegrain zamansal yarıçapı. `0` = doğrudan `match2Edi` kısayolu (en hızlı), `2` = daha güçlü zamansal stabilizasyon (daha fazla VRAM/süre). |
+| `--match-preset` / `--match-preset2` | `Placebo` … `UltraFast` | Ana interpolasyon (`MatchPreset`, vars. `--preset`'ten 3 adım hızlı) ve rafine eşleşme (`MatchPreset2`, vars. `MatchPreset`'ten 2 adım hızlı) preset'i. `--match-preset`, `--preset`'ten daha yavaş olamaz (reddedilir). |
+| `--match-edi` / `--match-edi2` | `--edi` modları | `MatchEdi` (ana interpolasyon; vars. `--edi`, `MatchPreset=UltraFast` iken `Yadif`; kullanıcının `--edi` değeri temel eşleşmeyi/`match1Edi`'yi sürer) ve `MatchEdi2` (ikinci geçiş `SM≥2` fark interpolasyonu; vars. `NNEDI3`, `MatchPreset2=UltraFast` iken `Bob`). 4-alanlı modlar uzamsal yedeğe düşer (`BWDIF+NNEDI3` → `NNEDI3`, diğerleri → `EDI`). |
 | `--lossless` | `0` *(vars.)*, `1`, `2` | **`1`**: İşlem sonunda orijinal kaynak satırlarını birebir geri yerleştirir → **küçük nokta/yazı kontrastını ve ince dokuyu maksimum korur** (en yüksek PSNR/SSIM). **`2`**: Keskinleştirme öncesinde yerleştirir (daha yumuşak geçiş). **`0`**: Tüm satırları zamansal yumuşatır (en düşük titreşim, ama ince detay kontrastı düşer). |
 | `--refine-motion` | *(bayrak)* | `MRecalculate` 2. geçişi: yüksek hatalı blokları yarı blok boyutunda yeniden arar (`16→8` veya `32→16`). Karmaşık hareketli kenarlarda PSNR ve VMAF'ı belirgin artırır (~%20 hız maliyeti). |
-| `--me-fusion` | `off`, `low` (2×), `medium` (4×), `high` (8×) | Birden fazla ME ızgarasını piksel bazında birleştirir. Sadece çok zorlu hareketli sahnelerde önerilir (`--fusion-mode adaptive` en dengelisidir). |
+| `--me-fusion` | `off`, `low` (2×), `medium` (4×), `high` (8×) | Birden fazla ME ızgarasını piksel bazında birleştirir. Sadece çok zorlu hareketli sahnelerde önerilir (`--fusion-mode adaptive` en dengelisidir). `--source-match 1..3` ile birlikte kullanılamaz (`D3`). |
 | `--block-size` | `8`, `16`, `32` | SD/HD için `16` (veya `--refine-motion` ile `16→8`), **4K için `32`** (veya `--refine-motion` ile `32→16`). |
 | `--subpel` | `1` (tam), `2` (yarım), `4` (çeyrek) | `2` (HPEL) çoğu içerikte idealdir. Yavaş kamera kaymalarında (pan) `4` (QPEL) ek hassasiyet sağlar. |
 | `--sharpness` | `0.0` – `2.0` (`1.0` vars., SM>0 iken `0.2`) | Deinterlacing sonrası yeniden keskinleştirme. `--source-match 1..3` açıkken zaten otomatik `0.2`'ye düşer; aşırı keskinlik/halo görürseniz `0.0` yapın. |
@@ -212,6 +216,31 @@ Ekranda gri zemin üzerinde **sadece karıncalanma/gürültü** görünüyorsa `
 ### QTGMC/MVTools Uyumluluk Notları
 - `ChromaMotion` açıkken (`Slower` ve üstü, `[Config]` içinde `CM=1`) `th_scd1` / `th_sad1` / `th_sad2` eşikleri MVTools'taki kroma SAD kuralına uygun olarak **×1.5** ölçeklenir.
 - `TR0` ön-filtre zamansal yumuşatması kare düzeyinde sahne değişimi algılar (ortalama luma farkı `28/255`); keskin kesimlerde yeni sahne hareket arama klibine sızmaz.
+
+### SourceMatch (Tam QTGMC 1/2/3 Paritesi)
+`--source-match`, QTGMC'nin `SourceMatch` zincirinin birebir GPU karşılığıdır:
+- **`SM1` (temel eşleşme):** Önce `errorAdjust1` (`match1Update`) uygulanır, ardından kullanıcının / preset'in `--edi` + NNEDI3 ayarlarıyla üretilen `match1Edi` (`MatchEdi`), `MatchTR1 = TR1` yarıçaplı binom MDegrain ile **komşu alanların kendi `match1Edi`'leri** üzerinden zamansal yumuşatılır (`O-1`). `--tr1 0` iken `match1Update = Source` olur (hata ayarı yok).
+- **`SM2` (rafine eşleşme, `O-2`):** `+128` merkezli `match2Diff = MakeDiff(Source, match2Clip)` → `MatchEdi2` → `MatchTR2` MDegrain (`match2`) → keskinleştirilmiş temel eşleşmeye geri eklenir (`AddDiff(match1Shp, …)`).
+- **`SM3`:** `errorAdjust2` (`match3Update` = `match2Edi`'nin `match2`'ye göre ekstrapolasyonu) + ikinci `MatchTR2` MDegrain (`match3`). `--match-tr2 0` iken SM2/SM3 doğrudan `match2Edi` kısayolunu kullanır.
+- **`MatchPreset` / `MatchPreset2` takası:** QTGMC'deki gibi ana interpolasyon `MatchPreset` tablosuyla (NNEDI3 boyutu/nöron, `EdiQual`, `EdiMode`; `MatchPreset=UltraFast` → `Yadif`) çalışır; sizin `--edi`/`--nsize`/`--nns`/`--qual` ayarlarınız temel eşleşmeye (`MatchEdi`) taşınır. Çözümlenen değerler `[Config]` satırında görünür: `| SM: MatchTR2=1 MatchEdi=NNEDI3(16x6,nns=32,q=1) MatchEdi2=NNEDI3(8x4,nns=16,q=1) MP=Fast/VeryFast` (`Slower`).
+
+**Tasarım kararları ve kısıtlar:**
+- **`D1`:** Fark düzlemleri `+128` merkezlidir (AVS 8-bit `mt_makediff` / `mt_adddiff` eşdeğeri; bit derinliğinden bağımsız sabit).
+- **`D2`:** 4-alanlı modların tek-kare karşılığı olmadığından `MatchEdi` / `MatchEdi2` için uzamsal yedek kullanılır: `BWDIF+NNEDI3` → `NNEDI3`, diğer 4-alanlılar (`BWDIF`, `BWDIF+EDI`, `Yadif`, `RepYadif`) → `EDI`.
+- **`D3`:** `--me-fusion` ile `--source-match >= 1` birlikte kullanılamaz; net bir `[Error]` ile (`rc=1`) reddedilir.
+- `--preset Draft` + `--source-match` ve `--match-preset`'in `--preset`'ten yavaş olması reddedilir.
+- `nnedi3_weights.bin` bulunamazsa varsayılan `MatchEdi2=NNEDI3`, bir `[Warning]` ile `EDI`'ye düşer (ör. `--edi EDI --source-match 2` çalışmaya devam eder); ana `--edi` zaten NNEDI3 gerektiriyorsa uyarı yerine doğrudan `[Error]` verilir.
+- `--source-match 0` sıfır maliyetlidir: SourceMatch alt-ring'leri hiç ayrılmaz (`--benchmark` çıktısında `[Ring] ring=11 src=8 sm=0/0/0`, `Slower`).
+
+*Ölçülen GPU hızı (RX 9070 XT, `--benchmark --preset Slower`, out-fps):*
+
+| Çözünürlük | SM0 | SM1 | SM2 | SM3 |
+| :--- | ---: | ---: | ---: | ---: |
+| 640×360 | 779 | 712 | 613 | 571 |
+| 1280×720 | 331 | 291 | 262 | 242 |
+| 1920×1080 | 166 | 145 | 130 | 121 |
+
+*`[Ring]` (`Slower`): SM0 `ring=11 src=8 sm=0/0/0`, SM1 `ring=13 src=9 sm=6/0/0`, SM2 `ring=14 src=9 sm=6/4/0`, SM3 `ring=15 src=10 sm=6/4/4`.*
 
 ---
 

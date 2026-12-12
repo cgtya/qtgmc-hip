@@ -24,6 +24,14 @@ High-performance, standalone GPU C++ reimplementation of the **QTGMC** motion-co
 - **M_QTGMC Shared-Pyramid Multi-Pass ME Fusion (`--me-fusion`, `--fusion-mode`):**
   - Computes `Bob`, `EDI/NNEDI3`, `TR0/Rep0`, denoising, and search pyramids (`PP` & `NoPP`) **once per field** and shares them across `2×` (`low`), `4×` (`medium` = `M_QTGMC`), or `8×` (`high` = `M_QTGMC_high`) motion-estimation branches (`bs=8`/`bs=16` × `PP`/`NoPP` × `TrueMotion`).
   - Single-pass GPU pixel fusion supporting `mostdiff` (`M_QTGMC smode=0`), `median` (`M_QTGMC smode=1`), and `adaptive` (outlier-rejected consensus).
+- **Full QTGMC `SourceMatch` 1/2/3 Parity (`--source-match`):**
+  - `SM1`: basic match — `errorAdjust1` (`match1Update`) is applied first, then `match1Edi` (`MatchEdi`, the user's / preset's EDI + NNEDI3 settings) is temporally smoothed by a `MatchTR1 = TR1` binomial MDegrain over the **neighbors' own `match1Edi`** (`O-1`). With `TR1 = 0`, `match1Update = Source` (no error adjustment).
+  - `SM2`: refined match (`O-2`) — `+128`-centered `match2Diff = MakeDiff(Source, match2Clip)` → `MatchEdi2` → `MatchTR2` MDegrain (`match2`), added back onto the sharpened basic match (`AddDiff(match1Shp, …)`). `SM3` inserts `errorAdjust2` (`match3Update` extrapolation of `match2Edi` vs `match2`) + a second `MatchTR2` MDegrain (`match3`). `MatchTR2 = 0` takes the direct `match2Edi` shortcut.
+  - `MatchPreset` (default: 3 steps faster than `--preset`) / `MatchPreset2` (2 steps faster than `MatchPreset`) swap NNEDI3 size/neurons, `EdiQual` and `EdiMode` as in QTGMC: the main interpolation runs at `MatchPreset`, the user's `--edi`/NNEDI3 settings drive the basic match.
+  - Each stage owns a small field sub-ring (`L + L + 2` frames, allocated only when active), so `SourceMatch=0` costs **zero** extra VRAM or time (`[Ring] ... sm=0/0/0` in `--benchmark`).
+  - Design decisions: **`D1`** `+128`-centered differences (exact AVS 8-bit `mt_makediff`/`mt_adddiff` equivalent); **`D2`** 4-field modes have no single-frame form, so `MatchEdi`/`MatchEdi2` use a spatial fallback (`BWDIF+NNEDI3` → `NNEDI3`, other 4-field modes → `EDI`); **`D3`** `--me-fusion` cannot be combined with `--source-match >= 1` (rejected with a clear `[Error]`).
+  - Flags: `--match-preset <Placebo..UltraFast>`, `--match-preset2 <Placebo..UltraFast>`, `--match-edi <mode>`, `--match-edi2 <mode>`, `--match-tr2 <0..2>` (default `1`), `--match-enhance <float>`; the resolved values are printed in the `[Config]` line (`| SM: MatchTR2=… MatchEdi=… MatchEdi2=… MP=…/…`).
+  - Rejected: `--preset Draft` + `SourceMatch`, and a `--match-preset` slower than `--preset` (as in QTGMC; `MatchPreset2` only has to be `Placebo..UltraFast`). A preset-default `MatchEdi2=NNEDI3` without `nnedi3_weights.bin` falls back to `EDI` with a `[Warning]` (a hard `[Error]` when the main `--edi` itself needs NNEDI3).
 - **QTGMC-Faithful Defaults & Edge Cases:**
   - `Placebo` and `VerySlow` default to `NoiseProcess=2` (grain extract & restore, as in QTGMC); disable with `--noise-process 0`.
   - `--source-match >= 1` raises `TR2` to at least 1 only when `--tr2` is not given; an explicit `--tr2 0` is kept.
@@ -66,6 +74,9 @@ cmake --build build-cuda -j
 # High-detail archival output with SourceMatch + lossless FFV1
 ./build/qtgmc-hip -i input_1080i.ts -o output.mkv --preset Slow --source-match 1 --codec ffv1
 
+# Full SourceMatch=3 with a wider refined-match radius and an explicit refined-match EDI
+./build/qtgmc-hip -i input_1080i.mkv -o output.mkv --preset Slower --source-match 3 --match-tr2 2 --match-edi2 NNEDI3
+
 # Same-rate deinterlacing (e.g. 29.97i -> 29.97p)
 ./build/qtgmc-hip -i input.mp4 -o output.mp4 --preset Medium --fps-divisor 2
 
@@ -97,4 +108,14 @@ tests/run_tests.sh                       # ROCm build (./build/qtgmc-hip)
 tests/run_tests.sh ./build-cuda/qtgmc-hip
 ```
 
-Runs CLI validation, synthetic benchmarks, effective-`[Config]` regressions (EDI modes, preset noise defaults, `SourceMatch`/`TR2`), a synthetic scene-cut check for `TR0` SCD and, when `../testvid_outputs` is present, real-clip PSNR thresholds, `NoiseProcess=1` + `Lossless`/`SourceMatch`, `RepYadif` vs `Yadif` (luma-only repair) and metadata/Y4M round-trips. All temporary files live in a `mktemp -d` directory that is removed on exit.
+Runs CLI validation, synthetic benchmarks, effective-`[Config]` regressions (EDI modes, preset noise defaults, `SourceMatch`/`TR2`, `MatchEdi2`/`MatchTR2`), `SourceMatch` rejections (`Draft`, `MatchPreset < Preset`, `--me-fusion`) and the `MatchEdi2` weight fallback, `[Ring]` sub-ring sizes (`SM0` zero cost), a synthetic scene-cut check for `TR0` SCD and, when `../testvid_outputs` is present, real-clip PSNR thresholds (incl. `SourceMatch` 1/2/3 above `SM0` with pairwise-distinct outputs), `NoiseProcess=1` + `Lossless`/`SourceMatch` 1/2/3, 1- and 3-frame clips across `SourceMatch` × `MatchTR2` × `--fps-divisor`, `RepYadif` vs `Yadif` (luma-only repair) and metadata/Y4M round-trips. All temporary files live in a `mktemp -d` directory that is removed on exit (~30 s on an RX 9070 XT).
+
+### SourceMatch Performance (RX 9070 XT, `--benchmark --preset Slower`, GPU out-fps)
+
+| Resolution | SM0 | SM1 | SM2 | SM3 | `[Ring]` SM0 → SM3 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| 640×360   | 779 | 712 | 613 | 571 | `ring=11 src=8 sm=0/0/0` → `ring=15 src=10 sm=6/4/4` |
+| 1280×720  | 331 | 291 | 262 | 242 | (same) |
+| 1920×1080 | 166 | 145 | 130 | 121 | (same) |
+
+360p Jellyfish (300 frames, PSNR vs ground truth): `Slower` SM0 `38.52`, SM1 `38.96`, SM2 `39.19`, SM3 `39.15` dB.
