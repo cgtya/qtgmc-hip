@@ -986,7 +986,7 @@ void launch_motion_estimate(const GpuPlane& curr_y, const GpuPyramid& curr_pyr,
                            ref_v  ? ref_v->ptr  : nullptr, ref_v  ? ref_v->stride  : 0,
                            curr_y.width, curr_y.height, out_mv.block_size, step,
                            out_mv.bx, out_mv.by, params.subpel,
-                           params.chroma_motion, params.th_scd1,
+                           params.chroma_motion, params.eff_th_scd1(),
                            out_mv.d_mvs, out_mv.d_bad_blocks);
         QTGMC_CHECK_KERNEL();
     }
@@ -1179,6 +1179,12 @@ void launch_motion_recalculate(const GpuPlane& curr_y, const GpuPyramid& curr_py
     float lambda_norm  = params.lambda * (1.0f / 256.0f) *
                          static_cast<float>(fine_mv.block_size * fine_mv.block_size) /
                          static_cast<float>(coarse_mv.block_size * coarse_mv.block_size);
+    // ChromaMotion parity note: MVTools MRecalculate(chroma=ChromaMotion) compares a
+    // luma+chroma SAD against thSAD * 1.5. me_recalculate_kernel's keep-parent gate uses a
+    // luma-only u8 SAD, so the matching threshold is the unscaled nominal th_sad1 / 2
+    // (luma + 0.5*luma <= 1.5*T  <=>  luma <= T). Deliberately NOT eff_th_sad1(): that
+    // would make the gate 1.5x too lenient. The refined vectors' stored SAD and SCD count
+    // come from me_subpel_and_scd_kernel below, which adds chroma and uses eff_th_scd1().
     float thsad_recalc = params.th_sad1 * 0.5f;
 
     hipLaunchKernelGGL(me_recalculate_kernel, grid, block, 0, stream,
@@ -1211,7 +1217,7 @@ void launch_motion_recalculate(const GpuPlane& curr_y, const GpuPyramid& curr_py
                        ref_v  ? ref_v->ptr  : nullptr, ref_v  ? ref_v->stride  : 0,
                        curr_y.width, curr_y.height, fine_mv.block_size, f_step,
                        fine_mv.bx, fine_mv.by, params.subpel,
-                       params.chroma_motion, params.th_scd1,
+                       params.chroma_motion, params.eff_th_scd1(),
                        fine_mv.d_mvs, fine_mv.d_bad_blocks);
     QTGMC_CHECK_KERNEL();
 }

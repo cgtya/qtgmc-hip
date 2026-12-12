@@ -23,10 +23,11 @@ enum class EdiMode : int {
     EDI         = 0, // Built-in GPU Structure-Tensor Multi-Angle Cubic (fallback if no weights)
     NNEDI3      = 1, // True GPU NNEDI3 neural network (znedi3-equivalent, default with weights)
     BWDIF       = 2, // 4-field Bob Weaver Deinterlacing Filter
-    Yadif       = 3, // Spatial + Temporal Yadif (RepYadif for UltraFast)
+    Yadif       = 3, // Spatial + Temporal Yadif (plain, no Bob repair)
     Bob         = 4, // Field-aligned Catmull-Rom Bob (sh_Bob(0, 0.5))
     BwdifNnedi3 = 5, // Hybrid 4-field BWDIF with GPU NNEDI3 spatial edeint (cqtgmc.py style)
-    BwdifEdi    = 6  // Hybrid 4-field BWDIF with GPU Directional EDI spatial edeint
+    BwdifEdi    = 6, // Hybrid 4-field BWDIF with GPU Directional EDI spatial edeint
+    RepYadif    = 7  // Yadif + Repair against Bob (QTGMC.avsi EdiMode="RepYadif", UltraFast default)
 };
 
 enum class Denoiser : int {
@@ -237,6 +238,19 @@ struct QTGMCParams {
         }
         return 1;
     }
+
+    // MVTools chroma=true SAD threshold parity (VS mvtools MVAnalysisData.cpp scaleThSCD,
+    // AVS pfmod MVClip.cpp): with ChromaMotion the stored block SAD is luma + chroma and
+    // thSCD1 / thSAD are scaled by 1 + 2 / (xRatioUV * yRatioUV). me_subpel_and_scd_kernel
+    // always normalizes chroma SAD to a fixed 4:2:0-equivalent area (U and V each 1/4 of the
+    // luma block area, for 4:2:0, 4:2:2 and 4:4:4 alike), so the factor is a constant 1.5.
+    // Kernels must receive the eff_* values; the nominal fields stay untouched so resolve()
+    // remains idempotent and the [Config] summary shows the user/QTGMC nominal thresholds.
+    // RefineMotion's recalculation SAD is luma-only, so its th_sad1/2 gate is NOT scaled.
+    float chroma_sad_scale() const { return chroma_motion ? 1.5f : 1.0f; }
+    float eff_th_scd1() const { return th_scd1 * chroma_sad_scale(); }
+    float eff_th_sad1() const { return th_sad1 * chroma_sad_scale(); }
+    float eff_th_sad2() const { return th_sad2 * chroma_sad_scale(); }
 
     void resolve();
     std::string summary() const;

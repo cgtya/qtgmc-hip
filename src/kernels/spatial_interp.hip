@@ -25,6 +25,17 @@ __device__ __forceinline__ float load_clamped(const float* __restrict__ ptr, int
     return ptr[y * stride + x];
 }
 
+// Streaming rank-2 tracker: after pushing a multiset, mn1/mn2 hold its smallest and
+// 2nd smallest value and mx1/mx2 its largest and 2nd largest (duplicates counted,
+// identical to sorted[1] / sorted[n-2] of the RgTools sort networks). Branchless.
+__device__ __forceinline__ void si_push_rank2(float v, float& mn1, float& mn2,
+                                              float& mx1, float& mx2) {
+    mn2 = fminf(mn2, fmaxf(mn1, v));
+    mn1 = fminf(mn1, v);
+    mx2 = fmaxf(mx2, fminf(mx1, v));
+    mx1 = fmaxf(mx1, v);
+}
+
 __device__ __forceinline__ float load_field_lin(const float* __restrict__ ptr, int stride,
                                                 int w, int y, float fx) {
     int x0 = static_cast<int>(floorf(fx));
@@ -441,29 +452,28 @@ void yadif_kernel(const float* __restrict__ prev2, int sp2,
     if (check_dir(-1)) check_dir(-2);
     if (check_dir(1))  check_dir(2);
 
-    float b = 0.5f * (ld_opp(prev1, sp1, x, y - 2) + ld_opp(next1, sn1, x, y - 2));
-    float f = 0.5f * (ld_opp(prev1, sp1, x, y + 2) + ld_opp(next1, sn1, x, y + 2));
-
-    float mx = fmaxf(fmaxf(d - e, d - c), fminf(b - c, f - e));
-    float mn = fminf(fminf(d - e, d - c), fmaxf(b - c, f - e));
-    diff = fmaxf(diff, fmaxf(mn, -mx));
-
+    // D-1: QTGMC uses Yadifmod2(mode=3) (QTGMC.avsi:1066/1069): double rate with the
+    // spatial interlacing check DISABLED (yadif modes 2/3). The b/f/mx/mn spatial
+    // check block of modes 0/1 is therefore intentionally absent here: the
+    // temporal window is [d - diff, d + diff] with diff = max(tdiff0/2, tdiff1, tdiff2).
     float out = spatial_pred;
     if (out > d + diff) out = d + diff;
     if (out < d - diff) out = d - diff;
 
     if (rep_yadif && bob_ref) {
-        float bmin = 255.0f, bmax = 0.0f;
+        // D-1: RepYadif = Repair(yadif, bob, 2, 0) (QTGMC.avsi:1069). Repair mode 2
+        // clamps to the 2nd smallest / 2nd largest of the full 3x3 reference window
+        // (centre included, 9 values; i.e. sorted[1] and sorted[7]).
+        float mn1 = 1.0e30f, mn2 = 1.0e30f, mx1 = -1.0e30f, mx2 = -1.0e30f;
         #pragma unroll
         for (int dy = -1; dy <= 1; ++dy) {
             #pragma unroll
             for (int dx = -1; dx <= 1; ++dx) {
                 float bv = load_clamped(bob_ref, bob_stride, w, h, x + dx, y + dy);
-                bmin = fminf(bmin, bv);
-                bmax = fmaxf(bmax, bv);
+                si_push_rank2(bv, mn1, mn2, mx1, mx2);
             }
         }
-        out = fminf(fmaxf(out, bmin), bmax);
+        out = fminf(fmaxf(out, mn2), mx2);
     }
 
     dst[y * dst_stride + x] = fminf(fmaxf(out, 0.0f), 255.0f);

@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cassert>
 #include <functional>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "qtgmc_config.hpp"
@@ -103,6 +106,16 @@ private:
         return src_frames_[static_cast<size_t>(m < 0 ? m + src_ring_size_ : m)];
     }
 
+    // 4-field (temporal) EDI modes that compute slot.edi in Stage B from fields n-2..n+2
+    static bool edi_needs_neighbors(EdiMode m) {
+        return m == EdiMode::BWDIF || m == EdiMode::Yadif || m == EdiMode::RepYadif ||
+               m == EdiMode::BwdifNnedi3 || m == EdiMode::BwdifEdi;
+    }
+
+    // Future fields that must exist before Stage B of field n can run
+    // (TR0 window, 4-field EDI window, non-MC denoise window)
+    int stage_b_lookahead() const;
+
     void destroy() noexcept;
     void drain_d2h_slot(int buf, const OutputCallback* on_output);
 
@@ -116,6 +129,15 @@ private:
         return (params_.noise_process == 1 && s.edi_clean_done && s.edi_clean.planes[0].valid())
                    ? s.edi_clean
                    : s.edi;
+    }
+
+    // NoiseProcess=1: edi_clean must be ready before it replaces the raw source (no silent fallback)
+    void require_edi_clean(const FieldSlot& s) const {
+        assert(params_.noise_process != 1 || s.edi_clean_done);
+        if (params_.noise_process == 1 && !(s.edi_clean_done && s.edi_clean.planes[0].valid())) {
+            throw std::logic_error("NoiseProcess=1: edi_clean not ready for field " +
+                                   std::to_string(s.field_idx));
+        }
     }
 
     const GpuFrame& active_noise_for(const FieldSlot& s) const {
@@ -171,6 +193,10 @@ private:
     GpuFrame scratch_d_;
     GpuFrame scratch_e_;
     kernels::MeWorkspace me_ws_;
+    // TR0 frame-level scene-change SADs ([-1, +1, -2, +2], fixed point), device-only (no host sync)
+    unsigned long long*  d_tr0_sad_ = nullptr;
+    // DitherLumaRebuild level handling: true unless the source is flagged full (PC) range
+    bool                 tv_range_  = true;
     MotionField          coarse_mv_tmp_; // Used when RefineMotion (MRecalculate) is active
     Nnedi3GpuWeights nnedi3_weights_;
     Nnedi3Workspace  nnedi3_ws_;

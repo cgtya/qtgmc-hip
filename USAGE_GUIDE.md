@@ -168,7 +168,8 @@ Anime ve 2D grafiklerde ince siyah konturların merdivenlenmemesi (aliasing) ve 
 
 ### Karanlık Sahneler / Su Altı / Gece Çekimleri
 - `DitherLumaRebuild` varsayılan olarak açıktır (`--luma-str 2.0 --luma-amp 0.0625`). Hareket kestirimi sırasında karanlık bölgelerin kontrastını geçici olarak güçlendirir (çıkış görüntüsünün parlaklığını değiştirmez).
-- Çok parlak, yüksek kontrastlı gün ışığı sahnelerinde (ör. 4K dış çekim) kapatmak isterseniz `--luma-str 1.0` verebilirsiniz.
+- Aralık giriş dosyasının `color_range` bilgisinden otomatik algılanır: **limited / belirtilmemiş** → TV aralığı eğrisi (`ChromaMotion` açıkken arama klibinin kromasına TV→PC genişletmesi de uygulanır); **full / pc** → tam aralık eğrisi.
+- Çok parlak, yüksek kontrastlı gün ışığı sahnelerinde (ör. 4K dış çekim) kapatmak isterseniz `--luma-str 1.0` verebilirsiniz (kroma genişletmesi de kapanır).
 - Karanlık arka plandaki yıldız, su altı taneciği, şehir ışığı gibi küçük noktaların sönmemesi için **`--lossless 1`** kullanın.
 
 ### Gürültü Giderme (`Denoiser` ve `Sigma` Seçimi)
@@ -186,6 +187,9 @@ Ekranda gri zemin üzerinde **sadece karıncalanma/gürültü** görünüyorsa `
 
 - Renkli karıncalanma (VHS/kaset) varsa `--chroma-noise` ekleyin.
 - Hareketli sahnelerde gürültü temizliğinin iz (ghosting) bırakmaması için `--denoise-mc` (veya `--noise-preset Slow` / `Slower`) kullanın.
+- `--ez-denoise` (`NoiseProcess=1`) ile birlikte `--lossless` veya `--source-match` kullanıldığında kaynak satırı referansı olarak **temizlenmiş** klip kullanılır; gürültü son aşamada geri eklenmez.
+- `--stabilize-noise`, gürültü işleme açık (`NoiseProcess` 1 veya 2) **ve** geri eklenen gürültü ağırlığı sıfırdan büyük (`--grain-restore` + `--noise-restore` > 0) olduğu sürece etkindir: ör. `--ez-keep-grain`, `--noise-process 1/2` veya `--ez-denoise` ile birlikte açık `--grain-restore` / `--noise-restore` > 0. Yalnızca çıplak `--ez-denoise` her iki geri yükleme ağırlığını `0` yaptığından onunla etkisiz kalır (`[Config]` satırında `Stab=0`).
+- `Placebo` ve `VerySlow` preset'leri QTGMC'deki gibi varsayılan olarak `NoiseProcess=2` (gren ayır & geri yükle) ile çalışır; istemiyorsanız `--noise-process 0` verin.
 
 ---
 
@@ -193,9 +197,9 @@ Ekranda gri zemin üzerinde **sadece karıncalanma/gürültü** görünüyorsa `
 
 | Parametre | Değerler | Ne Yapar? Ne Zaman Değiştirilir? |
 | :--- | :--- | :--- |
-| `--preset` | `Placebo`, `VerySlow`, `Slower` *(vars.)*, `Slow`, `Medium`, `Fast`, `Faster`, `VeryFast`, `SuperFast`, `UltraFast`, `Draft` | `TR0/TR1/TR2`, `Rep`, `NNEDI3` boyutu ve ME hassasiyetini toplu ayarlar. Pratikte **`Fast`** (hızlı/keskin) ve **`Slower`** (en dengeli kaliteli) işlerin %95'ini görür. `VerySlow`/`Placebo` hızı belirgin düşürürken çoğu videoda gözle görülür fark çok azdır. |
-| `--edi` | `NNEDI3` *(vars.)*, `BWDIF+NNEDI3`, `BWDIF+EDI`, `EDI`, `BWDIF`, `Yadif`, `Bob` | **Çoğu gerçek video için `BWDIF+NNEDI3` en iyi seçimdir** (statik dokuda BWDIF keskinliği + harekette NNEDI3 temizliği). Anime ve çok gürültülü VHS için saf `NNEDI3` tercih edin. |
-| `--source-match` | `0` *(vars.)*, `1`, `2`, `3` | Çıktıyı orijinal kaynak alanlarla karşılaştırıp kaybedilen keskinliği geri yükler. **`2`** en iyi kalite/hız noktasıdır (`MatchEnhance` + artık fark iyileştirmesi). **`3`** ekstra geçişle çok küçük (+0.03–0.08 dB) artış verir. |
+| `--preset` | `Placebo`, `VerySlow`, `Slower` *(vars.)*, `Slow`, `Medium`, `Fast`, `Faster`, `VeryFast`, `SuperFast`, `UltraFast`, `Draft` | `TR0/TR1/TR2`, `Rep`, `NNEDI3` boyutu ve ME hassasiyetini toplu ayarlar. Pratikte **`Fast`** (hızlı/keskin) ve **`Slower`** (en dengeli kaliteli) işlerin %95'ini görür. `VerySlow`/`Placebo` hızı belirgin düşürürken çoğu videoda gözle görülür fark çok azdır; bu iki preset varsayılan olarak `NoiseProcess=2` açar (`--noise-process 0` ile kapatılır). |
+| `--edi` | `NNEDI3` *(vars.)*, `BWDIF+NNEDI3`, `BWDIF+EDI`, `EDI`, `BWDIF`, `Yadif`, `RepYadif`, `Bob` | **Çoğu gerçek video için `BWDIF+NNEDI3` en iyi seçimdir** (statik dokuda BWDIF keskinliği + harekette NNEDI3 temizliği). Anime ve çok gürültülü VHS için saf `NNEDI3` tercih edin. `Yadif` = mode 3 (uzamsal denetimsiz) düz Yadif; `RepYadif` (`UltraFast` varsayılanı) = mode 3 + Bob'a karşı yalnızca luma `Repair` mode 2 (kroma dokunulmaz) — ikisi ayrı modlardır. |
+| `--source-match` | `0` *(vars.)*, `1`, `2`, `3` | Çıktıyı orijinal kaynak alanlarla karşılaştırıp kaybedilen keskinliği geri yükler. **`2`** en iyi kalite/hız noktasıdır (`MatchEnhance` + artık fark iyileştirmesi). **`3`** ekstra geçişle çok küçük (+0.03–0.08 dB) artış verir. `1+` açıkken `TR2=0` olan preset'lerde `TR2` otomatik `1`'e çıkar; açıkça verilen `--tr2 0` ise korunur. |
 | `--lossless` | `0` *(vars.)*, `1`, `2` | **`1`**: İşlem sonunda orijinal kaynak satırlarını birebir geri yerleştirir → **küçük nokta/yazı kontrastını ve ince dokuyu maksimum korur** (en yüksek PSNR/SSIM). **`2`**: Keskinleştirme öncesinde yerleştirir (daha yumuşak geçiş). **`0`**: Tüm satırları zamansal yumuşatır (en düşük titreşim, ama ince detay kontrastı düşer). |
 | `--refine-motion` | *(bayrak)* | `MRecalculate` 2. geçişi: yüksek hatalı blokları yarı blok boyutunda yeniden arar (`16→8` veya `32→16`). Karmaşık hareketli kenarlarda PSNR ve VMAF'ı belirgin artırır (~%20 hız maliyeti). |
 | `--me-fusion` | `off`, `low` (2×), `medium` (4×), `high` (8×) | Birden fazla ME ızgarasını piksel bazında birleştirir. Sadece çok zorlu hareketli sahnelerde önerilir (`--fusion-mode adaptive` en dengelisidir). |
@@ -204,6 +208,10 @@ Ekranda gri zemin üzerinde **sadece karıncalanma/gürültü** görünüyorsa `
 | `--sharpness` | `0.0` – `2.0` (`1.0` vars., SM>0 iken `0.2`) | Deinterlacing sonrası yeniden keskinleştirme. `--source-match 1..3` açıkken zaten otomatik `0.2`'ye düşer; aşırı keskinlik/halo görürseniz `0.0` yapın. |
 | `--svthin` | `0.0` *(vars.)*, `0.5` – `1.0` | Dikeyde 1 piksel kalınlaşan ince yatay kenarları inceltir. Anime, ince yazı ve mimari çizgilerde `0.5` önerilir. |
 | `--border` | *(bayrak)* | İşlem sırasında üst ve alta 4'er satır geçici dolgu ekler. Videonun en üst veya en alt 1–2 satırında yanıp sönme görüyorsanız açın (çıkış çözünürlüğü değişmez). |
+
+### QTGMC/MVTools Uyumluluk Notları
+- `ChromaMotion` açıkken (`Slower` ve üstü, `[Config]` içinde `CM=1`) `th_scd1` / `th_sad1` / `th_sad2` eşikleri MVTools'taki kroma SAD kuralına uygun olarak **×1.5** ölçeklenir.
+- `TR0` ön-filtre zamansal yumuşatması kare düzeyinde sahne değişimi algılar (ortalama luma farkı `28/255`); keskin kesimlerde yeni sahne hareket arama klibine sızmaz.
 
 ---
 

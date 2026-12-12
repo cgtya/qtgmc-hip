@@ -440,9 +440,12 @@ void stabilize_noise_kernel(const float* __restrict__ n_curr, int sc,
 }
 
 __global__ QTGMC_LAUNCH_BOUNDS_2D
-void restore_noise_kernel(const float* __restrict__ base,  int sb,
+void restore_noise_kernel(const float* base,  int sb,
                           const float* __restrict__ noise, int sn,
-                          float scale, float* __restrict__ dst, int sd, int w, int h) {
+                          float scale, float* dst, int sd, int w, int h) {
+    // NOTE (H6): no __restrict__ on base/dst — the pipeline calls this in place
+    // (base == dst). Each thread reads base[y,x] before writing dst[y,x], so
+    // the in-place element-wise update is well defined without the qualifier.
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;

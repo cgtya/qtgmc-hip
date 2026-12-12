@@ -45,9 +45,24 @@ void launch_nnedi3(const GpuPlane& src_interlaced, GpuPlane& dst,
                    Nnedi3Workspace& ws, hipStream_t stream);
 
 // ---- Pre-filter, Morphology & Pyramid ----
-// Binomial temporal smooth for TR0=1 ([1,2,1]/4) or TR0=2 ([1,4,6,4,1]/16) with scene threshold
+// Frame-level TR0 scene-change statistics (TemporalSoften(.., 28, 2) / AverageFrames(scenechange=28/255)):
+// zeroes d_sad[0..3] and accumulates sum|center - neighbor| over the whole (luma) plane, fully on the GPU
+// (deterministic fixed-point, 1/TR0_SAD_FIXED_SCALE units). Slot order: [-1, +1, -2, +2].
+// frames[] uses the same window layout as launch_binomial_temporal_smooth (TR0=1: 3 planes, TR0=2: 5).
+constexpr int TR0_SAD_SLOTS       = 4;
+constexpr int TR0_SAD_FIXED_SCALE = 64;
+void launch_tr0_frame_sad(const GpuPlane* const* frames, int tr0,
+                          unsigned long long* d_sad, hipStream_t stream);
+
+// Binomial temporal smooth for TR0=1 ([1,2,1]/4) or TR0=2 ([1,4,6,4,1]/16) with frame-level scene
+// change detection: a neighbor whose mean absolute luma difference to the center exceeds scene_thresh
+// (8-bit scale, read from d_sad on the device: zero host sync) is replaced by the nearest in-scene frame
+// towards the center (VapourSynth AverageFrames scenechange semantics), so total weight stays 1.
+// luma_pixels = width * height of the luma plane d_sad was computed on (also used for chroma planes).
 void launch_binomial_temporal_smooth(const GpuPlane* const* frames, int tr0,
-                                     GpuPlane& dst, float scene_thresh, hipStream_t stream);
+                                     GpuPlane& dst, const unsigned long long* d_sad,
+                                     long long luma_pixels, float scene_thresh,
+                                     hipStream_t stream);
 
 // QTGMC_KeepOnlyBobShimmerFixes (Rep=1..7 or ed*10+od, vertical morphology + deflate/inflate + restore)
 void launch_keep_only_bob_shimmer_fixes(const GpuPlane& input, const GpuPlane& ref,
@@ -55,11 +70,16 @@ void launch_keep_only_bob_shimmer_fixes(const GpuPlane& input, const GpuPlane& r
                                         int rep, hipStream_t stream,
                                         float deadzone = 1.0f);
 
-// SrchClipPP (0, 1, 2, 3) + fused DitherLumaRebuild (Str/Amp dark-scene boost on luma)
+// SrchClipPP (0, 1, 2, 3) + fused DitherLumaRebuild (havsfunc helpers.py), active when luma_str != 1:
+//   apply_luma_rebuild (luma plane): Str/Amp dark-scene boost curve; with tv_range the input is
+//     treated as TV levels (16..235) and expanded to PC levels ((x-16)/219, *256).
+//   apply_chroma_expand (chroma planes, ChromaMotion && tv_range): TV->PC chroma expansion
+//     (x - 128) * 128/112 + 128.
 void launch_srch_clip_pp(const GpuPlane& repair0, const GpuPlane& bobbed,
                          GpuPlane& dst, GpuPlane& tmp, int pp_mode,
                          float luma_str, float luma_amp, bool apply_luma_rebuild,
-                         hipStream_t stream);
+                         hipStream_t stream, bool tv_range = false,
+                         bool apply_chroma_expand = false);
 
 // Build multi-scale 2x2 Gaussian/Box downsample pyramid (levels 1..num_levels-1)
 void launch_build_pyramid(const GpuPlane& base, GpuPyramid& pyr, hipStream_t stream);

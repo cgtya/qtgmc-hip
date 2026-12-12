@@ -11,28 +11,88 @@ __device__ __forceinline__ int clamp_i(int v, int lo, int hi) {
 
 // ============================================================================
 // 1. Binomial Temporal Smooth (TR0 = 1: [1,2,1]/4, TR0 = 2: [1,4,6,4,1]/16)
-//    Includes soft scene-change / large-diff protection matching TemporalSoften(..., 28, 2)
+//    Frame-level scene-change detection matching TemporalSoften(r, 255, CMts, 28, 2)
+//    (QTGMC.avsi:544-545) / AverageFrames(..., scenechange=28/255) (qtgmc.py:648-650):
+//    there is NO per-pixel rejection (luma threshold 255); 28 is the per-frame mean
+//    absolute luma difference between the center and each neighbor.
 // ============================================================================
+
+// Pass 1: per-frame SAD of center vs. each TR0 neighbor -> d_sad[TR0_SAD_SLOTS] (fixed point).
+//   Block = 32x8 threads, each thread sums TR0_SAD_ROWS rows of one column, converts its partial
+//   sum to fixed point, then a deterministic integer block tree reduction + one 64-bit atomicAdd per
+//   block and slot. Portable (no wave-size intrinsics): ROCm wave32/wave64 and CUDA.
+constexpr int TR0_SAD_ROWS = 8;
+
+__global__ QTGMC_LAUNCH_BOUNDS_2D
+void tr0_frame_sad_kernel(const float* __restrict__ f0, int s0,
+                          const float* __restrict__ fm1, int sm1,
+                          const float* __restrict__ fp1, int sp1,
+                          const float* __restrict__ fm2, int sm2,
+                          const float* __restrict__ fp2, int sp2,
+                          int num_slots, int w, int h,
+                          unsigned long long* __restrict__ d_sad) {
+    __shared__ unsigned int s_red[TR0_SAD_SLOTS][256];
+
+    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    const int x   = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y0  = (blockIdx.y * blockDim.y + threadIdx.y) * TR0_SAD_ROWS;
+
+    float acc[TR0_SAD_SLOTS] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (x < w) {
+        for (int r = 0; r < TR0_SAD_ROWS; ++r) {
+            int y = y0 + r;
+            if (y >= h) break;
+            float c = f0[y * s0 + x];
+            acc[0] += fabsf(c - fm1[y * sm1 + x]);
+            acc[1] += fabsf(c - fp1[y * sp1 + x]);
+            if (num_slots > 2) {
+                acc[2] += fabsf(c - fm2[y * sm2 + x]);
+                acc[3] += fabsf(c - fp2[y * sp2 + x]);
+            }
+        }
+    }
+    // Max per thread: 8 rows * 255 * 64 = 130560; per 256-thread block < 2^32.
+    #pragma unroll
+    for (int k = 0; k < TR0_SAD_SLOTS; ++k) {
+        s_red[k][tid] = static_cast<unsigned int>(acc[k] * static_cast<float>(TR0_SAD_FIXED_SCALE) + 0.5f);
+    }
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            #pragma unroll
+            for (int k = 0; k < TR0_SAD_SLOTS; ++k) s_red[k][tid] += s_red[k][tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid < num_slots) {
+        atomicAdd(&d_sad[tid], static_cast<unsigned long long>(s_red[tid][0]));
+    }
+}
+
+// Pass 2: binomial blend. Each neighbor is kept iff its frame SAD <= limit; otherwise it is
+// replaced by the nearest in-scene frame towards the center (±2 gated on ±1), so the binomial
+// weights always sum to 1 and brightness never shifts at a cut.
 __global__ QTGMC_LAUNCH_BOUNDS_2D
 void binomial_tr0_1_kernel(const float* __restrict__ fm1, int sm1,
                            const float* __restrict__ f0,  int s0,
                            const float* __restrict__ fp1, int sp1,
                            float* __restrict__ dst, int ds,
-                           int w, int h, float scene_thresh) {
+                           int w, int h,
+                           const unsigned long long* __restrict__ d_sad,
+                           unsigned long long sad_limit) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
-    float v0  = f0[y * s0 + x];
-    float vm1 = fm1[y * sm1 + x];
-    float vp1 = fp1[y * sp1 + x];
+    const bool keep_m1 = d_sad[0] <= sad_limit;
+    const bool keep_p1 = d_sad[1] <= sad_limit;
 
-    // Exact QTGMC binomial [1, 2, 1] / 4 (with graceful fallback on huge pixel jump)
-    float wm1 = (fabsf(vm1 - v0) <= scene_thresh * 4.0f) ? 1.0f : 0.0f;
-    float wp1 = (fabsf(vp1 - v0) <= scene_thresh * 4.0f) ? 1.0f : 0.0f;
-    float num = wm1 * vm1 + 2.0f * v0 + wp1 * vp1;
-    float den = wm1 + 2.0f + wp1;
-    dst[y * ds + x] = num / den;
+    float v0  = f0[y * s0 + x];
+    float vm1 = keep_m1 ? fm1[y * sm1 + x] : v0;
+    float vp1 = keep_p1 ? fp1[y * sp1 + x] : v0;
+
+    // Exact QTGMC binomial [1, 2, 1] / 4
+    dst[y * ds + x] = (vm1 + 2.0f * v0 + vp1) * 0.25f;
 }
 
 __global__ QTGMC_LAUNCH_BOUNDS_2D
@@ -42,27 +102,27 @@ void binomial_tr0_2_kernel(const float* __restrict__ fm2, int sm2,
                            const float* __restrict__ fp1, int sp1,
                            const float* __restrict__ fp2, int sp2,
                            float* __restrict__ dst, int ds,
-                           int w, int h, float scene_thresh) {
+                           int w, int h,
+                           const unsigned long long* __restrict__ d_sad,
+                           unsigned long long sad_limit) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
-    float v0  = f0[y * s0 + x];
-    float vm2 = fm2[y * sm2 + x];
-    float vm1 = fm1[y * sm1 + x];
-    float vp1 = fp1[y * sp1 + x];
-    float vp2 = fp2[y * sp2 + x];
-
-    float th  = scene_thresh * 4.0f;
-    float wm1 = (fabsf(vm1 - v0) <= th) ? 4.0f : 0.0f;
-    float wp1 = (fabsf(vp1 - v0) <= th) ? 4.0f : 0.0f;
+    const bool keep_m1 = d_sad[0] <= sad_limit;
+    const bool keep_p1 = d_sad[1] <= sad_limit;
     // Gate ±2 taps on ±1 so pre-cut frames cannot leak across a scene cut
-    float wm2 = (wm1 > 0.0f && fabsf(vm2 - v0) <= th) ? 1.0f : 0.0f;
-    float wp2 = (wp1 > 0.0f && fabsf(vp2 - v0) <= th) ? 1.0f : 0.0f;
+    const bool keep_m2 = keep_m1 && (d_sad[2] <= sad_limit);
+    const bool keep_p2 = keep_p1 && (d_sad[3] <= sad_limit);
 
-    float num = wm2 * vm2 + wm1 * vm1 + 6.0f * v0 + wp1 * vp1 + wp2 * vp2;
-    float den = wm2 + wm1 + 6.0f + wp1 + wp2;
-    dst[y * ds + x] = num / den;
+    float v0  = f0[y * s0 + x];
+    float vm1 = keep_m1 ? fm1[y * sm1 + x] : v0;
+    float vp1 = keep_p1 ? fp1[y * sp1 + x] : v0;
+    float vm2 = keep_m2 ? fm2[y * sm2 + x] : vm1;
+    float vp2 = keep_p2 ? fp2[y * sp2 + x] : vp1;
+
+    // Exact QTGMC binomial [1, 4, 6, 4, 1] / 16
+    dst[y * ds + x] = (vm2 + 4.0f * vm1 + 6.0f * v0 + 4.0f * vp1 + vp2) * (1.0f / 16.0f);
 }
 
 // ============================================================================
@@ -266,23 +326,53 @@ void shimmer_dilate_restore_kernel(const float* __restrict__ input,  int si,
 // 3. SrchClipPP (0..3) + Fused DitherLumaRebuild (VapourSynth QTGMC Str/Amp)
 //    Boosts dark-scene luma contrast on srchClip only so ME tracks shadow edges!
 // ============================================================================
-__device__ __forceinline__ float apply_dither_luma_rebuild(float x, float s0, float c) {
+// havsfunc helpers.py DitherLumaRebuild (integer clips; our float domain is the 8-bit scale):
+//   tv_range:  t = clamp((x - 16) / 219, 0, 1),  out = curve(t) * 256
+//   pc range:  t = clamp(x / 255, 0, 1),         out = curve(t) * 255
+//   curve(t) = k * ((1 + c) - (1 + c) * c / (t + c)) + t * (1 - k),  k = (s0 - 1) * c
+// Only called when the rebuild is active (luma_str != 1, see launch_srch_clip_pp).
+__device__ __forceinline__ float apply_dither_luma_rebuild(float x, float s0, float c, bool tv_range) {
     float k = (s0 - 1.0f) * c;
-    if (c <= 1e-6f || fabsf(k) < 1e-6f) return fminf(fmaxf(x, 0.0f), 255.0f);
-    float t = fminf(fmaxf(x * (1.0f / 255.0f), 0.0f), 1.0f);
+    float t, scale;
+    if (tv_range) {
+        t     = fminf(fmaxf((x - 16.0f) * (1.0f / 219.0f), 0.0f), 1.0f);
+        scale = 256.0f;
+        // Degenerate curve (c -> 0 or k -> 0): curve(t) == t. Guards a subnormal --luma-amp flushed
+        // to zero (FTZ) from 0/0 = NaN at t == 0, while keeping the TV->PC expansion.
+        if (c <= 1e-6f || fabsf(k) < 1e-6f) return fminf(fmaxf(t * scale, 0.0f), 255.0f);
+    } else {
+        if (c <= 1e-6f || fabsf(k) < 1e-6f) return fminf(fmaxf(x, 0.0f), 255.0f);
+        t     = fminf(fmaxf(x * (1.0f / 255.0f), 0.0f), 1.0f);
+        scale = 255.0f;
+    }
     float cp1 = 1.0f + c;
     float y = k * (cp1 - (cp1 * c) / (t + c)) + t * (1.0f - k);
-    return fminf(fmaxf(y * 255.0f, 0.0f), 255.0f);
+    return fminf(fmaxf(y * scale, 0.0f), 255.0f);
+}
+
+// havsfunc DitherLumaRebuild chroma expression (chroma && integer && tv_range): (x - 128) * 128/112 + 128
+__device__ __forceinline__ float apply_chroma_tv_to_pc(float x) {
+    return fminf(fmaxf((x - 128.0f) * (128.0f / 112.0f) + 128.0f, 0.0f), 255.0f);
+}
+
+// rebuild_mode: 1 = luma rebuild curve, 2 = chroma TV->PC expansion
+__device__ __forceinline__ float apply_srch_rebuild(float x, int rebuild_mode, float s0, float c,
+                                                    bool tv_range) {
+    if (rebuild_mode == 1) return apply_dither_luma_rebuild(x, s0, c, tv_range);
+    if (rebuild_mode == 2) return apply_chroma_tv_to_pc(x);
+    return x;
 }
 
 __global__ QTGMC_LAUNCH_BOUNDS_2D
 void luma_rebuild_only_kernel(const float* __restrict__ src, int ss,
                               float* __restrict__ dst, int sd,
-                              int w, int h, float s0, float c) {
+                              int w, int h, float s0, float c,
+                              int rebuild_mode, bool tv_range) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
-    dst[y * sd + x] = apply_dither_luma_rebuild(src[y * ss + x], s0, c);
+    dst[y * sd + x] = fminf(fmaxf(apply_srch_rebuild(src[y * ss + x], rebuild_mode, s0, c, tv_range),
+                                  0.0f), 255.0f);
 }
 
 __global__ QTGMC_LAUNCH_BOUNDS_2D
@@ -313,7 +403,7 @@ void srch_pp_blur_v_blend_kernel(const float* __restrict__ tmp,     int st,
                                  float* __restrict__ dst,           int sd,
                                  int w, int h, int pp_mode,
                                  float luma_str, float luma_amp,
-                                 bool apply_luma_rebuild) {
+                                 int rebuild_mode, bool tv_range) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -344,8 +434,8 @@ void srch_pp_blur_v_blend_kernel(const float* __restrict__ tmp,     int st,
             }
         }
     }
-    if (apply_luma_rebuild) {
-        out = apply_dither_luma_rebuild(out, luma_str, luma_amp);
+    if (rebuild_mode != 0) {
+        out = apply_srch_rebuild(out, rebuild_mode, luma_str, luma_amp, tv_range);
     }
     dst[y * sd + x] = fminf(fmaxf(out, 0.0f), 255.0f);
 }
@@ -404,10 +494,39 @@ void pyr_down_2x_kernel(const float* __restrict__ src, int ss, int sw, int sh,
 // ============================================================================
 // Launchers
 // ============================================================================
+void launch_tr0_frame_sad(const GpuPlane* const* frames, int tr0,
+                          unsigned long long* d_sad, hipStream_t stream) {
+    if (tr0 <= 0) return;
+    HIP_CHECK(hipMemsetAsync(d_sad, 0, sizeof(unsigned long long) * TR0_SAD_SLOTS, stream));
+
+    // Window layout: TR0=1: [-1, 0, +1]; TR0=2: [-2, -1, 0, +1, +2]
+    const GpuPlane& c  = (tr0 == 1) ? *frames[1] : *frames[2];
+    const GpuPlane& m1 = (tr0 == 1) ? *frames[0] : *frames[1];
+    const GpuPlane& p1 = (tr0 == 1) ? *frames[2] : *frames[3];
+    const GpuPlane& m2 = (tr0 == 1) ? m1 : *frames[0];
+    const GpuPlane& p2 = (tr0 == 1) ? p1 : *frames[4];
+    const int num_slots = (tr0 == 1) ? 2 : 4;
+
+    dim3 block(32, 8);
+    dim3 grid((c.width + block.x - 1) / block.x,
+              (c.height + block.y * TR0_SAD_ROWS - 1) / (block.y * TR0_SAD_ROWS));
+    hipLaunchKernelGGL(tr0_frame_sad_kernel, grid, block, 0, stream,
+                       c.ptr, c.stride, m1.ptr, m1.stride, p1.ptr, p1.stride,
+                       m2.ptr, m2.stride, p2.ptr, p2.stride,
+                       num_slots, c.width, c.height, d_sad);
+}
+
 void launch_binomial_temporal_smooth(const GpuPlane* const* frames, int tr0,
-                                     GpuPlane& dst, float scene_thresh, hipStream_t stream) {
+                                     GpuPlane& dst, const unsigned long long* d_sad,
+                                     long long luma_pixels, float scene_thresh,
+                                     hipStream_t stream) {
     dim3 block(32, 8);
     dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
+
+    // Frame SAD limit in the same fixed-point units as tr0_frame_sad_kernel (8-bit scale MAD * pixels)
+    const unsigned long long sad_limit = static_cast<unsigned long long>(
+        static_cast<double>(scene_thresh) * static_cast<double>(luma_pixels) *
+        static_cast<double>(TR0_SAD_FIXED_SCALE));
 
     if (tr0 <= 0) {
         launch_copy_plane(*frames[0], dst, stream);
@@ -416,7 +535,7 @@ void launch_binomial_temporal_smooth(const GpuPlane* const* frames, int tr0,
                            frames[0]->ptr, frames[0]->stride,
                            frames[1]->ptr, frames[1]->stride,
                            frames[2]->ptr, frames[2]->stride,
-                           dst.ptr, dst.stride, dst.width, dst.height, scene_thresh);
+                           dst.ptr, dst.stride, dst.width, dst.height, d_sad, sad_limit);
     } else {
         hipLaunchKernelGGL(binomial_tr0_2_kernel, grid, block, 0, stream,
                            frames[0]->ptr, frames[0]->stride,
@@ -424,7 +543,7 @@ void launch_binomial_temporal_smooth(const GpuPlane* const* frames, int tr0,
                            frames[2]->ptr, frames[2]->stride,
                            frames[3]->ptr, frames[3]->stride,
                            frames[4]->ptr, frames[4]->stride,
-                           dst.ptr, dst.stride, dst.width, dst.height, scene_thresh);
+                           dst.ptr, dst.stride, dst.width, dst.height, d_sad, sad_limit);
     }
 }
 
@@ -522,14 +641,24 @@ void launch_keep_only_bob_shimmer_fixes(const GpuPlane& input, const GpuPlane& r
 void launch_srch_clip_pp(const GpuPlane& repair0, const GpuPlane& bobbed,
                          GpuPlane& dst, GpuPlane& tmp, int pp_mode,
                          float luma_str, float luma_amp, bool apply_luma_rebuild,
-                         hipStream_t stream) {
+                         hipStream_t stream, bool tv_range, bool apply_chroma_expand) {
     dim3 block(32, 8);
     dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
+
+    // DitherLumaRebuild is active only when Str != 1 (QTGMC "Amp: active when Str is different from 1.0")
+    const bool rebuild_active = fabsf(luma_str - 1.0f) > 1e-4f;
+    int rebuild_mode = 0;
+    if (rebuild_active) {
+        if (apply_luma_rebuild)                    rebuild_mode = 1;
+        else if (apply_chroma_expand && tv_range)  rebuild_mode = 2;
+    }
+
     if (pp_mode <= 0) {
-        if (apply_luma_rebuild && fabsf(luma_str - 1.0f) > 1e-4f) {
+        if (rebuild_mode != 0) {
             hipLaunchKernelGGL(luma_rebuild_only_kernel, grid, block, 0, stream,
                                repair0.ptr, repair0.stride, dst.ptr, dst.stride,
-                               dst.width, dst.height, luma_str, luma_amp);
+                               dst.width, dst.height, luma_str, luma_amp,
+                               rebuild_mode, tv_range);
         } else {
             launch_copy_plane(repair0, dst, stream);
         }
@@ -542,7 +671,7 @@ void launch_srch_clip_pp(const GpuPlane& repair0, const GpuPlane& bobbed,
                        tmp.ptr, tmp.stride, repair0.ptr, repair0.stride,
                        bobbed.ptr, bobbed.stride, dst.ptr, dst.stride,
                        dst.width, dst.height, pp_mode,
-                       luma_str, luma_amp, apply_luma_rebuild);
+                       luma_str, luma_amp, rebuild_mode, tv_range);
 }
 
 void launch_build_pyramid(const GpuPlane& base, GpuPyramid& pyr, hipStream_t stream) {

@@ -48,7 +48,8 @@ EdiMode parse_edi_mode(const std::string& name) {
     if (k == "edi" || k == "eedi")                           return EdiMode::EDI;
     if (k == "nnedi3" || k == "nnedi")                       return EdiMode::NNEDI3;
     if (k == "bwdif")                                        return EdiMode::BWDIF;
-    if (k == "yadif" || k == "repyadif")                     return EdiMode::Yadif;
+    if (k == "yadif")                                        return EdiMode::Yadif;
+    if (k == "repyadif")                                     return EdiMode::RepYadif;
     if (k == "bob")                                          return EdiMode::Bob;
     if (k == "bwdif+nnedi3" || k == "bwdifnnedi3" ||
         k == "hybrid" || k == "cqtgmc")                      return EdiMode::BwdifNnedi3;
@@ -65,6 +66,7 @@ std::string edi_mode_name(EdiMode m) {
         case EdiMode::Bob:         return "Bob";
         case EdiMode::BwdifNnedi3: return "BWDIF+NNEDI3";
         case EdiMode::BwdifEdi:    return "BWDIF+EDI";
+        case EdiMode::RepYadif:    return "RepYadif";
     }
     return "EDI";
 }
@@ -177,8 +179,11 @@ void QTGMCParams::resolve() {
 
     if (tr0 < 0) tr0 = T_TR0[p];
     if (tr1 < 0) tr1 = T_TR1[p];
+    // QTGMC.avsi:315,381 / qtgmc.py:509: TR2 defaults to at least 1 with SourceMatch,
+    // but only when the user did not set TR2 explicitly (an explicit --tr2 0 is kept).
+    const bool tr2_user = (tr2 >= 0);
     if (tr2 < 0) tr2 = T_TR2[p];
-    if (source_match > 0 && tr2 == 0) tr2 = 1;
+    if (!tr2_user && source_match > 0 && tr2 == 0) tr2 = 1;
 
     tr0 = std::clamp(tr0, 0, 2);
     tr1 = std::clamp(tr1, 0, 2);
@@ -202,7 +207,7 @@ void QTGMCParams::resolve() {
         if (p == 10) {
             edi_mode = EdiMode::Bob;
         } else if (p == 9) {
-            edi_mode = EdiMode::Yadif;
+            edi_mode = EdiMode::RepYadif;   // QTGMC.avsi:320 (UltraFast -> "RepYadif")
         } else {
             edi_mode = nnedi3_weights_path.empty() ? EdiMode::EDI : EdiMode::NNEDI3;
         }
@@ -270,10 +275,13 @@ void QTGMCParams::resolve() {
     if (noise_tr < 0)              noise_tr        = T_NTR[np];
     if (!stabilize_noise_override) stabilize_noise = T_Stab[np];
 
+    // QTGMC.avsi:410-414 / qtgmc.py:531-537. noise_process < 0 means "not given by the user";
+    // an explicit --noise-process 0 is >= 0 and is never overridden by the preset default.
     if (noise_process < 0) {
-        if (ez_denoise > 0.0f)         noise_process = 1;
-        else if (ez_keep_grain > 0.0f) noise_process = 2;
-        else                           noise_process = 0;
+        if (ez_denoise > 0.0f)                                        noise_process = 1;
+        else if (ez_keep_grain > 0.0f)                                noise_process = 2;
+        else if (preset == Preset::Placebo || preset == Preset::VerySlow) noise_process = 2;
+        else                                                          noise_process = 0;
     }
     if (show_noise > 0.0f) {
         noise_process = 2;

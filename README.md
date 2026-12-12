@@ -14,7 +14,8 @@ High-performance, standalone GPU C++ reimplementation of the **QTGMC** motion-co
   - `BWDIF+NNEDI3` / `BWDIF+EDI`: Hybrid 4-field BWDIF with GPU NNEDI3/EDI spatial fallback (`cqtgmc.py` style).
   - `EDI`: Built-in GPU Structure-Tensor Multi-Angle Edge-Directed Cubic interpolator (zero external weight files required).
   - `BWDIF`: Authentic 4-field Bob Weaver Deinterlacing Filter on GPU.
-  - `Yadif`: 4-field spatial-temporal Yadif (+ `RepYadif` on `UltraFast`).
+  - `Yadif`: 4-field spatial-temporal Yadif, mode 3 (no spatial interlacing check).
+  - `RepYadif` (`UltraFast` default): Yadif mode 3 + luma-only `Repair(…, 2, 0)` against the Bob clip (a distinct mode, not an alias of `Yadif`; chroma is left untouched).
   - `Bob`: Exact field-aligned Catmull-Rom Bob (`sh_Bob(0, 0.5)`).
 - **GPU Noise Processing (`--ez-denoise`, `--ez-keep-grain`, `--denoiser`):**
   - `fft3d` & `dfttest`: Zero-atomic fused LDS `16×16×T` 3D-FFT / 3D-DFT Wiener filter (`T = 1, 3, 5`) with precomputed twiddles and exact raised-cosine 50% overlap partition of unity.
@@ -23,6 +24,13 @@ High-performance, standalone GPU C++ reimplementation of the **QTGMC** motion-co
 - **M_QTGMC Shared-Pyramid Multi-Pass ME Fusion (`--me-fusion`, `--fusion-mode`):**
   - Computes `Bob`, `EDI/NNEDI3`, `TR0/Rep0`, denoising, and search pyramids (`PP` & `NoPP`) **once per field** and shares them across `2×` (`low`), `4×` (`medium` = `M_QTGMC`), or `8×` (`high` = `M_QTGMC_high`) motion-estimation branches (`bs=8`/`bs=16` × `PP`/`NoPP` × `TrueMotion`).
   - Single-pass GPU pixel fusion supporting `mostdiff` (`M_QTGMC smode=0`), `median` (`M_QTGMC smode=1`), and `adaptive` (outlier-rejected consensus).
+- **QTGMC-Faithful Defaults & Edge Cases:**
+  - `Placebo` and `VerySlow` default to `NoiseProcess=2` (grain extract & restore, as in QTGMC); disable with `--noise-process 0`.
+  - `--source-match >= 1` raises `TR2` to at least 1 only when `--tr2` is not given; an explicit `--tr2 0` is kept.
+  - `NoiseProcess=1` + `--lossless` / `--source-match`: the denoised clip is used as the source-line reference, so the noise is not re-injected.
+  - `DitherLumaRebuild` follows the input `color_range`: limited/unspecified → TV-range curve (+ TV→PC chroma expansion on the search clip when `ChromaMotion` is on); full/pc → full-range curve. `--luma-str 1` disables it.
+  - With `ChromaMotion` on, `th_scd1` / `th_sad1` / `th_sad2` are scaled ×1.5 (MVTools chroma SAD convention).
+  - `TR0` pre-filter smoothing uses frame-level scene-change detection (`28/255` mean luma difference) so hard cuts do not bleed into the motion-search clip.
 - **Direct FFmpeg & Y4M Pipe I/O:** Reads/writes `.mkv`, `.mp4`, `.mov`, `.ts`, `.m2ts`, `.mpg`, `.y4m`, or stdin/stdout (`-`) directly.
 
 ## Build
@@ -81,3 +89,12 @@ ffmpeg -i input.mkv -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe - \
 # Combined M_QTGMC 4x ME Fusion + GPU 3D-FFT Denoising + Profiler
 ./build/qtgmc-hip --benchmark --profile --preset Slower --me-fusion medium --ez-denoise 2.5 --bench-size 1920x1080
 ```
+
+## Tests
+
+```bash
+tests/run_tests.sh                       # ROCm build (./build/qtgmc-hip)
+tests/run_tests.sh ./build-cuda/qtgmc-hip
+```
+
+Runs CLI validation, synthetic benchmarks, effective-`[Config]` regressions (EDI modes, preset noise defaults, `SourceMatch`/`TR2`), a synthetic scene-cut check for `TR0` SCD and, when `../testvid_outputs` is present, real-clip PSNR thresholds, `NoiseProcess=1` + `Lossless`/`SourceMatch`, `RepYadif` vs `Yadif` (luma-only repair) and metadata/Y4M round-trips. All temporary files live in a `mktemp -d` directory that is removed on exit.
