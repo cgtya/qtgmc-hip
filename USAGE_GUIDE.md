@@ -1,268 +1,337 @@
-# `qtgmc-hip` Kullanım ve Ayar Rehberi (Çözünürlük & İçerik Türüne Göre)
+# qtgmc-hip Usage Guide
 
-Bu rehber, **`qtgmc-hip`** (AMD ROCm/HIP & NVIDIA CUDA GPU Deinterlacer) üzerinde farklı çözünürlüklerdeki (SD / 720p / 1080p / 4K) ve farklı içerik türlerindeki videolar için hangi presetlerin ve detaylı parametrelerin en iyi sonucu verdiğini, yapılan gerçek ölçüm ve görsel testlere dayanarak özetler.
+`qtgmc-hip` is a standalone GPU video deinterlacer for AMD ROCm/HIP and NVIDIA CUDA that runs the QTGMC pipeline natively in VRAM from input unpacking to output packing. This guide covers build setup, preset selection, every CLI flag, key tuning knobs, recipes, benchmarks, and troubleshooting.
 
-### Derleme (AMD ROCm ve NVIDIA CUDA)
+---
+
+## 1. Quick Start
+
+### Build Requirements and Commands
+
+Requirements: AMD RDNA 1 to RDNA 4 with ROCm/HIP or NVIDIA Turing SM 7.5 to Blackwell with CUDA, FFmpeg development libraries `libavformat`, `libavcodec`, and `libavutil`, CMake, Ninja, a C++ compiler, and optionally `nnedi3_weights.bin` for neural `NNEDI3` interpolation.
+
 ```bash
-# AMD ROCm (RDNA 1-4 fat binary + RDNA 4 native):
-cmake -B build -G Ninja
+# AMD ROCm/HIP
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 
-# NVIDIA CUDA (Turing/Ampere/Ada/Hopper/Blackwell - ROCm gerektirmez!):
-cmake -B build-cuda -G Ninja -DQTGMC_BACKEND=CUDA
+# NVIDIA CUDA
+cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DQTGMC_BACKEND=CUDA
 cmake --build build-cuda -j
-# Tek RTX kart için hızlı derleme örneği (ör. RTX 40xx Ada = 89, RTX 50xx = 120):
-cmake -B build-cuda -G Ninja -DQTGMC_BACKEND=CUDA -DCMAKE_CUDA_ARCHITECTURES="native"
 ```
 
-> **Önemli Not — Alan Sırası (`--order`) ve Çıkış Kare Hızı (`--fps-divisor`):**
-> - Yayınların büyük çoğunluğu (DVD, HDV, 1080i TV, Blu-ray) **TFF (`--order tff`)**, standart DV / MiniDV kasetler ise **BFF (`--order bff`)** olur. Hareketler ileri-geri zıplıyorsa `--order bff` deneyin.
-> - Varsayılan `--fps-divisor 1` **çift kare hızı** (25i → 50p, 29.97i → 59.94p) üretir; en akıcı hareket budur. Orijinal kare hızında kalmak (25p / 29.97p) isterseniz `--fps-divisor 2` ekleyin.
-> - Kalite karşılaştırması veya arşivleme için `--crf 12` (veya kayıpsız `--codec ffv1`), günlük kullanım için `--crf 16` önerilir.
+For faster local builds, add `-DCMAKE_HIP_ARCHITECTURES=gfx1201` on ROCm or `-DCMAKE_CUDA_ARCHITECTURES=native` on CUDA.
+
+### Basic Command and Startup Check
+
+```bash
+./build/qtgmc-hip -i input_1080i.mkv -o output_1080p.mkv
+```
+
+With no extra flags, `qtgmc-hip` runs `--preset Slower`, auto-detects field order, outputs double-rate progressive frames, and encodes with `libx264` at `--crf 16`. Check stderr at startup to verify GPU detection, resolved settings, and detected input metadata:
+
+```text
+[GPU 0] AMD Radeon RX 9070 XT (gfx1201, 64 CUs, Wavefront 32, 16304 MiB VRAM)
+[Config] Preset=Slower | EdiMode=NNEDI3(16x6,nns=32,q=1,pscrn=2) | TR0/1/2=2/2/1 | Rep0/1/2=4/0/4 | BS=16 OV=8 SubPel=2 | SrchPP=3 LumaStr=2 CM=1 | SMode=2 SLMode=2 SLRad=1 Sbb=1 Sharp=1 | SrcMatch=0 Lossless=0 | FPSDiv=1
+[Input]  1920x1080 @ 30000/1001 fps (8-bit, TFF)
+[Done] Processed 600 fields -> 600 output frames in 4.12 s (145.63 out-fps)
+```
+
+### Runtime Defaults and Auto-Detection
+
+- Field order: `--order auto` reads decoded FFmpeg frame flags first, then falls back to container display-order metadata treating `BB` and `TB` as BFF and everything else as TFF. For Y4M inputs, `Ib` selects BFF and `It` or any other tag selects TFF. Override wrong tags with `--order tff` or `--order bff`.
+- Frame rate: `--fps-divisor 1` outputs double-rate progressive video such as 50p or 59.94p. `--fps-divisor 2` keeps every second frame for same-rate 25p or 29.97p output.
+- Formats and color metadata: supports FFmpeg containers and raw `.y4m` files or `-` pipes in `yuv420p`, `yuv422p`, and `yuv444p` at 8-bit, 10-bit, and 16-bit, processed internally in 32-bit float on a 0 to 255 scale. FFmpeg outputs preserve color primaries, transfer curve, matrix, chroma location, color range, and SAR. Y4M outputs always write `Ip`; Y4M inputs carry no color-range tag and are treated as limited TV range.
+- Default encoder: without `--codec`, FFmpeg output tries `libx264`, then `ffv1`, then the container default. Encoders whose names contain `264` or `265` receive `--crf` and encoder preset `fast`.
+- `nnedi3_weights.bin` lookup: expects the exact 13,574,928-byte `znedi3` weight file. Without `--nnedi3-weights`, `qtgmc-hip` searches next to the binary `<exe_dir>/nnedi3_weights.bin`, `<exe_dir>/../nnedi3_weights.bin`, `<exe_dir>/../znedi3/nnedi3_weights.bin`, and `<exe_dir>/../../znedi3/nnedi3_weights.bin`; then working directory paths `nnedi3_weights.bin`, `znedi3/nnedi3_weights.bin`, and `../znedi3/nnedi3_weights.bin`; then `/usr/share/qtgmc-hip/nnedi3_weights.bin`, `/usr/local/share/qtgmc-hip/nnedi3_weights.bin`, `/usr/lib/vapoursynth/nnedi3_weights.bin`, and `/usr/lib/x86_64-linux-gnu/vapoursynth/nnedi3_weights.bin`. If missing and `--edi` is not set, presets `Placebo` through `SuperFast` fall back to built-in `EDI`.
 
 ---
 
-## 1. Hızlı Karar Matrisi
+## 2. Presets
 
-| Çözünürlük | Video Türü | Önerilen Başlangıç Komutu (Özet) | Neden? |
-| :--- | :--- | :--- | :--- |
-| **360p–576i (SD)** | Temiz DVD / arşiv | `--preset Slower --edi BWDIF+NNEDI3 --source-match 2 --refine-motion --lossless 1` | En yüksek keskinlik, küçük nokta kontrastı koruması ve en düşük combing |
-| **360p–576i (SD)** | VHS / analog / gürültülü | `--preset Slower --edi NNEDI3 --ez-denoise 2.5 --denoiser dfttest --chroma-noise --border --source-match 1` | Analog parazit + renk gürültüsünü ME öncesinde temizler, kenar titreşimini keser |
-| **720i / 1080i (HD)** | Genel en iyi kalite ("Altın Ayar") | `--preset Slower --edi BWDIF+NNEDI3 --source-match 2 --refine-motion --lossless 1` | FFmpeg BWDIF'ten +0.6 dB daha yüksek PSNR, %89 nokta kontrastı, ~95–100 GPU FPS |
-| **720i / 1080i (HD)** | Hızlı dönüştürme / canlıya yakın | `--preset Fast --edi BWDIF+NNEDI3` | ~220–270 GPU FPS (1080p), çok yüksek VMAF (98.8–99.6), hafif ve keskin |
-| **720i / 1080i (HD)** | Film / doğal grenli kaynak | `--preset Slower --edi BWDIF+NNEDI3 --source-match 2 --ez-keep-grain 0.8 --stabilize-noise --lossless 1` | Film grenini plastikleştirmeden korur ve zamansal olarak sabitler |
-| **720i / 1080i (HD)** | Çok karmaşık/hızlı spor & aksiyon | `--preset Slower --edi BWDIF+NNEDI3 --me-fusion medium --fusion-mode adaptive --lossless 1` | 4 farklı ME ölçeğiyle zorlu çapraz hareketlerde blok hatasını en aza indirir (`--me-fusion` ile `--source-match` birlikte kullanılamaz) |
-| **2160i (4K UHD)** | Hızlı + çok yüksek kalite (Önerilen) | `--preset Fast --edi BWDIF+NNEDI3 --block-size 32` | RX 9070 XT'de **60–75 GPU FPS** (gerçek zamanlı!), yüksek VMAF (99.1+) |
-| **2160i (4K UHD)** | Maksimum arşiv kalitesi | `--preset Slower --edi BWDIF+NNEDI3 --block-size 32 --refine-motion --source-match 2 --lossless 1` | 4K hareket genliğine uygun 32→16 ME ızgarası + kayıpsız kaynak satırı |
-| **Her Çözünürlük** | Anime / çizgi film / keskin hatlar | `--preset Slower --edi NNEDI3 --nsize 1 --nns 2 --qual 2 --source-match 2 --sharpness 0.5 --svthin 0.5` | Saf NNEDI3 çapraz çizgilerde merdivenlenmeyi yok eder, `SVThin` çizgi kalınlaşmasını engeller |
+Named values across CLI options ignore case, spaces, hyphens, and underscores.
+
+| Preset | `TR0` | `TR1` | `TR2` | `Rep0` | `Rep2` | NNEDI3 Window / Neurons | `SubPel` | `BS` / `OV` | `CM` | `Precise` | Default `EdiMode` | Default `NoiseProcess` |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: | :--- | :--- | :--- | :--- | ---: |
+| `Placebo` | 2 | 2 | 3 | 4 | 4 | `16x6` / 64 | 2 | 16 / 8 | On | On | `NNEDI3` or `EDI` | 2 |
+| `VerySlow` | 2 | 2 | 2 | 4 | 4 | `16x6` / 64 | 2 | 16 / 8 | On | On | `NNEDI3` or `EDI` | 2 |
+| `Slower` | 2 | 2 | 1 | 4 | 4 | `16x6` / 32 | 2 | 16 / 8 | On | Off | `NNEDI3` or `EDI` | 0 |
+| `Slow` | 2 | 1 | 1 | 4 | 4 | `16x6` / 32 | 2 | 16 / 8 | Off | Off | `NNEDI3` or `EDI` | 0 |
+| `Medium` | 2 | 1 | 1 | 3 | 4 | `16x4` / 32 | 1 | 16 / 8 | Off | Off | `NNEDI3` or `EDI` | 0 |
+| `Fast` | 2 | 1 | 0 | 3 | 4 | `16x4` / 16 | 1 | 16 / 8 | Off | Off | `NNEDI3` or `EDI` | 0 |
+| `Faster` | 1 | 1 | 0 | 0 | 4 | `8x4` / 16 | 1 | 32 / 16 | Off | Off | `NNEDI3` or `EDI` | 0 |
+| `VeryFast` | 1 | 1 | 0 | 0 | 4 | `8x4` / 16 | 1 | 32 / 8 | Off | Off | `NNEDI3` or `EDI` | 0 |
+| `SuperFast` | 1 | 1 | 0 | 0 | 3 | `8x4` / 16 | 1 | 32 / 8 | Off | Off | `NNEDI3` or `EDI` | 0 |
+| `UltraFast` | 1 | 1 | 0 | 0 | 3 | `8x4` / 16 | 1 | 32 / 8 | Off | Off | `RepYadif` | 0 |
+| `Draft` | 0 | 1 | 0 | 0 | 0 | `8x4` / 16 | 1 | 32 / 8 | Off | Off | `Bob` | 0 |
+
+Preset guidance:
+
+- `Slower` is the default and best starting point for SD and HD footage, enabling `TR1=2`, half-pixel ME, and `ChromaMotion`.
+- `Fast` skips final `TR2` smoothing and works well for fast batch runs or 4K UHD when paired with `--edi BWDIF+NNEDI3`.
+- `Placebo` and `VerySlow` enable `NoiseProcess=2` by default to extract and restore grain; pass `--noise-process 0` to disable automatic grain processing on those presets. `Placebo` also raises `SLRad=3` and `Sbb=3`.
+- `SuperFast`, `UltraFast`, and `Draft` disable sharpness limiting `SLMode=0`. `Draft` also sets `SMode=0` and `SrchClipPP=0`, uses `Bob`, and cannot be combined with `--source-match`.
 
 ---
 
-## 2. Çözünürlüğe Göre Detaylı Rehber ve Hazır Komutlar
+## 3. Complete CLI Flag Reference
 
-### A. SD ve Düşük Çözünürlük (360p, 480i NTSC, 576i PAL)
+### Input, Output, and Field Handling
 
-Düşük çözünürlükte her satır görüntünün büyük bir yüzdesini taşır. Özellikle 1–2 piksellik küçük detaylar (yazılar, ince ışık noktaları, desenler) interlacing yüzünden bir alanda var olup diğer alanda kaybolur.
-- **`Lossless=0` (`Slower` varsayılanı)** kaynak satırları da zamansal yumuşatmadan geçirdiği için küçük noktaların kontrastını ~%35–40 düşürebilir ve birbirine yakın iki noktayı birleştirebilir.
-- **Küçük detay ve keskinlik önemliyse** mutlaka `--lossless 1` ekleyin.
-- **Eski analog kaynaklarda** kenar satırlarında titreşim çok yaygındır → `--border` açın.
+| Flag | Values and Default | What It Does |
+| :--- | :--- | :--- |
+| `-i`, `--input` | Path or `-` | Input video in any FFmpeg container, `.y4m`, or `-` for Y4M stdin. Required unless `--benchmark` is set. |
+| `-o`, `--output` | Path or `-` | Output video container, `.y4m`, or `-` for Y4M stdout. Required unless `--benchmark` is set. |
+| `--codec` | FFmpeg encoder, default `libx264` | Selects output encoder for non-Y4M files, such as `libx264`, `libx265`, or `ffv1`. |
+| `--crf` | Integer, default `16` | Constant Rate Factor applied to `264` and `265` encoders. Lower values raise quality and bitrate. |
+| `--order` | `auto`, `tff`, `bff`, default `auto` | Sets input field order. `auto` inspects frame flags or container/Y4M metadata and defaults to TFF. |
+| `--fps-divisor` | Integer `>= 1`, default `1` | Divides double-rate progressive output fps: `1` gives 50p/59.94p, `2` gives 25p/29.97p. |
 
-#### 1) Temiz SD (DVD, stüdyo çekimi, küçük detaylı sahneler)
+### Presets and Spatial Interpolation
+
+| Flag | Values and Default | What It Does |
+| :--- | :--- | :--- |
+| `--preset` | `Placebo` to `Draft`, default `Slower` | Sets the overall quality and speed profile. |
+| `--edi` | `NNEDI3`, `BWDIF+NNEDI3`, `BWDIF+EDI`, `EDI`, `BWDIF`, `Yadif`, `RepYadif`, `Bob` | Selects the spatial interpolator. Defaults to `NNEDI3` with weights, `EDI` without weights, `RepYadif` on `UltraFast`, and `Bob` on `Draft`. |
+| `--nnedi3-weights` | File path | Explicit path to `nnedi3_weights.bin`, overriding automatic lookup. |
+| `--nsize` | `0` to `6`, preset default | NNEDI3 sampling window: `0`=`8x6`, `1`=`16x6`, `2`=`32x6`, `3`=`48x6`, `4`=`8x4`, `5`=`16x4`, `6`=`32x4`. |
+| `--nns` | `0` to `4`, preset default | NNEDI3 neuron count: `0`=16, `1`=32, `2`=64, `3`=128, `4`=256. |
+| `--qual` | `1` or `2`, default `1` | NNEDI3 predictor ensemble passes. `2` averages two networks for smoother diagonals at roughly 2x NNEDI3 cost. |
+| `--pscrn` | `0` to `4`, default `2` | NNEDI3 prescreener: `0`=none, `1`=old, `2`=new L0, `3`=new L1, `4`=new L2. |
+| `--etype` | `0` or `1`, default `0` | NNEDI3 weight training error model: `0`=ABS, `1`=MSE. |
+
+### Temporal Radii, Repair, Sharpness, and Edges
+
+| Flag | Values and Default | What It Does |
+| :--- | :--- | :--- |
+| `--tr0` | `0` to `2`, preset default | Temporal binomial radius for pre-filtering the bobbed motion-search clip. |
+| `--tr1` | `0` to `2`, preset default | Temporal radius of main motion-compensated binomial smoothing; also sets `MatchTR1` in SourceMatch. |
+| `--tr2` | `0` to `3`, preset default | Temporal radius of the final MDegrain stage. Rises from `0` to `1` under `--source-match >= 1` unless `--tr2 0` is passed explicitly. |
+| `--rep0` | `0` to `7`, preset default | Shimmer repair strength after `TR0` to stop moving objects from ghosting in the search clip. Clamped to `0` when `TR0=0`. |
+| `--rep2` | `0` to `7`, preset default | Shimmer repair strength after `TR2` to bound final MDegrain changes in moving areas. |
+| `--sharpness` | Float, default `1.0`, or `0.2` with SourceMatch | Resharpening strength. `0.0` disables resharpening and back-blending. |
+| `--svthin` | Float, default `0.0` | Thins 1-pixel vertically thickened horizontal lines. Typical range `0.5` to `1.0`. |
+| `--border` | Flag, off by default | Pads 4 rows at top and bottom during processing to prevent top/bottom scanline flicker without changing output dimensions. |
+
+### Motion Estimation, Luma Rebuild, and ME Fusion
+
+| Flag | Values and Default | What It Does |
+| :--- | :--- | :--- |
+| `--luma-str` | Finite float, default `2.0` | `DitherLumaRebuild` shadow contrast boost on the internal motion-search clip. `1.0` disables luma rebuild and TV-to-PC search chroma expansion. |
+| `--luma-amp` | Finite float `> 0`, default `0.0625` | Curve amplitude for `DitherLumaRebuild`. |
+| `--refine-motion` | Flag, off by default | Adds an `MRecalculate` second ME pass at half block size for sharper moving edges. Ignored when `--me-fusion` is active. |
+| `--subpel` | `1`, `2`, or `4`, preset default | Motion vector subpixel accuracy: `1`=full-pixel, `2`=half-pixel, `4`=quarter-pixel. |
+| `--block-size` | `8`, `16`, or `32`, preset default | Motion estimation block size in pixels. Use `16` for SD/HD and `32` for 4K UHD. |
+| `--me-fusion` | `off`, `low`, `medium`, `high`, default `off` | Runs shared-pyramid multi-pass ME across 2, 4, or 8 branches and fuses per pixel. Incompatible with `--source-match >= 1`. |
+| `--fusion-mode` | `mostdiff`, `median`, `adaptive`, default `mostdiff` | Per-pixel branch selector for `--me-fusion`: sharpest deviation, median with Bob tie-break, or outlier-rejected adaptive blend. |
+
+### SourceMatch and Lossless
+
+| Flag | Values and Default | What It Does |
+| :--- | :--- | :--- |
+| `--source-match` | `0` to `3`, default `0` | SourceMatch detail recovery: `0`=off, `1`=basic, `2`=refined, `3`=twice-refined. Incompatible with `Draft` and `--me-fusion`. |
+| `--match-preset` | `Placebo` to `UltraFast`, default 3 steps faster than `--preset` | Sets main interpolation NNEDI3 preset during SourceMatch. Cannot be slower than `--preset`; rejects `Draft`. |
+| `--match-preset2` | `Placebo` to `UltraFast`, default 2 steps faster than `--match-preset` | Sets refined-match NNEDI3 preset for `--source-match 2` and `3`. Rejects `Draft`. |
+| `--match-edi` | Any `--edi` mode | Sets the main interpolation EDI pass during SourceMatch while `--edi` drives the base match. Defaults to `--edi`, or `Yadif` when `--match-preset` is `UltraFast`. |
+| `--match-edi2` | Any `--edi` mode | Sets the refined difference interpolator for `--source-match 2` and `3`. Defaults to `NNEDI3`, or `Bob` when `--match-preset2` is `UltraFast`. |
+| `--match-tr2` | `0`, `1`, or `2`, default `1` | Temporal MDegrain radius for refined SourceMatch passes. `0` takes the direct `match2Edi` shortcut. |
+| `--match-enhance` | Float, default `0.5` | Pre-sharpening strength applied to `match1` before computing the refined difference in levels 2 and 3. |
+| `--lossless` | `0`, `1`, or `2`, default `0` | Re-inserts original source scanlines: `0`=off, `1`=exact injection at pipeline end, `2`=injection before resharpening. |
+
+### Noise Processing and Grain Restoration
+
+| Flag | Values and Default | What It Does |
+| :--- | :--- | :--- |
+| `--ez-denoise` | Float `> 0`, default `0.0` | Sets `NoiseProcess=1`, `--sigma` to this value, and restore weights to `0.0`. Typical range `1.5` to `4.0`. Mutually exclusive with `--ez-keep-grain`. |
+| `--ez-keep-grain` | Float `> 0`, default `0.0` | Sets `NoiseProcess=2`, `--sigma` to 4x this value, and proportional restore weights. Typical range `0.5` to `1.5`. Mutually exclusive with `--ez-denoise`. |
+| `--noise-process` | `0`, `1`, or `2`, preset default | Manual noise mode: `0`=off, `1`=denoise before deinterlacing, `2`=extract before deinterlacing and restore after. `Placebo` and `VerySlow` default to `2`. |
+| `--noise-preset` | `Faster`, `Fast`, `Medium`, `Slow`, `Slower`, default `Fast` | Sets default `--denoiser`, `DenoiseMC`, `--noise-tr`, and `--stabilize-noise`. |
+| `--denoiser` | `fft3d`, `dfttest`, `nlmeans`, from `--noise-preset` | Overrides the GPU denoiser algorithm. |
+| `--sigma` | Float, default `2.0` or from EZ flags | Denoiser strength. Higher values strip more noise at greater risk of softening texture. |
+| `--noise-tr` | `0`, `1`, or `2`, from `--noise-preset` | Temporal denoiser radius: `0`=1 frame, `1`=3 frames, `2`=5 frames. |
+| `--denoise-mc` | Flag, from `--noise-preset` | Enables motion-compensated temporal denoising to avoid smearing moving detail. |
+| `--no-denoise-mc` | Flag | Forces motion-compensated temporal denoising off even if `--noise-preset` enables it. |
+| `--chroma-noise` | Flag, off by default | Extends denoising and restoration to U and V chroma planes. Useful for VHS and analog captures. |
+| `--grain-restore` | Float, mode default | Fraction of extracted grain restored before `TR2`. Defaults: `0.7` manual NP1, `0.3` manual NP2, `0.0` `--ez-denoise`, `0.3 * sqrt` of `--ez-keep-grain`. |
+| `--noise-restore` | Float, mode default | Fraction of extracted noise restored after `TR2`. Defaults: `0.3` manual NP1, `0.1` manual NP2, `0.0` `--ez-denoise`, `0.1 * sqrt` of `--ez-keep-grain`. |
+| `--stabilize-noise` | Flag, from `--noise-preset` | Motion-compensated temporal stabilization of restored grain. Active only when `NoiseProcess > 0` and `grain_restore + noise_restore > 0`. |
+| `--show-noise` | Float `> 0`, default `0.0` | Diagnostic view forcing `NoiseProcess=2` and `noise_restore=1.0`, displaying amplified extracted noise around gray 128. |
+
+### GPU Selection, Profiling, Benchmarking, and Help
+
+| Flag | Values and Default | What It Does |
+| :--- | :--- | :--- |
+| `--device` | Integer GPU index, default `0` | Selects the HIP or CUDA GPU device index. |
+| `--profile` | Flag, off by default | Prints per-stage GPU timings in milliseconds and percentages on exit. |
+| `--benchmark` | Flag, off by default | Runs a synthetic in-memory GPU benchmark with zero disk I/O and prints `[Ring]` sizes and throughput. |
+| `--bench-size` | `WxH`, default `1920x1080` | Resolution used for `--benchmark`. |
+| `--bench-frames` | Integer, default `120` | Number of synthetic interlaced input frames processed by `--benchmark`. |
+| `-h`, `--help` | Flag | Prints CLI usage and exits. |
+
+---
+
+## 4. How Key Setting Groups Work
+
+### Spatial Interpolation and `--edi`
+
+- `BWDIF+NNEDI3`: best general-purpose choice for clean real-world SD, HD, and 4K footage. Weaves static regions across four fields for full vertical detail and switches to GPU `NNEDI3` on moving edges.
+- `NNEDI3`: pure neural spatial interpolator matching `znedi3`. Default for `Placebo` through `SuperFast` when `nnedi3_weights.bin` is found. Best for anime, crisp 2D graphics, and noisy VHS where temporal weaving can mistake noise for static detail.
+- `BWDIF+EDI` and `EDI`: use the built-in structure-tensor cubic `EDI` interpolator when `nnedi3_weights.bin` is absent.
+- `BWDIF`: standalone GPU four-field BWDIF. Fast and sharp on static detail, softer on moving diagonals than `BWDIF+NNEDI3`.
+- `RepYadif` vs `Yadif`: `Yadif` runs raw four-field Yadif mode 3 untouched on both luma and chroma. `RepYadif`, the `UltraFast` default, runs Yadif mode 3 plus luma-only Repair mode 2 against the Bob clip while leaving U and V untouched, suppressing stray luma artifacts.
+- `Bob`: Catmull-Rom field bobbing, default for `Draft`.
+- Tuning `NNEDI3`: raise `--nns 2` or `--qual 2` for cleaner anime diagonals; keep `--pscrn 2` for speed/quality balance or set `--pscrn 0` to run the network on every pixel; `--etype 1` selects MSE-trained weights over default ABS `0`.
+
+### SourceMatch 1-3 and Lossless 1-2
+
+SourceMatch compares the motion-compensated deinterlaced frame against original source scanlines and recovers softened detail without reintroducing combing.
+
+- Exact pipeline order:
+  - Level 1: `errorAdjust1` computes `match1Update` from `Source` and the `TR1` output, or passes `Source` directly when `--tr1 0` -> `MatchEdi` interpolates `match1Update` -> `MatchTR1` binomial MDegrain produces `match1`.
+  - Level 2: `match1Shp` pre-sharpens `match1` via `--match-enhance` -> `MakeDiff` against `Source` at `+128` -> `MatchEdi2` -> `MatchTR2` MDegrain produces `match2`, or skips MDegrain directly to `match2Edi` when `--match-tr2 0` -> `AddDiff` merges detail back.
+  - Level 3: when `--match-tr2 > 0`, `errorAdjust2` extrapolates `match2Edi` vs `match2` -> second `MatchTR2` MDegrain -> `AddDiff`.
+- Parameter swap: with `--source-match >= 1`, your `--edi`, `--nsize`, `--nns`, and `--qual` move to the base `MatchEdi` stage, while `--match-preset` and `--match-edi` drive the initial main interpolation pass.
+- Defaults and fallbacks: `--match-preset` defaults 3 steps faster than `--preset` and cannot be slower than `--preset`; `--match-preset2` defaults 2 steps faster than `--match-preset`. `--match-edi` defaults to `--edi` or `Yadif` at `UltraFast`. `--match-edi2` defaults to `NNEDI3` or `Bob` at `UltraFast`; if `nnedi3_weights.bin` is missing and nothing else strictly requires `NNEDI3`, default `MatchEdi2` falls back to `EDI` with a `[Warning]`. Inside `MatchEdi` and `MatchEdi2`, four-field modes fall back spatially: `BWDIF+NNEDI3` uses `NNEDI3`, and `BWDIF`, `BWDIF+EDI`, `Yadif`, and `RepYadif` use `EDI`.
+- Interactions and limits: enabling `--source-match >= 1` raises a preset `TR2=0` to `1` unless you explicitly pass `--tr2 0`, lowers default `--sharpness` from `1.0` to `0.2`, and disables `SLMode`. `--source-match >= 1` is incompatible with `--preset Draft` and `--me-fusion`; either combination exits with `[Error]`.
+- Lossless modes: `--lossless 0` smooths all scanlines for minimum shimmer. `--lossless 1` injects exact original scanlines at the very end for maximum contrast on small text and highlights. `--lossless 2` injects source scanlines before resharpening for a softer blend.
+
+### Noise Processing, Grain Restoration, and `--stabilize-noise`
+
+- Shortcuts: `--ez-denoise` runs `NoiseProcess=1` with `sigma` equal to the given value and zero restore weights. `--ez-keep-grain` runs `NoiseProcess=2` with `sigma` equal to 4x the given value, `grain_restore = 0.3 * sqrt` of strength, and `noise_restore = 0.1 * sqrt` of strength. Do not pass both together.
+- Manual mode: `--noise-process 0` turns noise handling off, which is required on `Placebo` and `VerySlow` if you want to skip their default `NoiseProcess=2`. Manual restore defaults are `0.7` / `0.3` for `NoiseProcess=1` and `0.3` / `0.1` for `NoiseProcess=2`.
+- Denoisers: `fft3d` for fast light digital noise, `dfttest` for clean moderate-to-heavy TV/DVD/VHS noise, `nlmeans` for heavy analog or low-light noise preserving texture. Add `--chroma-noise` for colored analog speckling. Use `--show-noise 8.0` to check whether real edges leak into the extracted noise before encoding.
+- `--stabilize-noise` rule: active only when `NoiseProcess > 0` and `grain_restore + noise_restore > 0`. Bare `--ez-denoise` leaves both restore weights at `0.0`, so stabilization stays off and `[Config]` prints `Stab=0`.
+- `NoiseProcess=1` source-line rule: when `NoiseProcess=1` is active, both `--source-match` and `--lossless` take their source scanlines from the denoised clip rather than raw noisy input so stripped noise is not re-injected.
+
+| `--noise-preset` | Default `--denoiser` | Default `DenoiseMC` | Default `--noise-tr` | Default `--stabilize-noise` |
+| :--- | :--- | :--- | ---: | :--- |
+| `Faster` | `fft3d` | Off | 0 | Off |
+| `Fast` | `fft3d` | Off | 1 | Off |
+| `Medium` | `dfttest` | Off | 1 | On |
+| `Slow` | `dfttest` | On | 1 | On |
+| `Slower` | `dfttest` | On | 2 | On |
+
+### Motion Estimation, `DitherLumaRebuild`, `TR0`, and ME Fusion
+
+- Block size and refinement: use `--block-size 16` for SD/HD and `32` for 4K UHD. `--subpel 2` fits most footage; `4` helps slow smooth pans. `--refine-motion` runs a half-block `MRecalculate` pass for cleaner moving boundaries and is automatically disabled when `--me-fusion` is active.
+- `DitherLumaRebuild`: boosts dark-region contrast on the internal motion-search clip only, using `--luma-str 2.0` and `--luma-amp 0.0625` by default. Limited or unspecified FFmpeg inputs and all Y4M inputs use the TV-range curve plus TV-to-PC search chroma expansion when `ChromaMotion` is on; full-range PC inputs use the PC-range curve without chroma expansion. Pass `--luma-str 1.0` to disable it.
+- `TR0` scene-cut detection: GPU frame-level mean luma difference against threshold `28/255` excludes cross-cut neighbors from the `TR0` binomial pre-filter.
+- `ChromaMotion`: enabled on `Slower`, `VerySlow`, and `Placebo` as `CM=1`. Includes U/V planes in block matching and scales internal `th_scd1`, `th_sad1`, and `th_sad2` thresholds by `1.5x` per MVTools conventions.
+- Multi-pass ME Fusion: `--me-fusion` shares spatial EDI and pyramids across parallel ME branches: `low` runs 2 branches `bs=8,16` with `PP`; `medium` runs 4 branches across `bs=8,16` and `PP`/`NoPP`; `high` runs 8 branches adding `TrueMotion` on/off. `--fusion-mode` chooses `mostdiff`, `median`, or outlier-rejected `adaptive`. Cannot be combined with `--source-match >= 1`; pair with `--lossless 1` instead.
+
+---
+
+## 5. Practical Recipes
+
+Clean broadcast or DVD:
+
 ```bash
-./qtgmc-hip -i input_sd.mkv -o output_sd.mp4 \
-  --preset Slower --edi BWDIF+NNEDI3 \
-  --source-match 2 --refine-motion --lossless 1 \
-  --crf 14
+./build/qtgmc-hip -i broadcast_1080i.mkv -o broadcast_1080p60.mkv \
+  --preset Slower --edi BWDIF+NNEDI3 --crf 16
 ```
-*Beklenen hız (RX 9070 XT): ~450–500 GPU FPS.*
 
-#### 2) Gürültülü VHS / Hi8 / MiniDV / Eski TV Kaydı
+Archival high-detail with SourceMatch 2 and Lossless FFV1, or swap `--codec ffv1` for `--crf 14`:
+
 ```bash
-./qtgmc-hip -i vhs_capture.mkv -o vhs_clean.mp4 \
-  --order bff \
-  --preset Slower --edi NNEDI3 --nns 2 \
+./build/qtgmc-hip -i master_1080i.ts -o master_1080p60.mkv \
+  --preset Slower --edi BWDIF+NNEDI3 --source-match 2 --refine-motion --lossless 1 --codec ffv1
+```
+
+Maximum SourceMatch 3 with wider refined temporal radius:
+
+```bash
+./build/qtgmc-hip -i master_1080i.mkv -o master_sm3.mkv \
+  --preset Slower --source-match 3 --match-tr2 2 --match-edi2 NNEDI3 --crf 14
+```
+
+Noisy VHS, Hi8, or MiniDV capture, swapping `--order bff` to `tff` if needed or `nlmeans --ez-denoise 3.5` for heavy static:
+
+```bash
+./build/qtgmc-hip -i vhs_capture.mkv -o vhs_clean.mkv \
+  --order bff --preset Slower --edi NNEDI3 --nns 2 \
   --ez-denoise 2.5 --denoiser dfttest --noise-preset Slow --chroma-noise \
-  --source-match 1 --border --svthin 0.5 \
-  --crf 14
-```
-- **Neden `--edi NNEDI3`?** Çok gürültülü VHS kayıtlarında BWDIF'in zamansal dokuması gürültüyü sabit sanıp hafif hayalet/tarak bırakabilir; saf `NNEDI3` + `DenoiseMC` (`--noise-preset Slow`) analog kasetlerde daha temiz kenar verir.
-- **Aşırı karıncalı/parazitli VHS için:** `--denoiser nlmeans --ez-denoise 3.5` (3D Non-Local Means uzamsal dokuyu daha iyi korur).
-- **Kasetin en üst/alt satırı titriyorsa:** `--border` aktif kalmalı.
-
-#### 3) Süper Yumuşak / Titremesiz SD (Shimmer giderme öncelikli)
-Eğer kaynakta çok fazla ince yatay çizgi (panjur, tuğla, şeritli gömlek) titreşiyorsa `--lossless 1` yerine `Lossless=0` + `SourceMatch=2` kullanın:
-```bash
-./qtgmc-hip -i shimmer_sd.mkv -o shimmer_smooth.mp4 \
-  --preset Slower --edi BWDIF+NNEDI3 \
-  --source-match 2 --refine-motion --svthin 0.5 \
-  --crf 14
+  --source-match 1 --border --svthin 0.5 --crf 14
 ```
 
----
+Film grain preservation with stabilized grain restoration:
 
-### B. HD ve Full HD (720i, 1080i)
-
-1080i, QTGMC'nin en verimli çalıştığı çözünürlüktür. `block-size 16` + `--refine-motion` (16×16 → 8×8) hareket sınırlarını çok hassas yakalar.
-
-#### 1) Genel Amaçlı "Altın Ayar" (Maksimum Sadakat + Sıfır Kontrast Kaybı)
 ```bash
-./qtgmc-hip -i input_1080i.mkv -o output_1080p.mp4 \
-  --preset Slower --edi BWDIF+NNEDI3 \
-  --source-match 2 --refine-motion --lossless 1 \
-  --crf 14
+./build/qtgmc-hip -i film_1080i.mkv -o film_1080p60.mkv \
+  --preset Slower --edi BWDIF+NNEDI3 --source-match 2 --refine-motion --lossless 1 \
+  --ez-keep-grain 0.8 --noise-preset Medium --stabilize-noise --crf 14
 ```
-*Ölçülen performans (1080p Jellyfish, RX 9070 XT): PSNR 44.13 dB (FFmpeg BWDIF'ten +0.61 dB yukarıda), SSIM 0.9858, VMAF 98.86, küçük nokta kontrastı %88.5, ~95–100 GPU FPS.*
 
-#### 2) Hızlı & Çok Temiz (Toplu İşleme / Günlük Kullanım)
+Fast sports and complex cross-motion using 4-branch ME Fusion and Lossless:
+
 ```bash
-./qtgmc-hip -i input_1080i.mkv -o output_1080p_fast.mp4 \
-  --preset Fast --edi BWDIF+NNEDI3 \
-  --crf 16
+./build/qtgmc-hip -i sports_1080i.mkv -o sports_1080p60.mkv \
+  --preset Slower --edi BWDIF+NNEDI3 --me-fusion medium --fusion-mode adaptive --lossless 1 --crf 14
 ```
-*Ölçülen performans: ~220–270 GPU FPS (gerçek zamanlının ~4× katı!), VMAF 98.8–99.6.*
-> İpucu: `Fast` preset'inde `TR2=0` olduğu için aşırı yumuşatma yapmaz; sadece son dokunuş için `--lossless 1` eklerseniz yüksek hızda neredeyse birebir kaynak kontrastı elde edersiniz.
 
-#### 3) Sinema / Belgesel / Doğal Film Grenini Koruma
+Anime and sharp 2D animation with 64-neuron dual-pass `NNEDI3`:
+
 ```bash
-./qtgmc-hip -i film_1080i.mkv -o film_1080p.mp4 \
-  --preset Slower --edi BWDIF+NNEDI3 \
-  --source-match 2 --refine-motion --lossless 1 \
-  --ez-keep-grain 0.8 --noise-preset Medium --stabilize-noise \
-  --crf 14
-```
-- `--ez-keep-grain` (`0.5` hafif, `1.0` orta, `1.5` güçlü): Deinterlacing öncesinde greni ayırır, hareket tahminini temiz görüntü üzerinde yapar ve işlem sonunda greni geri ekler.
-- `--stabilize-noise`: Geri eklenen grenin kareler arasında yanıp sönmesini azaltır.
-
-#### 4) Hızlı Spor / Karmaşık Çapraz Hareketler (M_QTGMC Fusion)
-```bash
-./qtgmc-hip -i sports_1080i.mkv -o sports_1080p.mp4 \
-  --preset Slower --edi BWDIF+NNEDI3 \
-  --me-fusion medium --fusion-mode adaptive \
-  --lossless 1 \
-  --crf 14
-```
-- `--me-fusion low` (2× geçiş) veya `medium` (4× geçiş): Hem 16×16 hem 8×8 blok boyutlarıyla, hem ön-filtreli hem ön-filtresiz hareket kestirimi yapıp piksel bazında en tutarlı sonucu seçer.
-- *Not:* `--me-fusion` aktifken kendi 16×16 + 8×8 birleşimini yaptığı için `--refine-motion` kullanmanıza gerek yoktur (otomatik devre dışı kalır).
-- *Not:* `--me-fusion`, `--source-match 1..3` ile **birlikte kullanılamaz** (`D3`): Fusion+SourceMatch kalite kapısını geçemediği için bu kombinasyon net bir `[Error]` ile reddedilir. Fusion'da kaynak sadakati için `--lossless 1` kullanın.
-
----
-
-### C. 4K UHD (2160i / 3840×2160)
-
-4K'da nesneler piksel cinsinden 1080p'ye göre **2× daha büyük** yer değiştirir ve her alanın piksel sayısı 4× artar:
-- 4K'da `Slower`'ın varsayılan `BS=16` ayarı büyük kamera hareketlerinde dar kalabilir ve agresif `TR1=2/TR2=1` ince 4K dokularını hafifçe yumuşatabilir.
-- Bu yüzden 4K'da ya **`Fast` + `BWDIF+NNEDI3`** (en iyi hız/VMAF dengesi) ya da **`Slower` + `--block-size 32` + `--refine-motion` + `--source-match 2` + `--lossless 1`** (32×32 kaba arama → 16×16 ince arama) önerilir.
-
-#### 1) 4K Önerilen Standart (Gerçek Zamanlı 60p Üstü + Yüksek VMAF)
-```bash
-./qtgmc-hip -i input_4k.mkv -o output_4k.mp4 \
-  --preset Fast --edi BWDIF+NNEDI3 --block-size 32 \
-  --crf 16
-```
-*Ölçülen performans (RX 9070 XT): **~60–75 GPU FPS**, SSIM 0.9918 (kayıpsız), VMAF 99.38.*
-
-#### 2) 4K Maksimum Arşiv Kalitesi
-```bash
-./qtgmc-hip -i input_4k.mkv -o output_4k_hq.mp4 \
-  --preset Slower --edi BWDIF+NNEDI3 \
-  --block-size 32 --refine-motion \
-  --source-match 2 --lossless 1 \
-  --crf 14
-```
-*Not: 4K'da encoder (`libx264` CPU) GPU'dan daha yavaş kalabilir. En hızlı arşivleme için `--codec libx265 --crf 16` veya GPU hardware encoder'a Y4M pipe (`-o - | ffmpeg -f yuv4mpegpipe -i - ...`) kullanabilirsiniz.*
-
----
-
-## 3. Özel İçerik Türlerine Göre İnce Ayarlar
-
-### Anime / Çizgi Film / Keskin 2D Çizgiler
-Anime ve 2D grafiklerde ince siyah konturların merdivenlenmemesi (aliasing) ve kalınlaşmaması en kritik konudur:
-```bash
-./qtgmc-hip -i anime.mkv -o anime_clean.mp4 \
+./build/qtgmc-hip -i anime_dvd.mkv -o anime_clean.mkv \
   --preset Slower --edi NNEDI3 --nsize 1 --nns 2 --qual 2 \
-  --source-match 2 --sharpness 0.5 --svthin 0.5 \
-  --crf 14
+  --source-match 2 --sharpness 0.5 --svthin 0.5 --crf 14
 ```
-- `--edi NNEDI3 --nns 2 --qual 2`: 64 nöronlu çift-ağ (ensemble) NNEDI3, eğik anime çizgilerinde en pürüzsüz sonucu verir.
-- `--sharpness 0.5`: Çizgi etrafında beyaz hare (ringing/halo) oluşmasını engeller (daha da yumuşak isterseniz `0.2`).
-- `--svthin 0.5`: Deinterlacing sonrası 1px kalınlaşan yatay çizgileri inceltir.
 
-### Karanlık Sahneler / Su Altı / Gece Çekimleri
-- `DitherLumaRebuild` varsayılan olarak açıktır (`--luma-str 2.0 --luma-amp 0.0625`). Hareket kestirimi sırasında karanlık bölgelerin kontrastını geçici olarak güçlendirir (çıkış görüntüsünün parlaklığını değiştirmez).
-- Aralık giriş dosyasının `color_range` bilgisinden otomatik algılanır: **limited / belirtilmemiş** → TV aralığı eğrisi (`ChromaMotion` açıkken arama klibinin kromasına TV→PC genişletmesi de uygulanır); **full / pc** → tam aralık eğrisi.
-- Çok parlak, yüksek kontrastlı gün ışığı sahnelerinde (ör. 4K dış çekim) kapatmak isterseniz `--luma-str 1.0` verebilirsiniz (kroma genişletmesi de kapanır).
-- Karanlık arka plandaki yıldız, su altı taneciği, şehir ışığı gibi küçük noktaların sönmemesi için **`--lossless 1`** kullanın.
+Fast 4K UHD conversion with 32x32 motion blocks:
 
-### Gürültü Giderme (`Denoiser` ve `Sigma` Seçimi)
-Doğru `--sigma` değerini gözle görerek seçmek için önce kısa bir klipte **`--show-noise`** kullanabilirsiniz:
 ```bash
-./qtgmc-hip -i noisy.mkv -o noise_preview.mp4 --ez-denoise 2.0 --show-noise 8.0
+./build/qtgmc-hip -i input_4k.mkv -o output_4k.mkv \
+  --preset Fast --edi BWDIF+NNEDI3 --block-size 32 --crf 16
 ```
-Ekranda gri zemin üzerinde **sadece karıncalanma/gürültü** görünüyorsa `sigma` idealdir; nesne kenarları ve yüz hatları belirgin şekilde görünmeye başladıysa `--ez-denoise` değerini düşürün.
 
-| Denoiser (`--denoiser`) | Karakteri | En Uygun Kullanım |
-| :--- | :--- | :--- |
-| `fft3d` | En hızlı 3D-FFT Wiener filtresi | Hafif–orta dijital gürültü (`--ez-denoise 1.0–2.0`) |
-| `dfttest` | Daha temiz 3D-DFT, bloklama yapmaz | Orta–yüksek TV/DVD/VHS gürültüsü (`--ez-denoise 2.0–3.5`) |
-| `nlmeans` | 3D Non-Local Means, ince dokuyu en iyi korur | Ağır analog/düşük ışık gürültüsü (`--ez-denoise 2.5–4.5`) |
+Same-rate 25p or 29.97p output:
 
-- Renkli karıncalanma (VHS/kaset) varsa `--chroma-noise` ekleyin.
-- Hareketli sahnelerde gürültü temizliğinin iz (ghosting) bırakmaması için `--denoise-mc` (veya `--noise-preset Slow` / `Slower`) kullanın.
-- `--ez-denoise` (`NoiseProcess=1`) ile birlikte `--lossless` veya `--source-match` kullanıldığında kaynak satırı referansı olarak **temizlenmiş** klip kullanılır; gürültü son aşamada geri eklenmez.
-- `--stabilize-noise`, gürültü işleme açık (`NoiseProcess` 1 veya 2) **ve** geri eklenen gürültü ağırlığı sıfırdan büyük (`--grain-restore` + `--noise-restore` > 0) olduğu sürece etkindir: ör. `--ez-keep-grain`, `--noise-process 1/2` veya `--ez-denoise` ile birlikte açık `--grain-restore` / `--noise-restore` > 0. Yalnızca çıplak `--ez-denoise` her iki geri yükleme ağırlığını `0` yaptığından onunla etkisiz kalır (`[Config]` satırında `Stab=0`).
-- `Placebo` ve `VerySlow` preset'leri QTGMC'deki gibi varsayılan olarak `NoiseProcess=2` (gren ayır & geri yükle) ile çalışır; istemiyorsanız `--noise-process 0` verin.
+```bash
+./build/qtgmc-hip -i input_2997i.mp4 -o output_2997p.mp4 --preset Medium --fps-divisor 2 --crf 16
+```
+
+Pipe 10-bit Y4M to `libx265`, or pipe 4K Y4M to Linux VAAPI HEVC:
+
+```bash
+ffmpeg -i input_1080i.mkv -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe - \
+  | ./build/qtgmc-hip -i - -o - --preset Slower \
+  | ffmpeg -f yuv4mpegpipe -i - -c:v libx265 -crf 18 output_10bit.mkv
+
+./build/qtgmc-hip -i input_4k.mkv -o - --preset Fast --edi BWDIF+NNEDI3 --block-size 32 \
+  | ffmpeg -f yuv4mpegpipe -i - -vaapi_device /dev/dri/renderD128 \
+    -vf 'format=nv12,hwupload' -c:v hevc_vaapi -qp 18 output_4k_hevc.mp4
+```
+
+Synthetic GPU benchmark with stage profiling:
+
+```bash
+./build/qtgmc-hip --benchmark --profile --preset Slower --bench-size 1920x1080 --bench-frames 120
+```
 
 ---
 
-## 4. Önemli Parametrelerin Pratik Sözlüğü
+## 6. RX 9070 XT Performance and Ring Reference
 
-| Parametre | Değerler | Ne Yapar? Ne Zaman Değiştirilir? |
-| :--- | :--- | :--- |
-| `--preset` | `Placebo`, `VerySlow`, `Slower` *(vars.)*, `Slow`, `Medium`, `Fast`, `Faster`, `VeryFast`, `SuperFast`, `UltraFast`, `Draft` | `TR0/TR1/TR2`, `Rep`, `NNEDI3` boyutu ve ME hassasiyetini toplu ayarlar. Pratikte **`Fast`** (hızlı/keskin) ve **`Slower`** (en dengeli kaliteli) işlerin %95'ini görür. `VerySlow`/`Placebo` hızı belirgin düşürürken çoğu videoda gözle görülür fark çok azdır; bu iki preset varsayılan olarak `NoiseProcess=2` açar (`--noise-process 0` ile kapatılır). |
-| `--edi` | `NNEDI3` *(vars.)*, `BWDIF+NNEDI3`, `BWDIF+EDI`, `EDI`, `BWDIF`, `Yadif`, `RepYadif`, `Bob` | **Çoğu gerçek video için `BWDIF+NNEDI3` en iyi seçimdir** (statik dokuda BWDIF keskinliği + harekette NNEDI3 temizliği). Anime ve çok gürültülü VHS için saf `NNEDI3` tercih edin. `Yadif` = mode 3 (uzamsal denetimsiz) düz Yadif; `RepYadif` (`UltraFast` varsayılanı) = mode 3 + Bob'a karşı yalnızca luma `Repair` mode 2 (kroma dokunulmaz) — ikisi ayrı modlardır. |
-| `--source-match` | `0` *(vars.)*, `1`, `2`, `3` | Tam QTGMC `SourceMatch` paritesi: çıktıyı orijinal kaynak alanlarla karşılaştırıp kaybedilen keskinliği geri yükler (ayrıntı: aşağıdaki *SourceMatch* bölümü). **`2`** en iyi kalite/hız noktasıdır (`Slower` 360p Jellyfish: SM0 38.52 → SM1 38.96 → **SM2 39.19** dB). **`3`** ek `errorAdjust2` + ikinci MDegrain geçişi yapar; sonuç içeriğe göre SM2 ile aynı düzeydedir (39.15 dB). `1+` açıkken `TR2=0` olan preset'lerde `TR2` otomatik `1`'e çıkar; açıkça verilen `--tr2 0` ise korunur. `--preset Draft` ve `--me-fusion` ile kullanılamaz. |
-| `--match-tr2` | `0`, `1` *(vars.)*, `2` | SM2/SM3 rafine eşleşmenin (`match2`/`match3`) MDegrain zamansal yarıçapı. `0` = doğrudan `match2Edi` kısayolu (en hızlı), `2` = daha güçlü zamansal stabilizasyon (daha fazla VRAM/süre). |
-| `--match-preset` / `--match-preset2` | `Placebo` … `UltraFast` | Ana interpolasyon (`MatchPreset`, vars. `--preset`'ten 3 adım hızlı) ve rafine eşleşme (`MatchPreset2`, vars. `MatchPreset`'ten 2 adım hızlı) preset'i. `--match-preset`, `--preset`'ten daha yavaş olamaz (reddedilir). |
-| `--match-edi` / `--match-edi2` | `--edi` modları | `MatchEdi` (ana interpolasyon; vars. `--edi`, `MatchPreset=UltraFast` iken `Yadif`; kullanıcının `--edi` değeri temel eşleşmeyi/`match1Edi`'yi sürer) ve `MatchEdi2` (ikinci geçiş `SM≥2` fark interpolasyonu; vars. `NNEDI3`, `MatchPreset2=UltraFast` iken `Bob`). 4-alanlı modlar uzamsal yedeğe düşer (`BWDIF+NNEDI3` → `NNEDI3`, diğerleri → `EDI`). |
-| `--lossless` | `0` *(vars.)*, `1`, `2` | **`1`**: İşlem sonunda orijinal kaynak satırlarını birebir geri yerleştirir → **küçük nokta/yazı kontrastını ve ince dokuyu maksimum korur** (en yüksek PSNR/SSIM). **`2`**: Keskinleştirme öncesinde yerleştirir (daha yumuşak geçiş). **`0`**: Tüm satırları zamansal yumuşatır (en düşük titreşim, ama ince detay kontrastı düşer). |
-| `--refine-motion` | *(bayrak)* | `MRecalculate` 2. geçişi: yüksek hatalı blokları yarı blok boyutunda yeniden arar (`16→8` veya `32→16`). Karmaşık hareketli kenarlarda PSNR ve VMAF'ı belirgin artırır (~%20 hız maliyeti). |
-| `--me-fusion` | `off`, `low` (2×), `medium` (4×), `high` (8×) | Birden fazla ME ızgarasını piksel bazında birleştirir. Sadece çok zorlu hareketli sahnelerde önerilir (`--fusion-mode adaptive` en dengelisidir). `--source-match 1..3` ile birlikte kullanılamaz (`D3`). |
-| `--block-size` | `8`, `16`, `32` | SD/HD için `16` (veya `--refine-motion` ile `16→8`), **4K için `32`** (veya `--refine-motion` ile `32→16`). |
-| `--subpel` | `1` (tam), `2` (yarım), `4` (çeyrek) | `2` (HPEL) çoğu içerikte idealdir. Yavaş kamera kaymalarında (pan) `4` (QPEL) ek hassasiyet sağlar. |
-| `--sharpness` | `0.0` – `2.0` (`1.0` vars., SM>0 iken `0.2`) | Deinterlacing sonrası yeniden keskinleştirme. `--source-match 1..3` açıkken zaten otomatik `0.2`'ye düşer; aşırı keskinlik/halo görürseniz `0.0` yapın. |
-| `--svthin` | `0.0` *(vars.)*, `0.5` – `1.0` | Dikeyde 1 piksel kalınlaşan ince yatay kenarları inceltir. Anime, ince yazı ve mimari çizgilerde `0.5` önerilir. |
-| `--border` | *(bayrak)* | İşlem sırasında üst ve alta 4'er satır geçici dolgu ekler. Videonun en üst veya en alt 1–2 satırında yanıp sönme görüyorsanız açın (çıkış çözünürlüğü değişmez). |
+Measured with `--benchmark --preset Slower` on an AMD Radeon RX 9070 XT. Reference PSNR is measured on the 360p Jellyfish 300-frame clip against progressive ground truth. When `--source-match 0` is used, SourceMatch allocates zero sub-ring VRAM `sm=0/0/0`.
 
-### QTGMC/MVTools Uyumluluk Notları
-- `ChromaMotion` açıkken (`Slower` ve üstü, `[Config]` içinde `CM=1`) `th_scd1` / `th_sad1` / `th_sad2` eşikleri MVTools'taki kroma SAD kuralına uygun olarak **×1.5** ölçeklenir.
-- `TR0` ön-filtre zamansal yumuşatması kare düzeyinde sahne değişimi algılar (ortalama luma farkı `28/255`); keskin kesimlerde yeni sahne hareket arama klibine sızmaz.
-
-### SourceMatch (Tam QTGMC 1/2/3 Paritesi)
-`--source-match`, QTGMC'nin `SourceMatch` zincirinin birebir GPU karşılığıdır:
-- **`SM1` (temel eşleşme):** Önce `errorAdjust1` (`match1Update`) uygulanır, ardından kullanıcının / preset'in `--edi` + NNEDI3 ayarlarıyla üretilen `match1Edi` (`MatchEdi`), `MatchTR1 = TR1` yarıçaplı binom MDegrain ile **komşu alanların kendi `match1Edi`'leri** üzerinden zamansal yumuşatılır (`O-1`). `--tr1 0` iken `match1Update = Source` olur (hata ayarı yok).
-- **`SM2` (rafine eşleşme, `O-2`):** `+128` merkezli `match2Diff = MakeDiff(Source, match2Clip)` → `MatchEdi2` → `MatchTR2` MDegrain (`match2`) → keskinleştirilmiş temel eşleşmeye geri eklenir (`AddDiff(match1Shp, …)`).
-- **`SM3`:** `errorAdjust2` (`match3Update` = `match2Edi`'nin `match2`'ye göre ekstrapolasyonu) + ikinci `MatchTR2` MDegrain (`match3`). `--match-tr2 0` iken SM2/SM3 doğrudan `match2Edi` kısayolunu kullanır.
-- **`MatchPreset` / `MatchPreset2` takası:** QTGMC'deki gibi ana interpolasyon `MatchPreset` tablosuyla (NNEDI3 boyutu/nöron, `EdiQual`, `EdiMode`; `MatchPreset=UltraFast` → `Yadif`) çalışır; sizin `--edi`/`--nsize`/`--nns`/`--qual` ayarlarınız temel eşleşmeye (`MatchEdi`) taşınır. Çözümlenen değerler `[Config]` satırında görünür: `| SM: MatchTR2=1 MatchEdi=NNEDI3(16x6,nns=32,q=1) MatchEdi2=NNEDI3(8x4,nns=16,q=1) MP=Fast/VeryFast` (`Slower`).
-
-**Tasarım kararları ve kısıtlar:**
-- **`D1`:** Fark düzlemleri `+128` merkezlidir (AVS 8-bit `mt_makediff` / `mt_adddiff` eşdeğeri; bit derinliğinden bağımsız sabit).
-- **`D2`:** 4-alanlı modların tek-kare karşılığı olmadığından `MatchEdi` / `MatchEdi2` için uzamsal yedek kullanılır: `BWDIF+NNEDI3` → `NNEDI3`, diğer 4-alanlılar (`BWDIF`, `BWDIF+EDI`, `Yadif`, `RepYadif`) → `EDI`.
-- **`D3`:** `--me-fusion` ile `--source-match >= 1` birlikte kullanılamaz; net bir `[Error]` ile (`rc=1`) reddedilir.
-- `--preset Draft` + `--source-match` ve `--match-preset`'in `--preset`'ten yavaş olması reddedilir.
-- `nnedi3_weights.bin` bulunamazsa varsayılan `MatchEdi2=NNEDI3`, bir `[Warning]` ile `EDI`'ye düşer (ör. `--edi EDI --source-match 2` çalışmaya devam eder); ana `--edi` zaten NNEDI3 gerektiriyorsa uyarı yerine doğrudan `[Error]` verilir.
-- `--source-match 0` sıfır maliyetlidir: SourceMatch alt-ring'leri hiç ayrılmaz (`--benchmark` çıktısında `[Ring] ring=11 src=8 sm=0/0/0`, `Slower`).
-
-*Ölçülen GPU hızı (RX 9070 XT, `--benchmark --preset Slower`, out-fps):*
-
-| Çözünürlük | SM0 | SM1 | SM2 | SM3 |
-| :--- | ---: | ---: | ---: | ---: |
-| 640×360 | 779 | 712 | 613 | 571 |
-| 1280×720 | 331 | 291 | 262 | 242 |
-| 1920×1080 | 166 | 145 | 130 | 121 |
-
-*`[Ring]` (`Slower`): SM0 `ring=11 src=8 sm=0/0/0`, SM1 `ring=13 src=9 sm=6/0/0`, SM2 `ring=14 src=9 sm=6/4/0`, SM3 `ring=15 src=10 sm=6/4/4`.*
+| SourceMatch | 640x360 Out-FPS | 1280x720 Out-FPS | 1920x1080 Out-FPS | `[Ring]` Allocation | 360p Reference PSNR |
+| :--- | ---: | ---: | ---: | :--- | ---: |
+| `SM0` | 779 | 331 | 166 | `ring=11 src=8 sm=0/0/0` | 38.52 dB |
+| `SM1` | 712 | 291 | 145 | `ring=13 src=9 sm=6/0/0` | 38.96 dB |
+| `SM2` | 613 | 262 | 130 | `ring=14 src=9 sm=6/4/0` | 39.19 dB |
+| `SM3` | 571 | 242 | 121 | `ring=15 src=10 sm=6/4/4` | 39.15 dB |
 
 ---
 
-## 5. Hızlı Sorun Giderme
+## 7. Troubleshooting
 
-| Gördüğünüz Sorun | Muhtemel Sebep | Çözüm |
-| :--- | :--- | :--- |
-| Hareketler ileri-geri zıplıyor / titriyor | Yanlış alan sırası (TFF/BFF) | `--order bff` veya `--order tff` değiştirin |
-| Hareketli kenarlarda taraklanma (combing) | Zayıf uzamsal tahmin veya yanlış alan sırası | Önce `--order` doğrulayın; sonra `--edi BWDIF+NNEDI3 --source-match 2 --refine-motion` kullanın |
-| Küçük noktalar / yazılar soluklaşıyor | `Slower` (`TR1/TR2`) orijinal satırları da yumuşatıyor | **`--lossless 1`** ekleyin (veya `--preset Fast --edi BWDIF+NNEDI3`) |
-| İnce yatay çizgilerde titreşim (shimmer) | `Lossless=1` veya düşük `TR` | `--lossless 0 --preset Slower --source-match 2 --svthin 0.5` kullanın |
-| En üst veya en alt satırda yanıp sönme | Dikey kenar sınır etkisi | **`--border`** ekleyin |
-| Görüntü fazla keskin / kenarlarda beyaz hare (halo) | Yüksek `--sharpness` | `--sharpness 0.0` veya `0.2` yapın; `--source-match 2` kullanın |
-| Gürültü giderme sonrası plastik / mumsu yüzler | Yüksek `--ez-denoise` | `--ez-denoise` düşürün veya `--ez-keep-grain 0.7` / `--grain-restore 0.4` ekleyin |
-| GPU çok hızlı ama toplam FPS yavaş | CPU `libx264` encoder darboğazı | `--profile` ile kontrol edin; hızlı encode için `--crf 16` veya Y4M pipe ile harici VAAPI/NVENC/x265 encoder'a aktarın |
-
-### Harici Encoder'a (ör. FFmpeg VAAPI GPU Encode) Doğrudan Pipe Örneği
-4K veya uzun arşiv videolarında CPU encoding darboğazını aşmak için `qtgmc-hip` çıktısını doğrudan `ffmpeg`'e aktarabilirsiniz:
-```bash
-./qtgmc-hip -i input_4k.mkv -o - \
-  --preset Fast --edi BWDIF+NNEDI3 --block-size 32 | \
-ffmpeg -f yuv4mpegpipe -i - \
-  -vaapi_device /dev/dri/renderD128 -vf 'format=nv12,hwupload' \
-  -c:v hevc_vaapi -qp 18 output_4k_hevc.mp4
-```
+- Missing `nnedi3_weights.bin`: omitted `--edi` silently falls back to `EDI`; `--edi EDI --source-match 2` falls back default `MatchEdi2` to `EDI` with a `[Warning]`; explicit `NNEDI3` requests exit with `[Error]` until weights are placed in a searched path or passed via `--nnedi3-weights`.
+- Back-and-forth jerky motion: field order is inverted. Check `[Input]` and rerun with `--order bff` or `--order tff`.
+- Rejected flag combinations: `--source-match >= 1` rejects `--preset Draft`, `--match-preset` slower than `--preset`, and `--me-fusion`. Use `--preset UltraFast` or better for SourceMatch, or pair `--me-fusion` with `--lossless 1`.
+- Y4M range and tags: verify `It`/`Ib` or pass `--order` explicitly; for full-range PC Y4M streams, pass `--luma-str 1.0` to disable TV-range luma rebuild.
+- Verifying resolved settings: inspect `[Config]` at startup. Under SourceMatch, `EdiMode` reflects the swapped `MatchPreset` while `SM: MatchEdi` holds your base `--edi` settings; active noise processing prints `Noise=` with `Stab=1` when stabilization is active.
+- Dimmed 1-pixel highlights or tiny text: add `--lossless 1`, or use `--preset Fast --edi BWDIF+NNEDI3`.
+- Shimmering thin horizontal lines: keep `--lossless 0` with `--preset Slower --source-match 2 --svthin 0.5`.
+- Flickering top or bottom scanlines: add `--border`.
+- Ringing halos on sharp edges: lower `--sharpness` to `0.2` or `0.0`.
+- Over-smoothed faces after denoising: lower `--ez-denoise`, add `--grain-restore 0.3`, or switch to `--ez-keep-grain 0.7`.
+- Slow real encode despite fast `--benchmark`: run `--profile` to check whether CPU encoding is the bottleneck, then pipe `-o -` to a faster or hardware encoder.

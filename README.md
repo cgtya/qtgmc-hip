@@ -1,121 +1,175 @@
-# qtgmc-hip — Standalone GPU Deinterlacer (AMD ROCm/HIP & NVIDIA CUDA)
+# qtgmc-hip
 
-High-performance, standalone GPU C++ reimplementation of the **QTGMC** motion-compensated deinterlacing pipeline, supporting both **AMD ROCm/HIP** (RDNA 1–4, tested on Radeon RX 9070 XT / `gfx1201`) and **NVIDIA CUDA** (SM 7.5+ Turing through Blackwell).
+`qtgmc-hip` is a standalone, GPU-accelerated C++ and HIP implementation of the **QTGMC** motion-compensated deinterlacing pipeline for **AMD ROCm/HIP** and **NVIDIA CUDA**. It executes the entire deinterlacing workflow in VRAM from input unpacking to output packing, provides native FFmpeg and Y4M I/O, and requires no AviSynth or VapourSynth runtime.
 
-## Highlights
+For the complete CLI flag reference, preset tables, tuning guidance, practical recipes, and troubleshooting, see [USAGE_GUIDE.md](USAGE_GUIDE.md).
 
-- **100% VRAM-Resident Sliding-Window Ring Buffer:** Every frame stays in GPU memory across `Bob/EDI → Prefilter/Pyramid → Motion Estimation → TR1/Post → TR2/Final`; zero per-filter PCIe round-trips.
-- **Overlapped Async DMA:** Dedicated transfer stream (`transfer_stream_`) + double-buffered pinned host memory overlaps H2D and D2H transfers with GPU compute.
-- **Wavefront-32 / Warp-32 Hierarchical GPU Motion Estimation:** 4-level Gaussian pyramid coarse-to-fine search, register-cached reference blocks, in-place Red-Black checkerboard spatial regularization, LDS-tiled HPEL/QPEL subpixel refinement, optional `RefineMotion` (`--refine-motion`) half-block recalculation, optional chroma SAD, and zero-sync device-side scene-change detection (`ThSCD1`/`ThSCD2`).
-- **Modernized 32-bit Float Internal Pipeline:** Native support for `yuv420p`, `yuv422p`, `yuv444p` in **8-bit, 10-bit, and 16-bit**, preserving color range/primaries/transfer/matrix and SAR metadata.
-- **All 11 Standard QTGMC Presets:** `Placebo`, `VerySlow`, `Slower` (default), `Slow`, `Medium`, `Fast`, `Faster`, `VeryFast`, `SuperFast`, `UltraFast`, `Draft`.
-- **Multiple Spatial Interpolators (`--edi`):**
-  - `NNEDI3` (default when `nnedi3_weights.bin` is found): Native GPU NNEDI3 neural network kernel (`znedi3`-accurate prescreener + predictor).
-  - `BWDIF+NNEDI3` / `BWDIF+EDI`: Hybrid 4-field BWDIF with GPU NNEDI3/EDI spatial fallback (`cqtgmc.py` style).
-  - `EDI`: Built-in GPU Structure-Tensor Multi-Angle Edge-Directed Cubic interpolator (zero external weight files required).
-  - `BWDIF`: Authentic 4-field Bob Weaver Deinterlacing Filter on GPU.
-  - `Yadif`: 4-field spatial-temporal Yadif, mode 3 (no spatial interlacing check).
-  - `RepYadif` (`UltraFast` default): Yadif mode 3 + luma-only `Repair(…, 2, 0)` against the Bob clip (a distinct mode, not an alias of `Yadif`; chroma is left untouched).
-  - `Bob`: Exact field-aligned Catmull-Rom Bob (`sh_Bob(0, 0.5)`).
-- **GPU Noise Processing (`--ez-denoise`, `--ez-keep-grain`, `--denoiser`):**
-  - `fft3d` & `dfttest`: Zero-atomic fused LDS `16×16×T` 3D-FFT / 3D-DFT Wiener filter (`T = 1, 3, 5`) with precomputed twiddles and exact raised-cosine 50% overlap partition of unity.
-  - `nlmeans`: LDS-tiled GPU 3D spatiotemporal Non-Local Means (`KNLMeansCL` equivalent).
-  - Full QTGMC noise bypass/grain workflow: `--denoise-mc` (motion-compensated temporal denoising), `--chroma-noise`, `--grain-restore`, `--noise-restore`, `--stabilize-noise`, `--show-noise`.
-- **M_QTGMC Shared-Pyramid Multi-Pass ME Fusion (`--me-fusion`, `--fusion-mode`):**
-  - Computes `Bob`, `EDI/NNEDI3`, `TR0/Rep0`, denoising, and search pyramids (`PP` & `NoPP`) **once per field** and shares them across `2×` (`low`), `4×` (`medium` = `M_QTGMC`), or `8×` (`high` = `M_QTGMC_high`) motion-estimation branches (`bs=8`/`bs=16` × `PP`/`NoPP` × `TrueMotion`).
-  - Single-pass GPU pixel fusion supporting `mostdiff` (`M_QTGMC smode=0`), `median` (`M_QTGMC smode=1`), and `adaptive` (outlier-rejected consensus).
-- **Full QTGMC `SourceMatch` 1/2/3 Parity (`--source-match`):**
-  - `SM1`: basic match — `errorAdjust1` (`match1Update`) is applied first, then `match1Edi` (`MatchEdi`, the user's / preset's EDI + NNEDI3 settings) is temporally smoothed by a `MatchTR1 = TR1` binomial MDegrain over the **neighbors' own `match1Edi`** (`O-1`). With `TR1 = 0`, `match1Update = Source` (no error adjustment).
-  - `SM2`: refined match (`O-2`) — `+128`-centered `match2Diff = MakeDiff(Source, match2Clip)` → `MatchEdi2` → `MatchTR2` MDegrain (`match2`), added back onto the sharpened basic match (`AddDiff(match1Shp, …)`). `SM3` inserts `errorAdjust2` (`match3Update` extrapolation of `match2Edi` vs `match2`) + a second `MatchTR2` MDegrain (`match3`). `MatchTR2 = 0` takes the direct `match2Edi` shortcut.
-  - `MatchPreset` (default: 3 steps faster than `--preset`) / `MatchPreset2` (2 steps faster than `MatchPreset`) swap NNEDI3 size/neurons, `EdiQual` and `EdiMode` as in QTGMC: the main interpolation runs at `MatchPreset`, the user's `--edi`/NNEDI3 settings drive the basic match.
-  - Each stage owns a small field sub-ring (`L + L + 2` frames, allocated only when active), so `SourceMatch=0` costs **zero** extra VRAM or time (`[Ring] ... sm=0/0/0` in `--benchmark`).
-  - Design decisions: **`D1`** `+128`-centered differences (exact AVS 8-bit `mt_makediff`/`mt_adddiff` equivalent); **`D2`** 4-field modes have no single-frame form, so `MatchEdi`/`MatchEdi2` use a spatial fallback (`BWDIF+NNEDI3` → `NNEDI3`, other 4-field modes → `EDI`); **`D3`** `--me-fusion` cannot be combined with `--source-match >= 1` (rejected with a clear `[Error]`).
-  - Flags: `--match-preset <Placebo..UltraFast>`, `--match-preset2 <Placebo..UltraFast>`, `--match-edi <mode>`, `--match-edi2 <mode>`, `--match-tr2 <0..2>` (default `1`), `--match-enhance <float>`; the resolved values are printed in the `[Config]` line (`| SM: MatchTR2=… MatchEdi=… MatchEdi2=… MP=…/…`).
-  - Rejected: `--preset Draft` + `SourceMatch`, and a `--match-preset` slower than `--preset` (as in QTGMC; `MatchPreset2` only has to be `Placebo..UltraFast`). A preset-default `MatchEdi2=NNEDI3` without `nnedi3_weights.bin` falls back to `EDI` with a `[Warning]` (a hard `[Error]` when the main `--edi` itself needs NNEDI3).
-- **QTGMC-Faithful Defaults & Edge Cases:**
-  - `Placebo` and `VerySlow` default to `NoiseProcess=2` (grain extract & restore, as in QTGMC); disable with `--noise-process 0`.
-  - `--source-match >= 1` raises `TR2` to at least 1 only when `--tr2` is not given; an explicit `--tr2 0` is kept.
-  - `NoiseProcess=1` + `--lossless` / `--source-match`: the denoised clip is used as the source-line reference, so the noise is not re-injected.
-  - `DitherLumaRebuild` follows the input `color_range`: limited/unspecified → TV-range curve (+ TV→PC chroma expansion on the search clip when `ChromaMotion` is on); full/pc → full-range curve. `--luma-str 1` disables it.
-  - With `ChromaMotion` on, `th_scd1` / `th_sad1` / `th_sad2` are scaled ×1.5 (MVTools chroma SAD convention).
-  - `TR0` pre-filter smoothing uses frame-level scene-change detection (`28/255` mean luma difference) so hard cuts do not bleed into the motion-search clip.
-- **Direct FFmpeg & Y4M Pipe I/O:** Reads/writes `.mkv`, `.mp4`, `.mov`, `.ts`, `.m2ts`, `.mpg`, `.y4m`, or stdin/stdout (`-`) directly.
+## Features
 
-## Build
+### Spatial Interpolation (`--edi`)
 
-### AMD ROCm / HIP (All-RDNA Fat Binary + RDNA 4 Native)
+- **`NNEDI3`** (default when `nnedi3_weights.bin` is found): Native GPU neural network kernel with `znedi3`-compatible prescreener (`--pscrn 0..4`), predictor windows (`--nsize 0..6`), neuron counts (`--nns 0..4`), ensemble passes (`--qual 1|2`), and ABS/MSE models (`--etype 0|1`).
+- **`BWDIF+NNEDI3` and `BWDIF+EDI`:** Hybrid 4-field BWDIF temporal weaving with GPU spatial fallback on moving edges.
+- **`BWDIF`, `Yadif`, and `RepYadif`:** GPU 4-field interpolators. `RepYadif` (`UltraFast` default) runs Yadif mode 3 plus luma-only Repair mode 2 against the Bob clip while leaving chroma untouched; `Yadif` runs plain Yadif mode 3.
+- **`EDI` and `Bob`:** Built-in structure-tensor multi-angle cubic `EDI` (zero external weight files required) and field-aligned Catmull-Rom `Bob` (`Draft` default).
 
-By default, CMake builds a single fat binary supporting **all RDNA 1 / 2 / 3 / 4 GPUs** (`gfx10-1-generic`, `gfx10-3-generic`, `gfx11-generic`, `gfx12-generic`) plus explicit `gfx1201` (RX 9070 / 9070 XT) native scheduling:
+### GPU Motion Estimation and Temporal Deinterlacing
+
+- **Hierarchical Pyramid ME:** 4-level Gaussian pyramid coarse-to-fine block matching (`--block-size 8|16|32`) with register-cached reference blocks, checkerboard spatial regularization, and full/half/quarter-pixel (`--subpel 1|2|4`) refinement.
+- **`TR0` with Scene-Cut Detection:** `TR0` binomial pre-filtering uses device-side frame-level SCD (`28/255` mean luma difference) so hard cuts do not bleed into the motion-search clip.
+- **`TR1`, `TR2`, `RefineMotion`, and `ChromaMotion`:** Motion-compensated temporal filtering with shimmer repair (`Rep0`/`Rep2`), optional half-block `MRecalculate` second pass (`--refine-motion`), and MVTools-parity `1.5x` threshold scaling (`ThSCD1`, `ThSAD1`, `ThSAD2`) when `ChromaMotion` is active.
+- **Range-Aware `DitherLumaRebuild`:** Boosts dark-region search contrast automatically according to input `color_range` (TV-range curve plus TV-to-PC search chroma expansion for limited/unspecified streams; PC-range curve for full-range streams; `--luma-str 1.0` disables it).
+- **Optional Multi-Pass ME Fusion:** Shared-pyramid `M_QTGMC`-style multi-branch motion estimation (`--me-fusion low|medium|high` across 2, 4, or 8 branches) with single-pass GPU pixel fusion (`--fusion-mode mostdiff|median|adaptive`).
+
+### Full `SourceMatch 1/2/3` and `Lossless 1/2`
+
+- **`SM1` (Basic Match):** Applies `errorAdjust1` (`match1Update`, skipped when `TR1=0`), interpolates via `MatchEdi`, and applies `MatchTR1` (`TR1`) binomial MDegrain over neighboring `match1Edi` frames.
+- **`SM2` and `SM3` (Refined Match):** Computes `+128`-centered `MakeDiff` against source scanlines, interpolates through `MatchEdi2`, and runs `MatchTR2` MDegrain (or takes the direct `match2Edi` shortcut when `--match-tr2 0`), adding `errorAdjust2` extrapolation plus a second `MatchTR2` pass at `SM3`.
+- **QTGMC Parity and Zero-Cost Off Path:** Swaps `MatchPreset` (default 3 steps faster than `--preset`) and `MatchPreset2` (2 steps faster than `MatchPreset`) just like QTGMC, applies spatial fallbacks for 4-field modes inside `MatchEdi`/`MatchEdi2`, and allocates zero extra sub-ring VRAM when `--source-match 0`.
+- **`Lossless 1/2`:** Re-inserts source scanlines either bit-exactly at pipeline end (`--lossless 1`) or before resharpening (`--lossless 2`).
+
+### Noise Processing and Grain Preservation
+
+- **Modes and Shortcuts:** `NoiseProcess 1` (denoise before deinterlacing) and `NoiseProcess 2` (extract before deinterlacing, restore after), with `--ez-denoise` and `--ez-keep-grain` shortcuts.
+- **GPU Denoisers:** `fft3d` (3D-FFT Wiener), `dfttest` (3D-DFT), and `nlmeans` (3D spatiotemporal Non-Local Means), supporting temporal radii `T = 1, 3, 5` (`--noise-tr 0|1|2`), `--denoise-mc`, `--chroma-noise`, `--stabilize-noise`, and `--show-noise`.
+- **Clean Source References:** Under `NoiseProcess=1`, both `--source-match` and `--lossless` reference the denoised clip so removed noise is not re-injected.
+
+### Presets, Native I/O, and Dual GPU Backends
+
+- **Full Preset Ladder:** All 11 standard QTGMC presets (`Placebo`, `VerySlow`, `Slower`, `Slow`, `Medium`, `Fast`, `Faster`, `VeryFast`, `SuperFast`, `UltraFast`, `Draft`), defaulting to `Slower` (with `Placebo` and `VerySlow` defaulting to `NoiseProcess=2`, disable via `--noise-process 0`).
+- **32-bit Float Pipeline and Native I/O:** Supports `yuv420p`, `yuv422p`, and `yuv444p` at **8-bit, 10-bit, and 16-bit** through direct FFmpeg container I/O (preserving color primaries, transfer curve, matrix, range, chroma location, and SAR) and `.y4m` / stdin-stdout (`-`) pipes.
+- **ROCm/HIP and CUDA:** Shared `src/kernels/*.hip` codebase compiles natively for **AMD ROCm/HIP** (RDNA 1 through RDNA 4) and **NVIDIA CUDA** (Turing SM 7.5 through Hopper/Blackwell via PTX forward compatibility).
+
+## Requirements and Building
+
+### Prerequisites
+
+- **GPU Toolchain:** AMD ROCm/HIP (`amdclang++` / `hip`) or NVIDIA CUDA Toolkit (`nvcc` / `CUDAToolkit`)
+- **Build Tools:** CMake >= 3.24, Ninja (recommended) or Make, `pkg-config`, and a C++20 host compiler (HIP and CUDA kernels compile with C++17)
+- **Libraries:** FFmpeg development libraries (`libavformat`, `libavcodec`, `libavutil`)
+- **Optional NNEDI3 Weights:** `nnedi3_weights.bin` (the exact 13,574,928-byte `znedi3` weight file). If `../znedi3/nnedi3_weights.bin` exists alongside this directory, CMake copies it next to the binary automatically. Without weights, default presets fall back to built-in `EDI` unless `NNEDI3` is explicitly requested.
+
+### Build for AMD ROCm / HIP
+
+By default, `QTGMC_BACKEND=AUTO` selects ROCm when installed and builds a fat binary covering RDNA 1 through RDNA 4 (`gfx10-1-generic`, `gfx10-3-generic`, `gfx11-generic`, `gfx12-generic`, and `gfx1201`):
 
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-*(For faster single-GPU local builds, override with `-DCMAKE_HIP_ARCHITECTURES=gfx1201` or your GPU's target ISA.)*
+For faster single-GPU local builds, override the target ISA (for example `-DCMAKE_HIP_ARCHITECTURES=gfx1100` or your GPU's `gfx` target), or force the backend with `-DQTGMC_BACKEND=ROCM`.
 
-### NVIDIA CUDA
+### Build for NVIDIA CUDA
 
-Build natively with `nvcc` (zero ROCm dependency; covers Turing `75` through Hopper/Blackwell `90-virtual`):
+Pass `-DQTGMC_BACKEND=CUDA` to compile the shared kernels natively with `nvcc` (zero ROCm dependency; default targets are `75;80;86;89;90-virtual`):
 
 ```bash
 cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DQTGMC_BACKEND=CUDA
 cmake --build build-cuda -j
 ```
 
-*(Override with `-DCMAKE_CUDA_ARCHITECTURES=native` or your GPU's compute capability, e.g. `89`.)*
+For faster local builds, override with `-DCMAKE_CUDA_ARCHITECTURES=native` or your GPU's compute capability (for example `-DCMAKE_CUDA_ARCHITECTURES=89`).
 
-## Usage
+## Quick Start
 
 ```bash
-# Default (Preset=Slower, double-rate 50p/59.94p output)
+# 1. Default quality (Preset=Slower, auto field order, double-rate 50p/59.94p, libx264 CRF 16)
 ./build/qtgmc-hip -i input_1080i.mkv -o output_1080p60.mkv
 
-# High-detail archival output with SourceMatch + lossless FFV1
-./build/qtgmc-hip -i input_1080i.ts -o output.mkv --preset Slow --source-match 1 --codec ffv1
+# 2. Same-rate progressive output (e.g. 29.97i -> 29.97p)
+./build/qtgmc-hip -i input_2997i.mp4 -o output_2997p.mp4 --preset Medium --fps-divisor 2
 
-# Full SourceMatch=3 with a wider refined-match radius and an explicit refined-match EDI
-./build/qtgmc-hip -i input_1080i.mkv -o output.mkv --preset Slower --source-match 3 --match-tr2 2 --match-edi2 NNEDI3
+# 3. High-detail archival output with SourceMatch=2, RefineMotion, Lossless=1, and FFV1
+./build/qtgmc-hip -i input_1080i.ts -o output_1080p60.mkv \
+  --preset Slower --edi BWDIF+NNEDI3 --source-match 2 --refine-motion --lossless 1 --codec ffv1
 
-# Same-rate deinterlacing (e.g. 29.97i -> 29.97p)
-./build/qtgmc-hip -i input.mp4 -o output.mp4 --preset Medium --fps-divisor 2
-
-# Pipe 10-bit Y4M directly to x265 / SVT-AV1 / ffmpeg
-ffmpeg -i input.mkv -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe - \
+# 4. 10-bit Y4M pipe through qtgmc-hip into x265
+ffmpeg -i input_1080i.mkv -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe - \
   | ./build/qtgmc-hip -i - -o - --preset Slower \
   | ffmpeg -f yuv4mpegpipe -i - -c:v libx265 -crf 18 output_10bit.mkv
 
-# Use true NNEDI3 weights
-./build/qtgmc-hip -i input.mkv -o output.mkv --preset Slower --nnedi3-weights /path/to/nnedi3_weights.bin
-
-# GPU Noise Reduction (EZDenoise with 3D-FFT / DFTTest MC / 3D NLMeans)
-./build/qtgmc-hip -i noisy_vhs.mkv -o clean.mkv --preset Slower --ez-denoise 3.0 --denoiser nlmeans --chroma-noise
-./build/qtgmc-hip -i noisy_tv.ts  -o clean.mkv --preset Slower --ez-denoise 2.5 --noise-preset Slow
-./build/qtgmc-hip -i film_1080i.mkv -o film_60p.mkv --preset Slower --ez-keep-grain 0.8 --noise-preset Slow
-
-# M_QTGMC Multi-Pass ME Fusion (shared EDI & pyramids on GPU)
-./build/qtgmc-hip -i input.mkv -o output.mkv --preset Slower --me-fusion medium --fusion-mode median
-./build/qtgmc-hip -i input.mkv -o output.mkv --preset Slower --me-fusion high --fusion-mode mostdiff
-
-# Combined M_QTGMC 4x ME Fusion + GPU 3D-FFT Denoising + Profiler
-./build/qtgmc-hip --benchmark --profile --preset Slower --me-fusion medium --ez-denoise 2.5 --bench-size 1920x1080
+# 5. Synthetic in-memory GPU benchmark with per-stage timing breakdown
+./build/qtgmc-hip --benchmark --profile --preset Slower --bench-size 1920x1080
 ```
 
-## Tests
+> **Note:** `--source-match >= 1` cannot be combined with `--me-fusion` or `--preset Draft` (rejected with `[Error]`). See [USAGE_GUIDE.md](USAGE_GUIDE.md) for the complete CLI flag reference, denoiser and grain recipes, preset tables, and troubleshooting.
+
+## Pipeline Overview
+
+Frames stay resident in VRAM inside a sliding-window ring buffer across all stages, while double-buffered pinned host memory and a dedicated transfer stream (`transfer_stream_`) overlap H2D and D2H transfers with GPU compute (`compute_stream_`):
+
+```text
+Host Input (FFmpeg / Y4M)
+  -> [Async H2D + Unpack]
+  -> Stage A: Bob + single-field EDI (NNEDI3 / EDI)
+  -> Stage B: 4-field EDI (BWDIF / Yadif / RepYadif) + TR0 (SCD) + Rep0 + SrchClipPP + Pyramids [+ Non-MC Denoise]
+  -> Stage C1 (optional): Primary ME + MC Denoise (when NoiseProcess=1 and DenoiseMC is on)
+  -> Stage C / SourceMatch S1-S3: ME (single-pass or ME Fusion) + TR1 + Rep1 [+ S1-S3 sub-rings] + Resharpen / SL / GrainRestore
+  -> Stage D: TR2 MDegrain + Rep2 + SLMode(3/4) + Lossless=1 + NoiseRestore / ShowNoise
+  -> [Pack + Async D2H]
+  -> Host Output (FFmpeg / Y4M)
+```
+
+- **Shared Source Frame Pool:** Interlaced input frames are stored once per frame pair rather than duplicated per field.
+- **On-Demand Feature Buffers:** Denoise scratch buffers, ME Fusion branch buffers, and `SourceMatch` sub-rings (`SmRing`) are allocated only when enabled.
+
+## Project Structure
+
+```text
+qtgmc-hip/
+├── CMakeLists.txt           # Dual ROCm/HIP and CUDA build configuration and target selection
+├── USAGE_GUIDE.md           # Full CLI reference, preset tables, recipes, and troubleshooting
+├── include/                 # Pipeline, config, I/O, NNEDI3, kernel, and GPU API headers
+├── src/
+│   ├── main.cpp             # CLI entry point, startup summary, benchmark runner, and profiler
+│   ├── qtgmc_config.cpp     # Preset tables, parameter resolution, and validation rules
+│   ├── qtgmc_io.cpp         # Native FFmpeg (libavformat/libavcodec) and Y4M I/O
+│   ├── qtgmc_nnedi3.cpp     # znedi3 weight loader, search paths, and GPU weight upload
+│   ├── qtgmc_pipeline.cpp   # Ring-buffered stage scheduler (Stages A, B, C1, C, S1-S3, D)
+│   └── kernels/             # Shared GPU kernels compiled natively for HIP and CUDA:
+│       ├── io_convert.hip       # 8/10/16-bit unpack/pack and border padding
+│       ├── spatial_interp.hip   # Bob, EDI, NNEDI3, BWDIF, Yadif, RepYadif
+│       ├── prefilter_morph.hip  # TR0 + frame SCD, Rep0, SrchClipPP, DitherLumaRebuild, pyramids
+│       ├── motion_est.hip       # Hierarchical ME, subpel refinement, RefineMotion, SCD
+│       ├── motion_comp.hip      # MDegrain (TR1/TR2/MatchTR1/MatchTR2) and temporal min/max
+│       ├── postprocess.hip      # Resharpening, SVThin, back-blend, SL, SourceMatch, Lossless
+│       ├── denoise.hip          # 3D-FFT Wiener, 3D-DFT, 3D NLMeans, grain/noise stabilization
+│       └── me_fusion.hip        # Multi-branch pixel fusion (mostdiff, median, adaptive)
+└── tests/
+    └── run_tests.sh         # 36-check automated regression test suite
+```
+
+## Performance
+
+Representative GPU throughput measured with `--benchmark --preset Slower` on an AMD Radeon RX 9070 XT, alongside `[Ring]` VRAM allocations and 360p Jellyfish (300-frame) PSNR against progressive ground truth:
+
+| SourceMatch | 640x360 (out-fps) | 1280x720 (out-fps) | 1920x1080 (out-fps) | `[Ring]` Allocation | 360p Reference PSNR |
+| :--- | ---: | ---: | ---: | :--- | ---: |
+| `SM0` | 779 | 331 | 166 | `ring=11 src=8 sm=0/0/0` | 38.52 dB |
+| `SM1` | 712 | 291 | 145 | `ring=13 src=9 sm=6/0/0` | 38.96 dB |
+| `SM2` | 613 | 262 | 130 | `ring=14 src=9 sm=6/4/0` | 39.19 dB |
+| `SM3` | 571 | 242 | 121 | `ring=15 src=10 sm=6/4/4` | 39.15 dB |
+
+## Testing
+
+Run the automated regression suite (36 checks total) against either build:
 
 ```bash
-tests/run_tests.sh                       # ROCm build (./build/qtgmc-hip)
-tests/run_tests.sh ./build-cuda/qtgmc-hip
+tests/run_tests.sh                         # Default ROCm build (./build/qtgmc-hip)
+tests/run_tests.sh ./build-cuda/qtgmc-hip  # CUDA build
 ```
 
-Runs CLI validation, synthetic benchmarks, effective-`[Config]` regressions (EDI modes, preset noise defaults, `SourceMatch`/`TR2`, `MatchEdi2`/`MatchTR2`), `SourceMatch` rejections (`Draft`, `MatchPreset < Preset`, `--me-fusion`) and the `MatchEdi2` weight fallback, `[Ring]` sub-ring sizes (`SM0` zero cost), a synthetic scene-cut check for `TR0` SCD and, when `../testvid_outputs` is present, real-clip PSNR thresholds (incl. `SourceMatch` 1/2/3 above `SM0` with pairwise-distinct outputs), `NoiseProcess=1` + `Lossless`/`SourceMatch` 1/2/3, 1- and 3-frame clips across `SourceMatch` × `MatchTR2` × `--fps-divisor`, `RepYadif` vs `Yadif` (luma-only repair) and metadata/Y4M round-trips. All temporary files live in a `mktemp -d` directory that is removed on exit (~30 s on an RX 9070 XT).
+- **Standalone and FFmpeg checks (17):** CLI validation, odd dimensions with `--border`, `RefineMotion` + QPEL, `ME Fusion`, GPU denoisers (`DenoiseMC`, `EZKeepGrain` + `StabilizeNoise`, 3D `NLMeans`), `[Config]` and `[Ring]` regressions, `SourceMatch` rejections and missing-weights fallback, and synthetic `TR0` scene-cut detection.
+- **Real-clip checks (19, run automatically when `../testvid_outputs` is present):** PSNR thresholds (including `SourceMatch` 1/2/3 pairwise-distinct outputs above `SM0`), `Lossless=1` bit-exact source scanlines, `NoiseProcess=1` + `Lossless`/`SourceMatch`, `RepYadif` vs `Yadif` luma-only repair, 1- and 3-frame short-clip matrices, metadata preservation, and 10-bit Y4M pipe round-trips.
 
-### SourceMatch Performance (RX 9070 XT, `--benchmark --preset Slower`, GPU out-fps)
+All temporary test files live in a `mktemp -d` directory removed automatically on exit.
 
-| Resolution | SM0 | SM1 | SM2 | SM3 | `[Ring]` SM0 → SM3 |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| 640×360   | 779 | 712 | 613 | 571 | `ring=11 src=8 sm=0/0/0` → `ring=15 src=10 sm=6/4/4` |
-| 1280×720  | 331 | 291 | 262 | 242 | (same) |
-| 1920×1080 | 166 | 145 | 130 | 121 | (same) |
+## Credits
 
-360p Jellyfish (300 frames, PSNR vs ground truth): `Slower` SM0 `38.52`, SM1 `38.96`, SM2 `39.19`, SM3 `39.15` dB.
+`qtgmc-hip` builds on the algorithms and conventions of:
+
+- **QTGMC** (AviSynth / VapourSynth motion-compensated deinterlacer)
+- **znedi3** (`nnedi3_weights.bin` format and prescreener/predictor architecture)
+- **MVTools** (block-matching motion estimation, `MRecalculate`, `MDegrain`, and `ChromaMotion` threshold conventions)
+- **FFmpeg** (`libavformat`, `libavcodec`, `libavutil`, and BWDIF/Yadif reference behavior)
