@@ -311,11 +311,14 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: MSVC developer environment (x64)
-        # nvcc's Windows host compiler must be cl.exe. If a runner-image update ships an MSVC that nvcc
-        # rejects ("unsupported Microsoft Visual Studio version"), pin it here with `toolset: 14.xx`.
+        # nvcc's Windows host compiler must be cl.exe. toolset 14.44 is pinned because CUDA 13.3's cudafe++
+        # crashes with 0xC0000005 (ACCESS_VIOLATION) parsing the MSVC 14.52 headers (_MSC_VER 1952) that
+        # VS 2026 (VS 18) defaults to on windows-2025. The image also ships the v143 compatibility toolset
+        # 14.44 (_MSC_VER 1944), which CUDA 13.3 supports (passed as -vcvars_ver=14.44 to vcvarsall.bat).
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+          toolset: '14.44'
 
       - name: CUDA Toolkit
         id: cuda
@@ -341,6 +344,11 @@ jobs:
           python -c "import vapoursynth as vs; print('VapourSynth', vs.__version__, vs.get_include())"
           Get-Command vspipe | Format-List Source
           nvcc --version
+          Get-Command cl | Format-List Source   # must be under ...\VC\Tools\MSVC\14.44.*
+          $PSNativeCommandUseErrorActionPreference = $false   # informational only: never fail the step on cl's exit code
+          (cmd /c "cl 2>&1" | Select-Object -First 1)   # banner: "Version 19.44.x" (MSVC 14.44)
+          $global:LASTEXITCODE = 0
+          $PSNativeCommandUseErrorActionPreference = $true
 
       - name: Configure (Ninja + MSVC + nvcc)
         run: |
