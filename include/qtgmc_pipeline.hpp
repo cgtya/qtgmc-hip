@@ -29,6 +29,20 @@ struct PipelineStats {
     double  ms_total_wall    = 0.0;
 };
 
+// GPU discovery, safe without a GPU / GPU driver: the ONLY runtime calls made are
+// hip/cudaGetDeviceCount (+ GetLastError). Returns the device count, 0 if none is usable; `why`
+// (optional) receives a short reason when 0 is returned. On the CUDA backend the reason is built
+// without cudaGetErrorString/Name: with the static cudart on Windows and no nvcuda.dll (no NVIDIA
+// driver), any CUDA runtime call other than the device-count probe is not known to be safe (the
+// CLI's former first call, cudaSetDevice + cudaGetErrorString, died with 0xC0000005 there).
+int gpu_device_count(std::string* why = nullptr);
+
+// Throws std::runtime_error("no GPU device found (...)") unless at least one GPU is usable, and
+// std::out_of_range if device_id >= 0 is not a valid device index (device_id < 0: any device).
+// Call it before the first device-bound runtime call (hipSetDevice, hipGetDeviceProperties, ...).
+// Returns the device count.
+int require_gpu_device(int device_id);
+
 // RAII guard for the calling thread's current GPU device (thread-local runtime state).
 // device_id >= 0: makes it current (hipSetDevice) and restores the previous device on scope exit.
 // device_id <  0: no-op. With nothrow = true, failures are ignored (destructor / noexcept paths)

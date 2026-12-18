@@ -215,12 +215,16 @@ jobs:
           python -B -c "import sys; sys.path.insert(0, r'qtgmc-hip\tests\vs'); import test_vs_plugin as t; print('plugin default:', t._default_artifact(t.REPO, 'libqtgmc_hip.so', 'qtgmc_hip.dll')); print('RSS bytes:', t._rss()); what, fn = t._vram_reader(); print('VRAM reader:', what, '->', fn())"
 
       - name: Smoke test (CPU runner, no GPU)
-        # Unverified on hosted runners: the plugin imports amdhip64_<N>.dll, which is not in System32
-        # without the AMD Adrenalin driver. The runtime closure (amdhip64 + its non-system imports) is
-        # copied next to a temporary copy of the plugin - VapourSynth's loader never searches PATH -
-        # but whether amdhip64 initialises (and reports 0 devices) on a machine without an AMD
-        # display driver is not known yet. Non-blocking until it has been seen green; the build and
-        # dumpbin gates above are blocking. The CLI finds the runtime through PATH (exe search order).
+        # The plugin imports amdhip64_<N>.dll, which is not in System32 without the AMD Adrenalin
+        # driver. The runtime closure (amdhip64 + its non-system imports) is copied next to a
+        # temporary copy of the plugin - VapourSynth's loader never searches PATH. Seen on
+        # windows-2025 (run 50287188768): amdhip64_7.dll initialises without an AMD display driver and
+        # reports 0 devices (plugin: "no GPU device found", CLI: "[Error] ...", rc=1); the only failure
+        # was a ci_smoke.py check-4 bug ('\' vs VapourSynth's '/' in plugin_path), fixed since.
+        # Non-blocking until it has been seen green; the build and dumpbin gates above are blocking,
+        # and a failure is surfaced as a warning annotation below instead of passing silently.
+        # The CLI finds the runtime through PATH (exe search order).
+        id: smoke
         continue-on-error: true
         run: |
           $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
@@ -254,6 +258,13 @@ jobs:
           python -B qtgmc-hip\tests\vs\ci_smoke.py --plugin (Join-Path $smoke 'qtgmc_hip.dll') `
             --cli dist\cli\qtgmc-hip.exe --weights znedi3\nnedi3_weights.bin
           exit $LASTEXITCODE
+
+      - name: Report non-blocking smoke test failure
+        # continue-on-error turns a failed smoke step green in the job status: keep it visible
+        if: steps.smoke.outcome == 'failure'
+        run: |
+          Write-Host "::warning title=windows-hip smoke test failed (non-blocking)::ci_smoke.py reported failures; see the 'Smoke test (CPU runner, no GPU)' step log"
+          "> [!WARNING]`n> windows-hip: ci_smoke.py failed (non-blocking step, the job stays green)." >> $env:GITHUB_STEP_SUMMARY
 
       - name: Build info
         if: always()
@@ -413,7 +424,10 @@ jobs:
 
       - name: Smoke test (CPU runner, no GPU)
         # cudart_static loads nvcuda.dll lazily: without an NVIDIA driver LoadPlugin succeeds and
-        # cudaGetDeviceCount fails -> "no GPU device found". Blocking.
+        # cudaGetDeviceCount fails -> "no GPU device found". Plugin and CLI probe the GPU with
+        # cudaGetDeviceCount only (qtgmc::gpu_device_count) before any other CUDA runtime call: the
+        # CLI's former first call (cudaSetDevice + cudaGetErrorString) died with 0xC0000005 here.
+        # Blocking.
         run: |
           # ci_smoke.py's exit code is the step result: handled explicitly instead of a generic throw
           $PSNativeCommandUseErrorActionPreference = $false

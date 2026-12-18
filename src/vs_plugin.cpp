@@ -126,19 +126,6 @@ struct VsArgError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-int gpu_device_count() {
-    int count = 0;
-#if defined(QTGMC_BACKEND_CUDA)
-    if (cudaGetDeviceCount(&count) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return 0;
-    }
-#else
-    if (hipGetDeviceCount(&count) != hipSuccess) return 0;
-#endif
-    return count;
-}
-
 // "device 0 (AMD Radeon RX 9070 XT, gfx1201)" / "device 0 (NVIDIA GeForce RTX 4090, sm_89)"
 std::string gpu_device_label(int id) {
     std::string label = "device " + std::to_string(id);
@@ -905,8 +892,13 @@ void VS_CC qtgmcCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core
         }
 
         // ---- GPU device ----
-        const int device_count = gpu_device_count();
-        if (device_count <= 0) throw VsArgError("QTGMC: no GPU device found (ROCm/HIP or CUDA runtime)");
+        // qtgmc::gpu_device_count: only *GetDeviceCount runs until a device is known to exist (safe
+        // without a GPU driver, e.g. static cudart + no nvcuda.dll on Windows)
+        std::string no_gpu_why;
+        const int device_count = qtgmc::gpu_device_count(&no_gpu_why);
+        if (device_count <= 0) {
+            throw VsArgError("QTGMC: no GPU device found (ROCm/HIP or CUDA runtime: " + no_gpu_why + ")");
+        }
         if (opt.device_id < 0 || opt.device_id >= device_count) {
             throw VsArgError("QTGMC: DeviceId " + std::to_string(opt.device_id) + " is out of range (" +
                              std::to_string(device_count) + " GPU device" + (device_count == 1 ? "" : "s") +

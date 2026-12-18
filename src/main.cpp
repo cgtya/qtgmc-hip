@@ -318,6 +318,11 @@ static int qtgmc_main(int argc, char** argv) {
             }
         }
 
+        // Probe first: without a GPU driver the only runtime call made is *GetDeviceCount (Windows
+        // CUDA: static cudart + no nvcuda.dll -> cudaSetDevice/cudaGetErrorString as the first call
+        // ended in 0xC0000005 instead of this clean "[Error] no GPU device found (...)", exit code 1)
+        if (device_id < 0) throw std::invalid_argument("--device must be >= 0");
+        require_gpu_device(device_id);
         HIP_CHECK(hipSetDevice(device_id));
         print_gpu_info(device_id);
         if (params.nnedi3_weights_path.empty()) {

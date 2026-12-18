@@ -11,6 +11,27 @@ namespace qtgmc {
 
 namespace {
 
+#if defined(QTGMC_BACKEND_CUDA)
+// Reason for a failed cudaGetDeviceCount, deliberately without cudaGetErrorString / cudaGetErrorName
+// (see gpu_device_count in qtgmc_pipeline.hpp). Codes from driver_types.h (cudaError_t).
+std::string cuda_probe_reason(cudaError_t err) {
+    const std::string code = "CUDA error " + std::to_string(static_cast<int>(err));
+    switch (err) {
+        case cudaErrorInsufficientDriver:
+            return "no NVIDIA driver (nvcuda.dll / libcuda.so not loadable) or the driver is older than "
+                   "the CUDA runtime; " + code;
+        case cudaErrorNoDevice:
+            return "no CUDA-capable device is detected; " + code;
+        case cudaErrorStubLibrary:
+            return "the CUDA driver is a stub library; " + code;
+        case cudaErrorDevicesUnavailable:
+            return "all CUDA devices are busy or unavailable; " + code;
+        default:
+            return "cudaGetDeviceCount failed; " + code;
+    }
+}
+#endif
+
 class GpuTimer {
 public:
     GpuTimer(hipStream_t stream, bool enabled, double& accum_ms)
@@ -94,10 +115,49 @@ std::vector<MeBranchSpec> get_fusion_branches(MeFusionPreset preset) {
 
 } // namespace
 
+int gpu_device_count(std::string* why) {
+    int count = 0;
+#if defined(QTGMC_BACKEND_CUDA)
+    const cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();   // clear the (non-sticky) error state
+        if (why) *why = cuda_probe_reason(err);
+        return 0;
+    }
+#else
+    const hipError_t err = hipGetDeviceCount(&count);
+    if (err != hipSuccess) {
+        (void)hipGetLastError();
+        if (why) *why = std::string("hipGetDeviceCount: ") + hipGetErrorString(err);
+        return 0;
+    }
+#endif
+    if (count <= 0) {
+        if (why) *why = "the GPU runtime reports 0 devices";
+        return 0;
+    }
+    return count;
+}
+
+int require_gpu_device(int device_id) {
+    std::string why;
+    const int count = gpu_device_count(&why);
+    if (count <= 0) throw std::runtime_error("no GPU device found (" + why + ")");
+    if (device_id >= count) {
+        throw std::out_of_range("GPU device " + std::to_string(device_id) + " is out of range (" +
+                                std::to_string(count) + " GPU device" + (count == 1 ? "" : "s") +
+                                " available: 0.." + std::to_string(count - 1) + ")");
+    }
+    return count;
+}
+
 QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, bool enable_profiling,
                              int device_id, LogCallback log_cb)
     : fmt_(fmt), proc_fmt_(fmt), params_(params), profiling_(enable_profiling),
       device_id_(device_id), log_cb_(std::move(log_cb)) {
+    // Probe before the first device-bound call (DeviceGuard: hipGetDevice / hipSetDevice), so a
+    // machine without a GPU or GPU driver gets a clean exception instead of an unprobed runtime call
+    require_gpu_device(device_id_);
     DeviceGuard device_guard(device_id_);
     try {
     // Discover the weights before resolve(): a preset-default MatchEdi2=NNEDI3 only falls back to

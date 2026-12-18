@@ -28,6 +28,7 @@ import contextlib
 import gc
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -88,6 +89,17 @@ def run(cmd: list[str], timeout: int = TIMEOUT, **kw) -> subprocess.CompletedPro
 def no_mojibake(text: str) -> bool:
     """UTF-8 decoded as cp1252/latin-1 shows up as 'Ã'/'Â' pairs; a failed decode as U+FFFD."""
     return "�" not in text and "Ã" not in text and "Â" not in text
+
+
+def path_parts(path: str) -> list[str]:
+    """Path components split on '/' and '\\' alike: VapourSynth reports plugin_path with '/' on
+    Windows too, while os.path.join (and so the expected path) uses '\\'."""
+    return [p for p in re.split(r"[\\/]+", path) if p]
+
+
+def rc_text(rc: int) -> str:
+    """'rc=3221225477 (0xC0000005)': Windows NTSTATUS crash codes are unreadable in decimal."""
+    return f"rc={rc}" + (f" (0x{rc & 0xFFFFFFFF:08X})" if rc > 255 else "")
 
 
 # ----------------------------------------------------------------------------
@@ -257,11 +269,22 @@ def check4_non_ascii_plugin_dir(a: argparse.Namespace, tmp: str) -> None:
     ok = r.returncode == 0 and "CHILD-LOAD-OK" in out
     check(ok, f"4 LoadPlugin from <{NON_ASCII_DIR}/plugin_Ω/> in a fresh process",
           (f"+{len(deps)} sibling DLLs; " if deps else "") + f"rc={r.returncode} " + short(out, 400 if not ok else 200))
-    # the child already verified samefile(plugin_path, dst); %TEMP% may be an 8.3 short path on Windows,
-    # so only the non-ASCII components are compared literally here
+    # plugin_path must name the very same file (samefile: immune to the 8.3 short %TEMP% prefix such as
+    # C:/Users/RUNNER~1, to '/' vs '\\' and to drive-letter case) AND carry the non-ASCII components
+    # verbatim: a lossy ANSI round-trip turns 'Ω' into '?' (samefile would fail on the mangled path
+    # anyway, but the component check says why), a cp1252 mis-decode yields 'Ã'/'Â', a bad decode U+FFFD.
+    # Only the components created here are compared literally; the prefix belongs to the runner.
     line = next((ln for ln in r.stdout.splitlines() if ln.startswith("plugin_path=")), "")
-    check(ok and f"{NON_ASCII_DIR}{os.sep}plugin_Ω" in line and no_mojibake(line),
-          "4 plugin_path round-trips as UTF-8 (no mojibake)", short(line or r.stdout, 200))
+    reported = line[len("plugin_path="):].strip()
+    want_tail = [NON_ASCII_DIR, "plugin_Ω", os.path.basename(dst)]
+    got_tail = path_parts(reported)[-3:]
+    if IS_WINDOWS and got_tail:   # case-insensitive NTFS: the file name's case may legally differ
+        got_tail[-1], want_tail[-1] = got_tail[-1].lower(), want_tail[-1].lower()
+    same = bool(reported) and os.path.isfile(dst) and same_file(reported, dst)
+    tail_ok = got_tail == want_tail
+    check(ok and same and tail_ok and no_mojibake(reported),
+          "4 plugin_path round-trips as UTF-8 (no mojibake)",
+          f"samefile={same} components={'ok' if tail_ok else got_tail} :: " + short(line or r.stdout, 200))
 
 
 def check5_lifecycle(a: argparse.Namespace) -> None:
@@ -327,7 +350,7 @@ def check7_cli(a: argparse.Namespace, tmp: str) -> None:
         # 0 < rc < 256: a normal error exit, not a signal (rc < 0) or an NTSTATUS crash code (0xC0000005)
         check(0 < r.returncode < 256 and "[Error]" in r.stderr,
               "7 CLI --benchmark without a GPU -> clean [Error], non-zero exit",
-              f"rc={r.returncode} " + short(r.stderr))
+              rc_text(r.returncode) + " " + short(r.stderr))
 
 
 # ----------------------------------------------------------------------------
