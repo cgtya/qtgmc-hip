@@ -1,5 +1,6 @@
 #include "qtgmc_nnedi3.hpp"
 #include "qtgmc_gpu_types.hpp"
+#include "qtgmc_platform.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,10 +12,6 @@
 #include <numeric>
 #include <stdexcept>
 #include <vector>
-
-#if defined(__linux__)
-#include <unistd.h>
-#endif
 
 namespace qtgmc {
 
@@ -74,7 +71,7 @@ void Nnedi3GpuWeights::load(const std::string& path, int nsize_idx, int nns_idx,
     if (pscrn_val < 0 || pscrn_val > 4) throw std::invalid_argument("NNEDI3 pscrn out of range 0..4");
     qual_val = (qual_val >= 2) ? 2 : 1;
 
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::ifstream file(utf8_to_path(path), std::ios::binary | std::ios::ate);   // path is UTF-8
     if (!file.is_open()) {
         throw std::runtime_error("Cannot open NNEDI3 weights file: " + path);
     }
@@ -278,26 +275,21 @@ std::string find_nnedi3_weights(const std::vector<std::filesystem::path>& extra_
     };
 
     // 0. QTGMC_WEIGHTS_PATH environment override (file or directory)
-    if (const char* env = std::getenv("QTGMC_WEIGHTS_PATH"); env && env[0] != '\0') {
-        add_file_or_dir(fs::path(env));
+    if (const auto env = getenv_path("QTGMC_WEIGHTS_PATH")) {
+        add_file_or_dir(*env);
     }
 
     // 0b. Caller-supplied locations (e.g. the VapourSynth plugin directory)
     for (const auto& p : extra_first) add_file_or_dir(p);
 
-    // 1. Executable directory (via /proc/self/exe on Linux, fallback to argv0)
+    // 1. Executable directory (/proc/self/exe on Linux, GetModuleFileNameW on Windows; fallback argv0)
     fs::path exe_dir;
-#if defined(__linux__)
-    char buf[4096];
-    ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (len > 0) {
-        buf[len] = '\0';
-        exe_dir = fs::path(buf).parent_path();
+    if (const fs::path exe = executable_path(); !exe.empty()) {
+        exe_dir = exe.parent_path();
     }
-#endif
     if (exe_dir.empty() && argv0 && argv0[0] != '\0') {
         std::error_code ec;
-        fs::path p = fs::weakly_canonical(fs::path(argv0), ec);
+        fs::path p = fs::weakly_canonical(utf8_to_path(argv0), ec);   // argv0 is UTF-8 (wmain shim)
         if (!ec) exe_dir = p.parent_path();
     }
 
@@ -313,17 +305,16 @@ std::string find_nnedi3_weights(const std::vector<std::filesystem::path>& extra_
     candidates.push_back(fs::path("znedi3/nnedi3_weights.bin"));
     candidates.push_back(fs::path("../znedi3/nnedi3_weights.bin"));
 
-    // 3. Common system install paths
-    candidates.push_back(fs::path("/usr/share/qtgmc-hip/nnedi3_weights.bin"));
-    candidates.push_back(fs::path("/usr/local/share/qtgmc-hip/nnedi3_weights.bin"));
-    candidates.push_back(fs::path("/usr/lib/vapoursynth/nnedi3_weights.bin"));
-    candidates.push_back(fs::path("/usr/lib/x86_64-linux-gnu/vapoursynth/nnedi3_weights.bin"));
+    // 3. Platform system install paths (see platform_weights_dirs())
+    for (const auto& dir : platform_weights_dirs()) {
+        candidates.push_back(dir / "nnedi3_weights.bin");
+    }
 
     for (const auto& c : candidates) {
         std::error_code ec;
         if (fs::is_regular_file(c, ec) && fs::file_size(c, ec) == EXPECTED_NNEDI3_BYTES) {
             fs::path canon = fs::weakly_canonical(c, ec);
-            return ec ? c.string() : canon.string();
+            return path_to_utf8(ec ? c : canon);
         }
     }
     return {};

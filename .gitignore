@@ -11,6 +11,17 @@ cmake-build-*/
 *.exe
 qtgmc-hip
 
+# Windows build artifacts (MSVC / clang-cl / HIP SDK clang++ / nvcc)
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+out/
+CMakeSettings.json
+.vs/
+
 # Generated CUDA stubs & Ninja artifacts
 cuda_stubs/
 .ninja_deps

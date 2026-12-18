@@ -10,6 +10,9 @@
 # Needs: python3 + numpy + VapourSynth (R55+, Python module), vspipe; ffmpeg is optional (without
 # it a synthetic clip replaces the Jellyfish test clip). All scratch files live in a mktemp -d
 # directory that is removed on exit.
+#
+# Thin wrapper: the cross-platform entry point is `python3 tests/vs/test_vs_plugin.py [options]`
+# (build-tree defaults, temporary --workdir); on Windows use tests/vs/run_vs_tests.ps1.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

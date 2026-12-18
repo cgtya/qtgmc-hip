@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qtgmc_gpu_api.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>

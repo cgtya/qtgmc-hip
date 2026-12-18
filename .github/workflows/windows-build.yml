@@ -1,0 +1,434 @@
+# Windows build + CPU-only smoke test of the qtgmc_hip VapourSynth plugin and the qtgmc-hip CLI.
+#
+#   windows-hip : AMD HIP via ROCm 10.2 for Windows (TheRock) pip devel wheels  (owner priority)
+#   windows-cuda: NVIDIA CUDA (MSVC + nvcc, static cudart)
+#
+# Hosted runners have no GPU: kernels, md5 parity, VRAM lifecycle and throughput are verified on
+# real hardware (tests\vs\run_vs_tests.ps1, tests/run_tests.sh under Git Bash). CI proves that both
+# backends compile and link with the Windows toolchains, that the DLL exports exactly
+# VapourSynthPluginInit2, which runtime DLLs it imports, and that it loads / fails cleanly without a
+# GPU (tests/vs/ci_smoke.py). Each job uploads the portable `cmake --install` package (dist/).
+name: windows-build
+
+on:
+  push:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "CMakeLists.txt"
+      - "tests/vs/**"
+      - ".github/workflows/windows-build.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "CMakeLists.txt"
+      - "tests/vs/**"
+      - ".github/workflows/windows-build.yml"
+  workflow_dispatch:
+    inputs:
+      hip_architectures:
+        description: 'CMAKE_HIP_ARCHITECTURES override, e.g. "gfx1201" (empty = CMakeLists.txt Windows default)'
+        required: false
+        default: ""
+      cuda_version:
+        description: "CUDA Toolkit version for Jimver/cuda-toolkit"
+        required: false
+        default: "13.3.1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ROCM_VERSION: "10.2.0"
+  ROCM_INDEX_URL: "https://stable.repo.amd.com/rocm/whl-next/"
+  PYTHON_VERSION: "3.12"
+  PYTHONUTF8: "1"                # non-ASCII paths in ci_smoke.py output on a cp1252 console
+  PYTHONIOENCODING: "utf-8"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  # ==========================================================================
+  # AMD HIP (ROCm 10.2 for Windows / TheRock) - owner priority
+  # ==========================================================================
+  windows-hip:
+    name: Windows AMD HIP (ROCm 10.2)
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      HIP_ARCHS: ${{ github.event.inputs.hip_architectures }}   # empty on push / pull_request
+    steps:
+      - name: Checkout qtgmc-hip
+        uses: actions/checkout@v6
+        with:
+          path: qtgmc-hip
+
+      - name: Checkout znedi3 (nnedi3_weights.bin only)
+        uses: actions/checkout@v6
+        with:
+          repository: sekrit-twc/znedi3
+          path: znedi3
+          sparse-checkout: nnedi3_weights.bin
+          sparse-checkout-cone-mode: false
+
+      - name: MSVC developer environment (x64)
+        # clang++ targets x86_64-pc-windows-msvc and links against the MSVC/UCRT libraries + Windows SDK
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v6
+
+      - name: Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install VapourSynth + numpy
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          python -m pip install --upgrade pip
+          python -m pip install vapoursynth numpy
+          python -c "import vapoursynth as vs; print('VapourSynth', vs.__version__, vs.get_include())"
+          Get-Command vspipe | Format-List Source
+
+      - name: Install ROCm ${{ env.ROCM_VERSION }} for Windows (pip devel wheels)
+        # rocm-docs docs/install/include/200-install.rst (os=windows, i=pip) + pip-packages-table.rst:
+        #   rocm[devel] = "Compilers, CMake configuration, headers, and static libraries."
+        # rocm-sdk init / path: rocm-docs 300-post-install.rst and TheRock RELEASES.md
+        #   ("Using ROCm Python packages"): rocm-sdk path --root | --bin | --cmake.
+        # The device-gfx* extras only carry math-library kernels; qtgmc builds its own device code.
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          python -m pip install --index-url "$env:ROCM_INDEX_URL" "rocm[devel]==$env:ROCM_VERSION"
+          rocm-sdk init
+          rocm-sdk version
+          rocm-sdk targets
+
+      - name: Configure ROCm environment
+        # Same variables as rocm-docs 300-post-install.rst (os=windows: HIP_DEVICE_LIB_PATH, HIP_PATH,
+        # HIP_PLATFORM, LLVM_PATH, PATH += bin;lib\llvm\bin), rooted at the pip devel tree instead of
+        # C:\TheRock\build and exported to later steps instead of `setx /M`.
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          $root = (rocm-sdk path --root | Select-Object -Last 1).Trim()
+          $bin = (rocm-sdk path --bin | Select-Object -Last 1).Trim()
+          $cmakeDir = (rocm-sdk path --cmake | Select-Object -Last 1).Trim()
+          $root = (Resolve-Path -LiteralPath $root).Path
+          $llvm = Join-Path $root 'lib\llvm'
+          $clang = Join-Path $llvm 'bin\clang++.exe'
+          $bitcode = Join-Path $llvm 'amdgcn\bitcode'
+          Write-Host "ROCm root : $root`nROCm bin  : $bin`nROCm cmake: $cmakeDir"
+          if (-not (Test-Path -LiteralPath $clang)) {
+            Get-ChildItem -LiteralPath $root -Recurse -Filter 'clang++.exe' -ErrorAction SilentlyContinue | ForEach-Object FullName
+            throw "clang++.exe not found at $clang (layout differs from the TheRock dist layout)"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $cmakeDir 'hip'))) { throw "no hip CMake package in $cmakeDir" }
+          "HIP_PATH=$root"          >> $env:GITHUB_ENV
+          "HIP_PLATFORM=amd"        >> $env:GITHUB_ENV
+          "LLVM_PATH=$llvm"         >> $env:GITHUB_ENV
+          "ROCM_CMAKE_DIR=$cmakeDir" >> $env:GITHUB_ENV
+          "HIP_CLANGXX=$($clang -replace '\\', '/')" >> $env:GITHUB_ENV
+          if (Test-Path -LiteralPath $bitcode) { "HIP_DEVICE_LIB_PATH=$bitcode" >> $env:GITHUB_ENV }
+          else { Write-Warning "no $bitcode (clang uses its resource-dir device libraries)" }
+          $bin >> $env:GITHUB_PATH
+          (Join-Path $llvm 'bin') >> $env:GITHUB_PATH
+          & $clang --version
+          Get-ChildItem -LiteralPath $root -Recurse -Filter 'amdhip64*.dll' -ErrorAction SilentlyContinue |
+            ForEach-Object { "HIP runtime in SDK: $($_.FullName) ($($_.VersionInfo.FileVersion))" }
+
+      - name: Configure (Ninja + HIP clang++ for CXX and HIP)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          $cmakeArgs = @(
+            '-S', 'qtgmc-hip', '-B', 'build', '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DQTGMC_BACKEND=ROCM',
+            "-DCMAKE_CXX_COMPILER=$env:HIP_CLANGXX",
+            "-DCMAKE_HIP_COMPILER=$env:HIP_CLANGXX",
+            "-DCMAKE_PREFIX_PATH=$($env:ROCM_CMAKE_DIR -replace '\\', '/')",
+            '-DQTGMC_BUILD_VS_PLUGIN=ON',
+            '-DQTGMC_CLI_FFMPEG=OFF',
+            "-DQTGMC_WEIGHTS_SRC=$($env:GITHUB_WORKSPACE -replace '\\', '/')/znedi3/nnedi3_weights.bin",
+            "-DPython3_EXECUTABLE=$((Get-Command python).Source -replace '\\', '/')"
+          )
+          if ($env:HIP_ARCHS) { $cmakeArgs += "-DCMAKE_HIP_ARCHITECTURES=$env:HIP_ARCHS" }
+          cmake @cmakeArgs
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Install (portable package)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          cmake --install build --prefix dist
+          Get-ChildItem -Recurse dist | ForEach-Object { '{0,12:N0}  {1}' -f $_.Length, $_.FullName }
+
+      - name: Exports / dependents (dumpbin)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          function Get-DumpbinExports([string]$Path) {
+            $out = dumpbin /nologo /exports $Path
+            # "    ordinal hint RVA      name" rows: <ordinal> <hint> <rva> <name>
+            $out | Select-String -Pattern '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]{8}\s+(\S+)' |
+              ForEach-Object { $_.Matches[0].Groups[1].Value }
+          }
+          function Get-DumpbinDependents([string]$Path) {
+            dumpbin /nologo /dependents $Path | Select-String -Pattern '^\s{4}(\S+\.dll)\s*$' |
+              ForEach-Object { $_.Matches[0].Groups[1].Value }
+          }
+          $dll = 'dist\vapoursynth\qtgmc_hip.dll'
+          $exe = 'dist\cli\qtgmc-hip.exe'
+          dumpbin /nologo /exports $dll
+          dumpbin /nologo /dependents $dll
+          dumpbin /nologo /dependents $exe
+          $exports = @(Get-DumpbinExports $dll)
+          if ($exports.Count -ne 1 -or $exports[0] -ne 'VapourSynthPluginInit2') {
+            throw "qtgmc_hip.dll must export exactly VapourSynthPluginInit2, got: $($exports -join ', ')"
+          }
+          $deps = @(Get-DumpbinDependents $dll)
+          $hip = @($deps | Where-Object { $_ -match '^amdhip64' })
+          if ($hip.Count -ne 1) { throw "expected exactly one amdhip64_*.dll import, got: $($deps -join ', ')" }
+          # D6: record which HIP runtime ABI the plugin needs (Adrenalin ships amdhip64_<N>.dll in System32)
+          $sdkDll = Get-ChildItem -LiteralPath $env:HIP_PATH -Recurse -Filter $hip[0] -ErrorAction SilentlyContinue | Select-Object -First 1
+          $ver = if ($sdkDll) { $sdkDll.VersionInfo.FileVersion } else { 'not found in the SDK tree' }
+          "HIP_RUNTIME_DLL=$($hip[0])" >> $env:GITHUB_ENV
+          @(
+            "### qtgmc_hip.dll (AMD HIP, ROCm $env:ROCM_VERSION)",
+            "- exports: ``$($exports -join ', ')``",
+            "- HIP runtime import: **``$($hip[0])``** (SDK file version $ver)",
+            "- all imports: ``$($deps -join ', ')``"
+          ) -join "`n" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Test-suite portability probe (imports, Windows VRAM/RSS readers)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          python -B -c "import sys; sys.path.insert(0, r'qtgmc-hip\tests\vs'); import test_vs_plugin as t; print('plugin default:', t._default_artifact(t.REPO, 'libqtgmc_hip.so', 'qtgmc_hip.dll')); print('RSS bytes:', t._rss()); what, fn = t._vram_reader(); print('VRAM reader:', what, '->', fn())"
+
+      - name: Smoke test (CPU runner, no GPU)
+        # Unverified on hosted runners: the plugin imports amdhip64_<N>.dll, which is not in System32
+        # without the AMD Adrenalin driver. The runtime closure (amdhip64 + its non-system imports) is
+        # copied next to a temporary copy of the plugin - VapourSynth's loader never searches PATH -
+        # but whether amdhip64 initialises (and reports 0 devices) on a machine without an AMD
+        # display driver is not known yet. Non-blocking until it has been seen green; the build and
+        # dumpbin gates above are blocking. The CLI finds the runtime through PATH (exe search order).
+        continue-on-error: true
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          $smoke = Join-Path $env:RUNNER_TEMP 'smoke-hip'
+          New-Item -ItemType Directory -Force $smoke | Out-Null
+          Copy-Item dist\vapoursynth\qtgmc_hip.dll $smoke
+          $sdkDlls = @{}
+          Get-ChildItem -LiteralPath $env:HIP_PATH -Recurse -Filter '*.dll' -ErrorAction SilentlyContinue |
+            ForEach-Object { if (-not $sdkDlls.ContainsKey($_.Name.ToLower())) { $sdkDlls[$_.Name.ToLower()] = $_.FullName } }
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          $queue.Enqueue((Join-Path $smoke 'qtgmc_hip.dll'))
+          $closure = @()
+          while ($queue.Count -gt 0) {
+            $file = $queue.Dequeue()
+            foreach ($dep in (dumpbin /nologo /dependents $file | Select-String -Pattern '^\s{4}(\S+\.dll)\s*$' |
+                              ForEach-Object { $_.Matches[0].Groups[1].Value })) {
+              $key = $dep.ToLower()
+              if ($sdkDlls.ContainsKey($key) -and -not (Test-Path (Join-Path $smoke $dep))) {
+                Copy-Item $sdkDlls[$key] $smoke
+                $closure += $dep
+                $queue.Enqueue((Join-Path $smoke $dep))
+              }
+            }
+          }
+          Write-Host "HIP runtime closure next to the plugin copy: $($closure -join ', ')"
+          $runtimeDir = Join-Path $env:RUNNER_TEMP 'hip-runtime'
+          New-Item -ItemType Directory -Force $runtimeDir | Out-Null
+          foreach ($d in $closure) { Copy-Item (Join-Path $smoke $d) $runtimeDir }
+          # ci_smoke.py's exit code is the step result: handled explicitly instead of a generic throw
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -B qtgmc-hip\tests\vs\ci_smoke.py --plugin (Join-Path $smoke 'qtgmc_hip.dll') `
+            --cli dist\cli\qtgmc-hip.exe --weights znedi3\nnedi3_weights.bin
+          exit $LASTEXITCODE
+
+      - name: Build info
+        if: always()
+        run: |
+          if (-not (Test-Path dist)) { exit 0 }
+          @(
+            "qtgmc-hip Windows AMD HIP build",
+            "commit:        $env:GITHUB_SHA",
+            "ROCm:          $env:ROCM_VERSION (pip rocm[devel], TheRock)",
+            "HIP archs:     $(if ($env:HIP_ARCHS) { $env:HIP_ARCHS } else { 'CMakeLists.txt Windows default (gfx1030..gfx1201)' })",
+            "HIP runtime:   $env:HIP_RUNTIME_DLL (must be loadable: the Adrenalin driver's System32 copy if the",
+            "               version matches, else place the qtgmc-hip-windows-hip-runtime DLLs next to",
+            "               qtgmc_hip.dll - never into System32)",
+            "",
+            "vapoursynth\qtgmc_hip.dll + vapoursynth\qtgmc_hip\nnedi3_weights.bin -> a VapourSynth plugin directory",
+            "cli\qtgmc-hip.exe + cli\nnedi3_weights.bin (Y4M-only CLI: QTGMC_CLI_FFMPEG=OFF)",
+            "Hardware check: tests\vs\run_vs_tests.ps1 -Plugin <dll> -Cli <exe>"
+          ) | Set-Content -Encoding utf8 dist\BUILD-INFO.txt
+
+      - name: Upload package
+        uses: actions/upload-artifact@v6
+        with:
+          name: qtgmc-hip-windows-hip
+          path: dist/
+          if-no-files-found: error
+
+      - name: Upload HIP runtime closure (for testing on machines without a matching driver runtime)
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: qtgmc-hip-windows-hip-runtime
+          path: ${{ runner.temp }}/hip-runtime/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ==========================================================================
+  # NVIDIA CUDA (MSVC host compiler + nvcc, static cudart)
+  # ==========================================================================
+  windows-cuda:
+    name: Windows NVIDIA CUDA
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - name: Checkout qtgmc-hip
+        uses: actions/checkout@v6
+        with:
+          path: qtgmc-hip
+
+      - name: Checkout znedi3 (nnedi3_weights.bin only)
+        uses: actions/checkout@v6
+        with:
+          repository: sekrit-twc/znedi3
+          path: znedi3
+          sparse-checkout: nnedi3_weights.bin
+          sparse-checkout-cone-mode: false
+
+      - name: MSVC developer environment (x64)
+        # nvcc's Windows host compiler must be cl.exe. If a runner-image update ships an MSVC that nvcc
+        # rejects ("unsupported Microsoft Visual Studio version"), pin it here with `toolset: 14.xx`.
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: CUDA Toolkit
+        id: cuda
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ github.event.inputs.cuda_version || '13.3.1' }}
+          method: network
+          sub-packages: '["nvcc", "cudart", "crt", "nvvm"]'
+
+      - name: Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v6
+
+      - name: Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install VapourSynth + numpy
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          python -m pip install --upgrade pip
+          python -m pip install vapoursynth numpy
+          python -c "import vapoursynth as vs; print('VapourSynth', vs.__version__, vs.get_include())"
+          Get-Command vspipe | Format-List Source
+          nvcc --version
+
+      - name: Configure (Ninja + MSVC + nvcc)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          cmake -S qtgmc-hip -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DQTGMC_BACKEND=CUDA `
+            -DCMAKE_CXX_COMPILER=cl `
+            "-DCMAKE_CUDA_COMPILER=$(($env:CUDA_PATH -replace '\\', '/'))/bin/nvcc.exe" `
+            "-DCMAKE_CUDA_ARCHITECTURES=75;80;86;89;90-virtual" `
+            -DQTGMC_BUILD_VS_PLUGIN=ON `
+            -DQTGMC_CLI_FFMPEG=OFF `
+            "-DQTGMC_WEIGHTS_SRC=$($env:GITHUB_WORKSPACE -replace '\\', '/')/znedi3/nnedi3_weights.bin" `
+            "-DPython3_EXECUTABLE=$((Get-Command python).Source -replace '\\', '/')"
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Install (portable package)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          cmake --install build --prefix dist
+          Get-ChildItem -Recurse dist | ForEach-Object { '{0,12:N0}  {1}' -f $_.Length, $_.FullName }
+
+      - name: Exports / dependents (dumpbin)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          function Get-DumpbinExports([string]$Path) {
+            $out = dumpbin /nologo /exports $Path
+            $out | Select-String -Pattern '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]{8}\s+(\S+)' |
+              ForEach-Object { $_.Matches[0].Groups[1].Value }
+          }
+          function Get-DumpbinDependents([string]$Path) {
+            dumpbin /nologo /dependents $Path | Select-String -Pattern '^\s{4}(\S+\.dll)\s*$' |
+              ForEach-Object { $_.Matches[0].Groups[1].Value }
+          }
+          $dll = 'dist\vapoursynth\qtgmc_hip.dll'
+          $exe = 'dist\cli\qtgmc-hip.exe'
+          dumpbin /nologo /exports $dll
+          dumpbin /nologo /dependents $dll
+          dumpbin /nologo /dependents $exe
+          $exports = @(Get-DumpbinExports $dll)
+          if ($exports.Count -ne 1 -or $exports[0] -ne 'VapourSynthPluginInit2') {
+            throw "qtgmc_hip.dll must export exactly VapourSynthPluginInit2, got: $($exports -join ', ')"
+          }
+          # D5: static cudart -> no cudart64_*.dll import (nvcuda.dll is loaded at runtime from the driver)
+          foreach ($f in @($dll, $exe)) {
+            $cudart = @(Get-DumpbinDependents $f | Where-Object { $_ -match '^cudart' })
+            if ($cudart.Count -ne 0) { throw "$f imports $($cudart -join ', ') (expected static cudart)" }
+          }
+          $deps = @(Get-DumpbinDependents $dll)
+          @(
+            "### qtgmc_hip.dll (NVIDIA CUDA ${{ steps.cuda.outputs.cuda }})",
+            "- exports: ``$($exports -join ', ')``",
+            "- imports: ``$($deps -join ', ')`` (no cudart64_*.dll: static cudart)"
+          ) -join "`n" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Test-suite portability probe (imports, Windows VRAM/RSS readers)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true   # pwsh 7.4+: a failing native command stops the step
+          python -B -c "import sys; sys.path.insert(0, r'qtgmc-hip\tests\vs'); import test_vs_plugin as t; print('plugin default:', t._default_artifact(t.REPO, 'libqtgmc_hip.so', 'qtgmc_hip.dll')); print('RSS bytes:', t._rss()); what, fn = t._vram_reader(); print('VRAM reader:', what, '->', fn())"
+
+      - name: Smoke test (CPU runner, no GPU)
+        # cudart_static loads nvcuda.dll lazily: without an NVIDIA driver LoadPlugin succeeds and
+        # cudaGetDeviceCount fails -> "no GPU device found". Blocking.
+        run: |
+          # ci_smoke.py's exit code is the step result: handled explicitly instead of a generic throw
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -B qtgmc-hip\tests\vs\ci_smoke.py --plugin dist\vapoursynth\qtgmc_hip.dll `
+            --cli dist\cli\qtgmc-hip.exe --weights znedi3\nnedi3_weights.bin
+          exit $LASTEXITCODE
+
+      - name: Build info
+        run: |
+          @(
+            "qtgmc-hip Windows NVIDIA CUDA build",
+            "commit:        $env:GITHUB_SHA",
+            "CUDA:          ${{ steps.cuda.outputs.cuda }} (static cudart; needs only the NVIDIA driver)",
+            "CUDA archs:    75;80;86;89;90-virtual",
+            "",
+            "vapoursynth\qtgmc_hip.dll + vapoursynth\qtgmc_hip\nnedi3_weights.bin -> a VapourSynth plugin directory",
+            "cli\qtgmc-hip.exe + cli\nnedi3_weights.bin (Y4M-only CLI: QTGMC_CLI_FFMPEG=OFF)",
+            "Hardware check: tests\vs\run_vs_tests.ps1 -Plugin <dll> -Cli <exe>"
+          ) | Set-Content -Encoding utf8 dist\BUILD-INFO.txt
+
+      - name: Upload package
+        uses: actions/upload-artifact@v6
+        with:
+          name: qtgmc-hip-windows-cuda
+          path: dist/
+          if-no-files-found: error

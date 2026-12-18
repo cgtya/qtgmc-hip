@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""qtgmc_hip smoke test for CI runners without a GPU (and a quick sanity check on GPU machines).
+
+  python tests/vs/ci_smoke.py --plugin <qtgmc_hip.dll | libqtgmc_hip.so> --cli <qtgmc-hip[.exe]>
+                              [--weights nnedi3_weights.bin] [--vspipe vspipe] [--expect-gpu]
+
+Checks (one [PASS]/[FAIL]/[SKIP] line each; exit code 1 if anything failed):
+  1  LoadPlugin, core.qtgmc_hip namespace, QTGMC registered with the expected key parameters
+  2  QTGMC(BlankClip 640x480 YUV420P8, TFF=True): no GPU -> clean vs.Error "no GPU device found";
+     --expect-gpu -> a frame is rendered
+  3  non-ASCII UTF-8 WeightsPath: an existing directory passes argument parsing (no GPU: the error is
+     "no GPU device found", not "does not exist"); a missing one reports the intact UTF-8 path
+  4  plugin copied into a non-ASCII directory loads in a fresh process (plugin_path round-trips)
+  5  20x fresh core -> LoadPlugin -> teardown in a child process that exits with code 0
+     (Windows: GET_MODULE_HANDLE_EX_FLAG_PIN, Linux: -z nodelete)
+  6  vspipe runs a script that loads the plugin and outputs a BlankClip (exit code 0)
+  7  CLI: --help prints the usage (also from a non-ASCII working directory); --benchmark fails
+     cleanly with "[Error]" without a GPU, or completes with --expect-gpu
+
+Needs only Python 3.10+ and the vapoursynth module (no numpy). Every child process has a timeout,
+so a hang at plugin load / core teardown / process exit fails the check instead of the CI job.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import gc
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import traceback
+
+import vapoursynth as vs
+
+IS_WINDOWS = sys.platform == "win32"
+NON_ASCII_DIR = "Ünïcødé_Öçşğü_Ω"
+NO_GPU = "no GPU device found"
+EXPECTED_ARGS = {           # name -> type in the registered QTGMC signature (src/vs_plugin.cpp kArgs)
+    "clip": "vnode", "Preset": "data", "TFF": "int", "WeightsPath": "data", "DeviceId": "int",
+    "ShowSettings": "int", "SourceMatch": "int", "ProgSADMask": "float",
+}
+UTF8 = {"encoding": "utf-8", "errors": "replace"}
+TIMEOUT = 180
+RESULTS = {"pass": 0, "fail": 0, "skip": 0}
+FAILED: list[str] = []
+
+
+def check(cond: bool, label: str, detail: str = "") -> bool:
+    RESULTS["pass" if cond else "fail"] += 1
+    if not cond:
+        FAILED.append(label)
+    print(f"[{'PASS' if cond else 'FAIL'}] {label}" + (f" :: {detail}" if detail else ""), flush=True)
+    return cond
+
+
+def skip(label: str, why: str) -> None:
+    RESULTS["skip"] += 1
+    print(f"[SKIP] {label} :: {why}", flush=True)
+
+
+def short(text: str, n: int = 240) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else "..." + text[-n:]
+
+
+def child_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+    return env
+
+
+def run(cmd: list[str], timeout: int = TIMEOUT, **kw) -> subprocess.CompletedProcess:
+    """subprocess.run with UTF-8 decoding and a timeout (a hang becomes rc=-999)."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=child_env(), **UTF8, **kw)
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        err = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return subprocess.CompletedProcess(cmd, -999, out, err + f"\n[timeout after {timeout} s]")
+    except OSError as e:
+        return subprocess.CompletedProcess(cmd, -998, "", f"cannot start {cmd[0]}: {e}")
+
+
+def no_mojibake(text: str) -> bool:
+    """UTF-8 decoded as cp1252/latin-1 shows up as 'Ã'/'Â' pairs; a failed decode as U+FFFD."""
+    return "�" not in text and "Ã" not in text and "Â" not in text
+
+
+# ----------------------------------------------------------------------------
+# Fresh VapourSynth cores (one environment per use, destroyed afterwards)
+# ----------------------------------------------------------------------------
+class _FreshPolicy(vs.EnvironmentPolicy):
+    def __init__(self) -> None:
+        self.api = None
+        self.current = None
+
+    def on_policy_registered(self, special_api) -> None:
+        self.api = special_api
+
+    def on_policy_cleared(self) -> None:
+        self.api = None
+
+    def get_current_environment(self):
+        return self.current
+
+    def set_environment(self, environment):
+        previous, self.current = self.current, environment
+        return previous
+
+    def is_alive(self, environment) -> bool:
+        return environment is not None
+
+
+_POLICY: _FreshPolicy | None = None
+
+
+@contextlib.contextmanager
+def fresh_core():
+    global _POLICY
+    if _POLICY is None:
+        _POLICY = _FreshPolicy()
+        vs.register_policy(_POLICY)
+    data = _POLICY.api.create_environment()
+    previous, _POLICY.current = _POLICY.current, data
+    try:
+        yield vs.core.core
+    finally:
+        _POLICY.current = previous
+        gc.collect()
+        _POLICY.api.destroy_environment(data)
+        del data
+        gc.collect()
+
+
+def same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def load_plugin(core: vs.Core, path: str) -> None:
+    """LoadPlugin, tolerating an autoloaded copy of the same file (a different one is an error)."""
+    try:
+        loaded = core.qtgmc_hip
+    except AttributeError:
+        core.std.LoadPlugin(path)
+        return
+    if not same_file(loaded.plugin_path, path):
+        raise vs.Error(f"qtgmc_hip is already loaded from {loaded.plugin_path} (autoload?), not {path}")
+
+
+def qtgmc_blank(core: vs.Core, **kw) -> vs.VideoNode:
+    clip = core.std.BlankClip(format=vs.YUV420P8, width=640, height=480, length=8)
+    return core.qtgmc_hip.QTGMC(clip, TFF=True, **kw)
+
+
+def expect_qtgmc(core: vs.Core, label: str, expect_gpu: bool, want_error: str | None = None,
+                 forbid: str | None = None, **kw) -> str:
+    """Run QTGMC on a BlankClip. want_error: required substring of the vs.Error (None: no GPU ->
+    'no GPU device found', GPU -> success with one rendered frame). Returns the error text."""
+    try:
+        node = qtgmc_blank(core, **kw)
+        frame = node.get_frame(0)
+        detail = f"rendered frame 0 ({frame.width}x{frame.height}, {node.num_frames} frames)"
+        del frame, node
+        ok = want_error is None and expect_gpu
+        check(ok, label, detail if ok else f"expected vs.Error ({want_error or NO_GPU}), got {detail}")
+        return ""
+    except vs.Error as e:
+        msg = str(e)
+        needle = want_error or (None if expect_gpu else NO_GPU)
+        ok = needle is not None and needle in msg and (forbid is None or forbid not in msg)
+        check(ok, label, short(msg))
+        return msg
+
+
+# ----------------------------------------------------------------------------
+# Checks
+# ----------------------------------------------------------------------------
+def check1_registration(a: argparse.Namespace) -> bool:
+    print("\n=== 1: LoadPlugin + QTGMC registration ===", flush=True)
+    try:
+        with fresh_core() as core:
+            load_plugin(core, a.plugin)
+            ns = core.qtgmc_hip
+            check(same_file(ns.plugin_path, a.plugin), "1 LoadPlugin -> core.qtgmc_hip",
+                  f"{ns.identifier} from {ns.plugin_path}")
+            fn = ns.QTGMC
+            sig = {}
+            for part in fn.signature.split(";"):
+                if part:
+                    name, typ, *_ = part.split(":")
+                    sig[name] = typ
+            bad = {k: sig.get(k) for k, t in EXPECTED_ARGS.items() if sig.get(k) != t}
+            check(not bad, "1 QTGMC signature has the expected key parameters",
+                  f"{len(sig)} arguments" + (f"; missing/wrong: {bad}" if bad else ""))
+            check(fn.return_signature.startswith("clip:vnode"), "1 QTGMC returns a clip", fn.return_signature)
+            return True
+    except Exception as e:  # noqa: BLE001
+        check(False, "1 LoadPlugin -> core.qtgmc_hip", f"{type(e).__name__}: {short(e, 400)}")
+        return False
+
+
+def check2_no_gpu_error(a: argparse.Namespace) -> None:
+    print("\n=== 2: QTGMC on a BlankClip ===", flush=True)
+    label = ("2 QTGMC(BlankClip 640x480 YUV420P8, TFF=True) renders" if a.expect_gpu else
+             f"2 QTGMC(BlankClip 640x480 YUV420P8, TFF=True) -> clean vs.Error '{NO_GPU}'")
+    kw = {"WeightsPath": a.weights} if a.weights else {}
+    with fresh_core() as core:
+        load_plugin(core, a.plugin)
+        expect_qtgmc(core, label, a.expect_gpu, **kw)
+
+
+def check3_utf8_weights(a: argparse.Namespace, tmp: str) -> None:
+    print("\n=== 3: non-ASCII UTF-8 WeightsPath ===", flush=True)
+    wdir = os.path.join(tmp, NON_ASCII_DIR)
+    missing = os.path.join(wdir, "missing_Ω", "nnedi3_weights.bin")
+    with fresh_core() as core:
+        load_plugin(core, a.plugin)
+        if a.weights:
+            os.makedirs(wdir, exist_ok=True)
+            shutil.copy2(a.weights, os.path.join(wdir, "nnedi3_weights.bin"))
+            what = "renders" if a.expect_gpu else f"passes parse_args -> '{NO_GPU}'"
+            expect_qtgmc(core, f"3 WeightsPath=<{NON_ASCII_DIR}/> (existing) {what}", a.expect_gpu,
+                         forbid="does not exist", WeightsPath=wdir)
+        else:
+            skip("3 WeightsPath=<non-ASCII dir> (existing)", "no --weights given")
+        msg = expect_qtgmc(core, "3 WeightsPath=<missing non-ASCII path> -> 'does not exist'", a.expect_gpu,
+                           want_error="does not exist", WeightsPath=missing)
+        check(missing in msg and no_mojibake(msg), "3 missing-path error carries the intact UTF-8 path",
+              short(msg))
+
+
+def check4_non_ascii_plugin_dir(a: argparse.Namespace, tmp: str) -> None:
+    print("\n=== 4: plugin in a non-ASCII directory (fresh process) ===", flush=True)
+    pdir = os.path.join(tmp, NON_ASCII_DIR, "plugin_Ω")
+    os.makedirs(pdir, exist_ok=True)
+    dst = os.path.join(pdir, os.path.basename(a.plugin))
+    shutil.copy2(a.plugin, dst)
+    deps = []
+    if IS_WINDOWS:
+        # private runtime DLLs placed next to the plugin (e.g. amdhip64_*.dll on a CI runner): the
+        # Windows plugin loader searches only the DLL's own directory and System32, never PATH
+        src_dir = os.path.dirname(a.plugin)
+        for dll in glob.glob(os.path.join(src_dir, "*.dll")):
+            if not same_file(dll, a.plugin):
+                shutil.copy2(dll, pdir)
+                deps.append(os.path.basename(dll))
+    r = run([sys.executable, "-B", os.path.abspath(__file__), "--child", "load", "--plugin", dst,
+             "--cli", a.cli] + (["--expect-gpu"] if a.expect_gpu else []))
+    out = r.stdout + r.stderr
+    ok = r.returncode == 0 and "CHILD-LOAD-OK" in out
+    check(ok, f"4 LoadPlugin from <{NON_ASCII_DIR}/plugin_Ω/> in a fresh process",
+          (f"+{len(deps)} sibling DLLs; " if deps else "") + f"rc={r.returncode} " + short(out, 400 if not ok else 200))
+    # the child already verified samefile(plugin_path, dst); %TEMP% may be an 8.3 short path on Windows,
+    # so only the non-ASCII components are compared literally here
+    line = next((ln for ln in r.stdout.splitlines() if ln.startswith("plugin_path=")), "")
+    check(ok and f"{NON_ASCII_DIR}{os.sep}plugin_Ω" in line and no_mojibake(line),
+          "4 plugin_path round-trips as UTF-8 (no mojibake)", short(line or r.stdout, 200))
+
+
+def check5_lifecycle(a: argparse.Namespace) -> None:
+    print("\n=== 5: 20x fresh core -> LoadPlugin -> teardown (child process) ===", flush=True)
+    r = run([sys.executable, "-B", os.path.abspath(__file__), "--child", "lifecycle", "--plugin", a.plugin,
+             "--cli", a.cli] + (["--expect-gpu"] if a.expect_gpu else []) +
+            (["--weights", a.weights] if a.weights else []), timeout=600)
+    out = r.stdout + r.stderr
+    check(r.returncode == 0 and "CHILD-LIFECYCLE-OK 20/20" in out,
+          "5 20x core lifecycle" + (" (+ QTGMC frame)" if a.expect_gpu else "") + ", process exit code 0",
+          f"rc={r.returncode} " + short(out))
+
+
+VPY = r'''
+import vapoursynth as vs
+core = vs.core
+try:
+    core.qtgmc_hip                      # autoloaded copy (same file is fine)
+except AttributeError:
+    core.std.LoadPlugin(plugin)
+clip = core.std.BlankClip(format=vs.YUV420P8, width=640, height=480, length=10)
+if globals().get("qtgmc") == "1":
+    clip = core.qtgmc_hip.QTGMC(clip, TFF=True, Preset="Fast")
+clip.set_output()
+'''
+
+
+def check6_vspipe(a: argparse.Namespace, tmp: str) -> None:
+    print("\n=== 6: vspipe ===", flush=True)
+    if not (shutil.which(a.vspipe) or os.path.isfile(a.vspipe)):
+        check(False, "6 vspipe available", f"not found: {a.vspipe}")
+        return
+    vpy = os.path.join(tmp, "smoke.vpy")
+    with open(vpy, "w", encoding="utf-8") as fp:
+        fp.write(VPY)
+    r = run([a.vspipe, "-a", f"plugin={a.plugin}", "-c", "y4m", vpy, os.devnull])
+    check(r.returncode == 0, f"6 vspipe -c y4m (LoadPlugin + BlankClip) -> {os.devnull} exit code 0",
+          f"rc={r.returncode} " + short(r.stderr))
+    if a.expect_gpu:
+        r = run([a.vspipe, "-a", f"plugin={a.plugin}", "-a", "qtgmc=1", vpy, "--"])
+        check(r.returncode == 0, "6 vspipe QTGMC(BlankClip) exit code 0", f"rc={r.returncode} " + short(r.stderr))
+
+
+def check7_cli(a: argparse.Namespace, tmp: str) -> None:
+    print("\n=== 7: CLI ===", flush=True)
+    r = run([a.cli, "--help"])
+    out = r.stdout + r.stderr
+    check(r.returncode == 0 and "Usage:" in out, "7 CLI --help prints the usage, exit code 0",
+          f"rc={r.returncode}, {len(out.splitlines())} lines")
+    cwd = os.path.join(tmp, NON_ASCII_DIR, "cwd_Ω")
+    os.makedirs(cwd, exist_ok=True)
+    r = run([a.cli, "--help"], cwd=cwd)
+    check(r.returncode == 0 and "Usage:" in r.stdout + r.stderr, f"7 CLI --help from <{NON_ASCII_DIR}/cwd_Ω/>",
+          f"rc={r.returncode}")
+    cmd = [a.cli, "--benchmark", "--bench-size", "320x240", "--bench-frames", "8"]
+    if a.weights:
+        cmd += ["--nnedi3-weights", a.weights]
+    r = run(cmd)
+    if a.expect_gpu:
+        check(r.returncode == 0 and "[Done]" in r.stderr, "7 CLI --benchmark 320x240 completes",
+              f"rc={r.returncode} " + short(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else ""))
+    else:
+        # 0 < rc < 256: a normal error exit, not a signal (rc < 0) or an NTSTATUS crash code (0xC0000005)
+        check(0 < r.returncode < 256 and "[Error]" in r.stderr,
+              "7 CLI --benchmark without a GPU -> clean [Error], non-zero exit",
+              f"rc={r.returncode} " + short(r.stderr))
+
+
+# ----------------------------------------------------------------------------
+# Child processes
+# ----------------------------------------------------------------------------
+def child_load(a: argparse.Namespace) -> int:
+    with fresh_core() as core:
+        load_plugin(core, a.plugin)
+        ns = core.qtgmc_hip
+        print(f"plugin_path={ns.plugin_path}", flush=True)
+        if not same_file(ns.plugin_path, a.plugin):
+            print("plugin_path does not match the loaded file", flush=True)
+            return 1
+        try:
+            qtgmc_blank(core).get_frame(0)
+            if not a.expect_gpu:
+                print("QTGMC unexpectedly succeeded without a GPU", flush=True)
+                return 1
+        except vs.Error as e:
+            print(f"QTGMC error: {e}", flush=True)
+            if a.expect_gpu or NO_GPU not in str(e):
+                return 1
+    print("CHILD-LOAD-OK", flush=True)
+    return 0
+
+
+def child_lifecycle(a: argparse.Namespace) -> int:
+    done = 0
+    for i in range(20):
+        with fresh_core() as core:
+            load_plugin(core, a.plugin)
+            if a.expect_gpu:
+                kw = {"WeightsPath": a.weights} if a.weights else {}
+                f = qtgmc_blank(core, Preset="Fast", **kw).get_frame(i % 8)
+                del f
+            done += 1
+    print(f"CHILD-LIFECYCLE-OK {done}/20", flush=True)
+    return 0   # the interesting part is what happens after this: core/module teardown at exit
+
+
+# ----------------------------------------------------------------------------
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):   # non-ASCII paths on a cp1252 CI console
+        with contextlib.suppress(AttributeError, ValueError):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    exe = ".exe" if IS_WINDOWS else ""
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--plugin", required=True, help="qtgmc_hip.dll / libqtgmc_hip.so")
+    ap.add_argument("--cli", required=True, help=f"qtgmc-hip{exe}")
+    ap.add_argument("--weights", default=None, help="nnedi3_weights.bin (enables the existing-WeightsPath check)")
+    ap.add_argument("--vspipe", default=shutil.which("vspipe") or f"vspipe{exe}")
+    ap.add_argument("--expect-gpu", action="store_true",
+                    help="a GPU is present: QTGMC / --benchmark must succeed instead of failing cleanly")
+    ap.add_argument("--mode", choices=("no-gpu", "gpu-present"), default=None,
+                    help="alias: gpu-present == --expect-gpu")
+    ap.add_argument("--child", choices=("load", "lifecycle"), help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    if a.mode is not None:
+        a.expect_gpu = a.mode == "gpu-present"
+    a.plugin = os.path.abspath(a.plugin)
+    a.cli = os.path.abspath(a.cli)
+    a.weights = os.path.abspath(a.weights) if a.weights else None
+
+    if a.child == "load":
+        return child_load(a)
+    if a.child == "lifecycle":
+        return child_lifecycle(a)
+
+    print(f"=== qtgmc_hip CI smoke ({'GPU present' if a.expect_gpu else 'no GPU expected'}) ===\n"
+          f"    plugin {a.plugin}\n    CLI    {a.cli}\n    vspipe {a.vspipe}\n"
+          f"    VapourSynth {vs.__version__}, Python {sys.version.split()[0]}, {sys.platform}", flush=True)
+    for p in [a.plugin, a.cli] + ([a.weights] if a.weights else []):
+        if not os.path.isfile(p):
+            print(f"[FAIL] missing {p}", flush=True)
+            return 2
+    tmp = tempfile.mkdtemp(prefix="qtgmc_ci_smoke.")
+    try:
+        loaded = check1_registration(a)
+        steps = [lambda: check2_no_gpu_error(a), lambda: check3_utf8_weights(a, tmp)] if loaded else []
+        steps += [lambda: check4_non_ascii_plugin_dir(a, tmp), lambda: check5_lifecycle(a),
+                  lambda: check6_vspipe(a, tmp), lambda: check7_cli(a, tmp)]
+        for step in steps:
+            try:
+                step()
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                check(False, "check crashed", f"{type(e).__name__}: {short(e, 400)}")
+    finally:
+        gc.collect()
+        shutil.rmtree(tmp, ignore_errors=True)
+    total = RESULTS["pass"] + RESULTS["fail"]
+    print(f"\n=== {RESULTS['pass']}/{total} smoke checks passed"
+          + (f", {RESULTS['skip']} skipped" if RESULTS["skip"] else "") + " ===", flush=True)
+    if FAILED:
+        print("FAILED:\n  " + "\n  ".join(FAILED), flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

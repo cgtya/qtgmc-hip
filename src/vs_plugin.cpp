@@ -1,5 +1,5 @@
 // ============================================================================
-// libqtgmc_hip.so - VapourSynth plugin front-end for the qtgmc-hip GPU pipeline
+// qtgmc_hip.dll / libqtgmc_hip.so - VapourSynth plugin front-end for the qtgmc-hip GPU pipeline
 //
 //   core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=True, ...)
 //
@@ -18,8 +18,6 @@
 
 #include <VapourSynth4.h>
 #include <VSHelper4.h>
-
-#include <dlfcn.h>
 
 #include <algorithm>
 #include <cctype>
@@ -41,8 +39,18 @@
 #include "qtgmc_gpu_types.hpp"
 #include "qtgmc_nnedi3.hpp"
 #include "qtgmc_pipeline.hpp"
+#include "qtgmc_platform.hpp"
 
-// Forward declaration (address used by the dladdr() plugin-path fallback)
+// Plugin file name as built (CMake: $<TARGET_FILE_NAME:qtgmc_hip_vs>), used in diagnostics
+#ifndef QTGMC_VS_PLUGIN_FILENAME
+#  ifdef _WIN32
+#    define QTGMC_VS_PLUGIN_FILENAME "qtgmc_hip.dll"
+#  else
+#    define QTGMC_VS_PLUGIN_FILENAME "libqtgmc_hip.so"
+#  endif
+#endif
+
+// Forward declaration (address used by the module_path_of() plugin-path fallback and pin_module_of())
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi);
 
 namespace {
@@ -66,7 +74,7 @@ std::string vs_names(std::string msg) {
     static const std::pair<const char*, const char*> kMap[] = {
         {"--nnedi3-weights <path>", "WeightsPath=<path>"},
         {"--match-edi2 <mode>",     "MatchEdi2=<mode>"},
-        {"next to qtgmc-hip",       "next to libqtgmc_hip.so"},
+        {"next to qtgmc-hip",       "next to " QTGMC_VS_PLUGIN_FILENAME},
         {"--edi BWDIF+EDI",         "EdiMode=\"BWDIF+EDI\""},
         {"--edi EDI",               "EdiMode=\"EDI\""},
         {"--me-fusion off",         "MEFusion=\"off\""},
@@ -129,6 +137,44 @@ int gpu_device_count() {
     if (hipGetDeviceCount(&count) != hipSuccess) return 0;
 #endif
     return count;
+}
+
+// "device 0 (AMD Radeon RX 9070 XT, gfx1201)" / "device 0 (NVIDIA GeForce RTX 4090, sm_89)"
+std::string gpu_device_label(int id) {
+    std::string label = "device " + std::to_string(id);
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, id) != hipSuccess) {
+        (void)hipGetLastError();   // clear the (non-sticky) error state
+        return label;
+    }
+    const std::string name(prop.name, strnlen(prop.name, sizeof(prop.name)));
+#if defined(QTGMC_BACKEND_CUDA) || defined(__HIP_PLATFORM_NVIDIA__)
+    const std::string arch = "sm_" + std::to_string(prop.major) + std::to_string(prop.minor);
+#else
+    // gcnArchName carries target features ("gfx90a:sramecc+:xnack-"): keep the processor only
+    std::string arch(prop.gcnArchName, strnlen(prop.gcnArchName, sizeof(prop.gcnArchName)));
+    arch = arch.substr(0, arch.find(':'));
+#endif
+    if (name.empty() && arch.empty()) return label;
+    label += " (" + name;
+    if (!arch.empty()) label += (name.empty() ? "" : ", ") + arch;
+    return label + ")";
+}
+
+// Annotate a GPU runtime failure (HIP_CHECK: "HIP error at ...") with the device it ran on; with
+// several GPUs (e.g. Ryzen iGPU + Radeon dGPU) device 0 may lack a code object in this build.
+std::string with_device_hint(const std::string& msg, int device_id, int device_count) {
+    if (device_id < 0 || msg.find("HIP error") == std::string::npos) return msg;
+    std::string m = msg + " [on " + gpu_device_label(device_id) + "]";
+    const bool no_binary = msg.find("no kernel image") != std::string::npos ||
+                           msg.find("invalid device function") != std::string::npos ||
+                           msg.find("NoBinaryForGpu") != std::string::npos;
+    if (no_binary) m += "; this build contains no GPU code for that device";
+    if (device_count > 1) {
+        m += "; " + std::to_string(device_count) + " GPU devices are available: try another DeviceId=<n> (0.." +
+             std::to_string(device_count - 1) + ")";
+    }
+    return m;
 }
 
 // Typed optional-argument reader over the create() input map
@@ -267,6 +313,7 @@ struct QtgmcVsData {
     VSVideoInfo  vi_out{};
 
     int device_id = -1;   // set once DeviceId is validated (-1: no GPU state touched yet)
+    int device_count = 0;
     int D  = 1;   // FPSDivisor (1 = double rate, 2 = same rate)
     int Fd = 0;   // pipeline depth (lookahead fields)
     int R  = 1;   // backward dependency radius (fields)
@@ -484,7 +531,7 @@ const VSFrame* VS_CC qtgmcGetFrame(int n, int activationReason, void* instanceDa
             // The pipeline position is unknown after a failure: a GPU error is sticky
             d->active     = false;
             d->broken     = true;
-            d->broken_msg = with_prefix(e.what());
+            d->broken_msg = with_prefix(with_device_hint(e.what(), d->device_id, d->device_count));
             vsapi->setFilterError(d->broken_msg.c_str(), frameCtx);
             return nullptr;
         }
@@ -534,31 +581,31 @@ bool is_valid_weights_file(const fs::path& p) {
 }
 
 std::string resolve_explicit_weights(const std::string& user_path) {
-    fs::path p(user_path);
+    // user_path is UTF-8 (VapourSynth / Python strings): never go through the narrow fs::path
+    // constructor or path::string(), which use the ANSI code page on Windows.
+    fs::path p = qtgmc::utf8_to_path(user_path);
     std::error_code ec;
     if (fs::is_directory(p, ec)) p /= "nnedi3_weights.bin";
     if (!fs::exists(p, ec)) {
-        throw VsArgError("QTGMC: WeightsPath '" + user_path + "': " + p.string() + " does not exist");
+        throw VsArgError("QTGMC: WeightsPath '" + user_path + "': " + qtgmc::path_to_utf8(p) + " does not exist");
     }
     if (!is_valid_weights_file(p)) {
-        throw VsArgError("QTGMC: WeightsPath '" + p.string() + "' is not a valid nnedi3_weights.bin (expected " +
+        throw VsArgError("QTGMC: WeightsPath '" + qtgmc::path_to_utf8(p) +
+                         "' is not a valid nnedi3_weights.bin (expected " +
                          std::to_string(NNEDI3_WEIGHTS_BYTES) + " bytes)");
     }
     const fs::path c = fs::weakly_canonical(p, ec);
-    return ec ? p.string() : c.string();
+    return qtgmc::path_to_utf8(ec ? p : c);
 }
 
 fs::path plugin_directory(VSPlugin* plugin, const VSAPI* vsapi) {
     if (plugin) {
         if (const char* path = vsapi->getPluginPath(plugin); path && *path) {
-            return fs::path(path).parent_path();
+            return qtgmc::utf8_to_path(path).parent_path();               // getPluginPath() is UTF-8
         }
     }
-    Dl_info info{};
-    if (dladdr(reinterpret_cast<void*>(&VapourSynthPluginInit2), &info) != 0 && info.dli_fname) {
-        return fs::path(info.dli_fname).parent_path();
-    }
-    return {};
+    const fs::path self = qtgmc::module_path_of(reinterpret_cast<const void*>(&VapourSynthPluginInit2));
+    return self.empty() ? fs::path() : self.parent_path();
 }
 
 std::string discover_weights(VSPlugin* plugin, const VSAPI* vsapi) {
@@ -573,10 +620,8 @@ std::string discover_weights(VSPlugin* plugin, const VSAPI* vsapi) {
         // Debian multiarch libdir: <prefix>/lib/<triplet>/vapoursynth/libqtgmc_hip.so
         extra.push_back((dir / ".." / ".." / ".." / "share" / "qtgmc-hip").lexically_normal());
     }
-    for (const char* sys : {"/usr/share/qtgmc-hip", "/usr/local/share/qtgmc-hip", "/usr/lib/vapoursynth",
-                            "/usr/lib/x86_64-linux-gnu/vapoursynth"}) {
-        extra.emplace_back(sys);
-    }
+    // System directories (Linux: /usr/share/qtgmc-hip, ...; Windows: %APPDATA%\VapourSynth\plugins64, ...)
+    for (fs::path& sys : qtgmc::platform_weights_dirs()) extra.push_back(std::move(sys));
     // $QTGMC_WEIGHTS_PATH is searched first, the working directory last
     return find_nnedi3_weights(extra, nullptr);
 }
@@ -867,7 +912,8 @@ void VS_CC qtgmcCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core
                              std::to_string(device_count) + " GPU device" + (device_count == 1 ? "" : "s") +
                              " available: 0.." + std::to_string(device_count - 1) + ")");
         }
-        d->device_id = opt.device_id;
+        d->device_id    = opt.device_id;
+        d->device_count = device_count;
 
         // ---- frame 0 properties: field order (K1=(a)) and colour range (R81 _Range) ----
         int field_based = -1;
@@ -923,8 +969,14 @@ void VS_CC qtgmcCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core
         if (!params.nnedi3_weights_path.empty()) {
             d->log(mtDebug, "QTGMC: using nnedi3 weights " + params.nnedi3_weights_path);
         } else {
+#ifdef _WIN32
+            d->log(mtDebug, "QTGMC: nnedi3_weights.bin not found (WeightsPath, %QTGMC_WEIGHTS_PATH%, "
+                            "plugin directory, %APPDATA%\\VapourSynth\\plugins64, "
+                            "%ProgramFiles%\\VapourSynth\\plugins)");
+#else
             d->log(mtDebug, "QTGMC: nnedi3_weights.bin not found (WeightsPath, $QTGMC_WEIGHTS_PATH, "
                             "plugin directory, system paths)");
+#endif
         }
 
         // ---- resolve (validation + fallback diagnostics before any GPU allocation) ----
@@ -940,9 +992,15 @@ void VS_CC qtgmcCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core
             const EdiMode main_edi = sm ? params.match_edi : params.edi_mode;
             if (!params.edi_mode_override && pnum <= static_cast<int>(Preset::SuperFast) &&
                 main_edi == EdiMode::EDI) {
+#ifdef _WIN32
+                d->log(mtWarning, "QTGMC: nnedi3_weights.bin not found: the preset default EdiMode NNEDI3 "
+                                  "falls back to EDI (set WeightsPath=..., %QTGMC_WEIGHTS_PATH%, place "
+                                  "nnedi3_weights.bin next to " QTGMC_VS_PLUGIN_FILENAME ", or pass EdiMode explicitly)");
+#else
                 d->log(mtWarning, "QTGMC: nnedi3_weights.bin not found: the preset default EdiMode NNEDI3 "
                                   "falls back to EDI (set WeightsPath=..., $QTGMC_WEIGHTS_PATH, place "
-                                  "nnedi3_weights.bin next to libqtgmc_hip.so, or pass EdiMode explicitly)");
+                                  "nnedi3_weights.bin next to " QTGMC_VS_PLUGIN_FILENAME ", or pass EdiMode explicitly)");
+#endif
             }
             if (params.match_edi2_nnedi3_fallback) {
                 d->log(mtWarning, "QTGMC: nnedi3_weights.bin not found: SourceMatch MatchEdi2 falls back "
@@ -950,7 +1008,8 @@ void VS_CC qtgmcCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core
             }
         }
         if (opt.show_settings) {
-            d->log(mtInformation, "QTGMC: " + params.summary());
+            d->log(mtInformation, "QTGMC: GPU " + gpu_device_label(d->device_id) + " of " +
+                                      std::to_string(device_count) + " | " + params.summary());
         }
 
         // ---- pipeline ----
@@ -979,11 +1038,13 @@ void VS_CC qtgmcCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core
             else if (level >= QtgmcPipeline::LOG_ERROR) type = mtCritical;
             api->logMessage(type, with_prefix(msg).c_str(), core);
         };
-        {
+        try {
             DeviceGuard guard(d->device_id);
             d->pipe = std::make_unique<QtgmcPipeline>(fmt, params, /*enable_profiling=*/false,
                                                       d->device_id, log_cb);
             d->staging.f.alloc(fmt);
+        } catch (const std::exception& e) {
+            throw std::runtime_error(with_device_hint(e.what(), d->device_id, device_count));
         }
         d->Fd = d->pipe->lookahead_fields();
         d->R  = d->pipe->history_fields();
@@ -1056,6 +1117,9 @@ constexpr const char* kArgs =
 } // namespace
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
+    // Windows: pin the DLL (counterpart of the Linux -z nodelete link flag) so FreeLibrary on core
+    // teardown never unloads it and its GPU runtime mid-process. No-op on POSIX.
+    qtgmc::pin_module_of(reinterpret_cast<const void*>(&VapourSynthPluginInit2));
     vspapi->configPlugin(kPluginId, kNamespace, kPluginName, VS_MAKE_VERSION(1, 0),
                          VAPOURSYNTH_API_VERSION, 0, plugin);
     vspapi->registerFunction(kFilterName, kArgs, "clip:vnode;", qtgmcCreate, plugin, plugin);

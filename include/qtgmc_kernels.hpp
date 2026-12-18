@@ -3,6 +3,8 @@
 #include "qtgmc_gpu_types.hpp"
 #include "qtgmc_nnedi3.hpp"
 
+#include <algorithm>
+
 namespace qtgmc {
 namespace kernels {
 

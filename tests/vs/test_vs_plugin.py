@@ -16,6 +16,10 @@ measurement unless --bench is given.
       formats, overflow-safe double-rate _Duration / fps rationals
 
 Every test prints one [PASS]/[FAIL] line; the exit code is non-zero when anything failed.
+
+Cross-platform entry point (Linux and Windows):  python tests/vs/test_vs_plugin.py [options]
+  --plugin/--cli/--weights default to the build tree (build/ or build/Release/; qtgmc_hip.dll and
+  qtgmc-hip.exe on Windows), --workdir defaults to a temporary directory removed on exit.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -38,11 +43,23 @@ import numpy as np
 import vapoursynth as vs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from y4m_source import (Y4MFile, planes_clip, synthetic_frames, vsframe_md5,  # noqa: E402
-                        write_y4m, y4m_clip, y4m_md5s)
+from y4m_source import (Y4MFile, load_plugin, planes_clip, synthetic_frames,  # noqa: E402
+                        vsframe_md5, write_y4m, y4m_clip, y4m_md5s)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+IS_WINDOWS = sys.platform == "win32"
+# Text output of vspipe / the CLI / ffmpeg is UTF-8; never decode it with the locale code page (cp1252)
+UTF8 = {"encoding": "utf-8", "errors": "replace"}
+# --altsearchpath (Windows dev builds only): LoadPlugin(..., altsearchpath=True), also in .vpy scripts
+ALTSEARCHPATH = False
+
+
+def _default_artifact(repo_root: str, unix_name: str, win_name: str) -> str:
+    """Build artifact path: build/<name>, else build/Release/<name> (multi-config generators)."""
+    name = win_name if IS_WINDOWS else unix_name
+    candidates = [os.path.join(repo_root, "build", name), os.path.join(repo_root, "build", "Release", name)]
+    return next((c for c in candidates if os.path.exists(c)), candidates[0])
 
 # ----------------------------------------------------------------------------
 # Result bookkeeping
@@ -116,7 +133,7 @@ class CoreCtx:
         self.core = core
         self.logs: list[tuple[int, str]] = []
         self._h = core.add_log_handler(lambda mt, msg: self.logs.append((int(mt), msg)))
-        core.std.LoadPlugin(plugin)
+        load_plugin(core, plugin, altsearchpath=ALTSEARCHPATH)   # tolerates an autoloaded copy
 
     def messages(self, min_level: int = vs.MESSAGE_TYPE_WARNING) -> list[str]:
         return [m for t, m in self.logs if t >= min_level]
@@ -161,6 +178,7 @@ class Suite:
         self.cli = os.path.abspath(args.cli)
         self.weights = os.path.abspath(args.weights)
         self.work = os.path.abspath(args.workdir)
+        self.vspipe = args.vspipe
         self.jobs = args.jobs
         self.clip_y4m = os.path.join(self.work, "clip60.y4m")
         self.args = args
@@ -174,14 +192,18 @@ class Suite:
             cmd = ["ffmpeg", "-v", "error", "-y", "-i", src, "-frames:v", "60",
                    "-f", "yuv4mpegpipe", "-strict", "-1", self.clip_y4m]
             subprocess.run(cmd, check=True)
-            info(f"test clip: first 60 frames of {os.path.relpath(src, REPO)}")
+            try:
+                rel = os.path.relpath(src, REPO)
+            except ValueError:   # Windows: clip on another drive than the repository
+                rel = src
+            info(f"test clip: first 60 frames of {rel}")
         else:
             info(f"test clip {src!r} or ffmpeg unavailable: using a synthetic 640x360 interlaced clip")
             frames = synthetic_frames(640, 360, 8, "420", 60)
             write_y4m(self.clip_y4m, frames, 640, 360, 8, "420", 30000, 1001, "t")
-        y = Y4MFile(self.clip_y4m)
-        info(f"Y4M: {y.width}x{y.height} {y.layout} {y.bits}-bit I{y.interlace} "
-             f"F{y.fps_num}:{y.fps_den}, {y.num_frames} frames")
+        with Y4MFile(self.clip_y4m) as y:
+            info(f"Y4M: {y.width}x{y.height} {y.layout} {y.bits}-bit I{y.interlace} "
+                 f"F{y.fps_num}:{y.fps_den}, {y.num_frames} frames")
 
     # ---- CLI ----
     def cli_md5s(self, y4m: str, cli_args: list[str]) -> list[str]:
@@ -189,7 +211,7 @@ class Suite:
         if key not in self._cli_cache:
             out = os.path.join(self.work, f"cli_{abs(hash(key)):x}.y4m")
             cmd = [self.cli, "-i", y4m, "-o", out, "--nnedi3-weights", self.weights, *cli_args]
-            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, **UTF8)
             if r.returncode != 0:
                 raise RuntimeError(f"CLI failed ({r.returncode}): {' '.join(cmd)}\n{r.stderr[-2000:]}")
             md5s = y4m_md5s(out)
@@ -292,8 +314,7 @@ def g1_cli_vs(s: Suite) -> None:
 def measure_window(s: Suite, kw: dict, n: int) -> tuple[int, int]:
     """Input frames requested by a fresh instance for output n: (min, max)."""
     seen: list[int] = []
-    y = Y4MFile(s.clip_y4m)
-    with fresh_core(s.plugin) as ctx:
+    with Y4MFile(s.clip_y4m) as y, fresh_core(s.plugin) as ctx:
         def planes(k: int):
             seen.append(k)
             return y.planes(k)
@@ -302,6 +323,7 @@ def measure_window(s: Suite, kw: dict, n: int) -> tuple[int, int]:
         node = s.qtgmc(ctx, src, **kw)   # create() reads frame 0 itself (field order / range)
         seen.clear()
         node.get_frame(n)
+        del node, src
     return min(seen), max(seen)
 
 
@@ -372,13 +394,13 @@ def g2_random_seek(s: Suite) -> None:
 # ============================================================================
 def g3_short_clips(s: Suite) -> None:
     print("\n=== G3: short clips (1/2/3 frames) & EOF flush ===", flush=True)
-    y = Y4MFile(s.clip_y4m)
     files = {}
-    for length in (1, 2, 3):
-        p = os.path.join(s.work, f"short{length}.y4m")
-        write_y4m(p, (y.planes(k) for k in range(length)), y.width, y.height, y.bits, y.layout,
-                  y.fps_num, y.fps_den, y.interlace)
-        files[length] = p
+    with Y4MFile(s.clip_y4m) as y:
+        for length in (1, 2, 3):
+            p = os.path.join(s.work, f"short{length}.y4m")
+            write_y4m(p, (y.planes(k) for k in range(length)), y.width, y.height, y.bits, y.layout,
+                      y.fps_num, y.fps_den, y.interlace)
+            files[length] = p
     combos = []
     for length in (1, 2, 3):
         for sm in (1, 2, 3):
@@ -498,13 +520,13 @@ def g4_formats(s: Suite) -> None:
 def g5_props(s: Suite) -> None:
     print("\n=== G5: frame properties ===", flush=True)
     W = vs.MESSAGE_TYPE_WARNING
-    y = Y4MFile(s.clip_y4m)
     bff_y4m = os.path.join(s.work, "clip_bff.y4m")
-    write_y4m(bff_y4m, (y.planes(k) for k in range(20)), y.width, y.height, y.bits, y.layout,
-              y.fps_num, y.fps_den, "b")
     tff20 = os.path.join(s.work, "clip_tff20.y4m")
-    write_y4m(tff20, (y.planes(k) for k in range(20)), y.width, y.height, y.bits, y.layout,
-              y.fps_num, y.fps_den, "t")
+    with Y4MFile(s.clip_y4m) as y:   # header fields (y.fps_num, ...) stay readable after close()
+        write_y4m(bff_y4m, (y.planes(k) for k in range(20)), y.width, y.height, y.bits, y.layout,
+                  y.fps_num, y.fps_den, "b")
+        write_y4m(tff20, (y.planes(k) for k in range(20)), y.width, y.height, y.bits, y.layout,
+                  y.fps_num, y.fps_den, "t")
     cli_tff = s.cli_md5s(tff20, ["--preset", "Fast"])
     cli_bff = s.cli_md5s(bff_y4m, ["--preset", "Fast"])
     check(cli_tff != cli_bff, "G5 CLI TFF/BFF references differ (sanity)")
@@ -561,7 +583,7 @@ def g5_props(s: Suite) -> None:
             subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", tff20, "-vf", "setparams=range=pc",
                             "-c:v", "ffv1", "-color_range", "pc", mkv], check=True)
             fm = subprocess.run(["ffmpeg", "-v", "error", "-i", mkv, "-f", "framemd5", "-"],
-                                capture_output=True, text=True, check=True).stdout
+                                capture_output=True, text=True, check=True, **UTF8).stdout
             mkv_md5 = [ln.split(",")[-1].strip() for ln in fm.splitlines() if ln and not ln.startswith("#")]
             check(mkv_md5 == y4m_md5s(tff20), "G5 full-range ffv1 mkv holds the unmodified Y4M samples",
                   f"{len(mkv_md5)} frames")
@@ -570,7 +592,10 @@ def g5_props(s: Suite) -> None:
                 ok, d = md5_cmp(full, ref_full)
                 check(ok, "G5 _Range=1 == CLI full-range input (ffv1 mkv, color_range=pc)", d)
             except RuntimeError as e:
-                check(False, "G5 _Range=1 == CLI full-range input", str(e)[:200])
+                if "built without FFmpeg support" in str(e):
+                    info("G5: skipped full-range CLI .mkv check (CLI built without FFmpeg support)")
+                else:
+                    check(False, "G5 _Range=1 == CLI full-range input", str(e)[:200])
         # R81 translates the deprecated _ColorRange into _Range (0 = full, 1 = limited)
         import warnings
         with warnings.catch_warnings():
@@ -670,6 +695,9 @@ def _proc_drm_vram() -> int | None:
 
 def _vram_reader():
     """(description, fn() -> used bytes or None); per-process accounting preferred."""
+    if IS_WINDOWS:
+        return _vram_reader_windows()
+
     def per_process() -> int | None:
         v = _proc_drm_vram()
         if v is None and paths:
@@ -697,8 +725,165 @@ def _vram_reader():
 
 
 def _rss() -> int:
+    if IS_WINDOWS:
+        return _rss_windows()
     with open("/proc/self/statm") as fp:
         return int(fp.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
+# ---- Windows counterparts (ctypes only; no psutil / pywin32 dependency) ----
+_PDH_MORE_DATA = 0x800007D2
+_PDH_FMT_LARGE = 0x00000400
+_PDH_CSTATUS_OK = (0x0, 0x1)   # PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA
+
+
+class _PdhFmtValue(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("longValue", ctypes.c_long), ("doubleValue", ctypes.c_double),
+                    ("largeValue", ctypes.c_longlong), ("WideStringValue", ctypes.c_wchar_p)]
+    _anonymous_ = ("u",)
+    _fields_ = [("CStatus", ctypes.c_uint32), ("u", _U)]
+
+
+class _PdhFmtItemW(ctypes.Structure):
+    _fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", _PdhFmtValue)]
+
+
+def _pdh_gpu_process_memory(counter: str = "Dedicated Usage") -> int | None:
+    """Bytes of GPU memory held by this process: sum of the \\GPU Process Memory(pid_<PID>_*)\\<counter>
+    instances (one per adapter / physical segment group). The wildcard is expanded by PDH and the
+    instances are filtered on the pid_<PID>_ prefix here (exact match, independent of PDH's partial
+    wildcard support). None if PDH or the counter set is unavailable; 0 if this process has no GPU
+    allocation yet."""
+    try:
+        pdh = ctypes.WinDLL("pdh")
+    except OSError:
+        return None
+    u32, vp = ctypes.c_uint32, ctypes.c_void_p
+    pdh.PdhOpenQueryW.argtypes = [ctypes.c_wchar_p, ctypes.c_size_t, ctypes.POINTER(vp)]
+    pdh.PdhAddEnglishCounterW.argtypes = [vp, ctypes.c_wchar_p, ctypes.c_size_t, ctypes.POINTER(vp)]
+    pdh.PdhCollectQueryData.argtypes = [vp]
+    pdh.PdhGetFormattedCounterArrayW.argtypes = [vp, u32, ctypes.POINTER(u32), ctypes.POINTER(u32), vp]
+    pdh.PdhCloseQuery.argtypes = [vp]
+    for fn in ("PdhOpenQueryW", "PdhAddEnglishCounterW", "PdhCollectQueryData",
+               "PdhGetFormattedCounterArrayW", "PdhCloseQuery"):
+        getattr(pdh, fn).restype = u32
+    query, hcounter = vp(), vp()
+    if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+        return None
+    try:
+        # a fresh query per sample: wildcard instances are enumerated when the counter is added
+        if pdh.PdhAddEnglishCounterW(query, f"\\GPU Process Memory(*)\\{counter}", 0,
+                                     ctypes.byref(hcounter)) != 0:
+            return None
+        if pdh.PdhCollectQueryData(query) != 0:
+            return 0   # no instance at all yet (PDH_NO_DATA): nothing allocated on any GPU
+        size, count = u32(0), u32(0)
+        st = pdh.PdhGetFormattedCounterArrayW(hcounter, _PDH_FMT_LARGE, ctypes.byref(size),
+                                              ctypes.byref(count), None)
+        if st != _PDH_MORE_DATA:
+            return 0 if st == 0 else None
+        # the instance list can grow between the size query and the fetch (a concurrent GPU
+        # allocation in any process): PDH_MORE_DATA again -> grow the buffer and retry (bounded)
+        for _ in range(4):
+            buf = ctypes.create_string_buffer(max(size.value, 1))
+            st = pdh.PdhGetFormattedCounterArrayW(hcounter, _PDH_FMT_LARGE, ctypes.byref(size),
+                                                  ctypes.byref(count), buf)
+            if st == 0:
+                break
+            if st != _PDH_MORE_DATA:
+                return None
+            size = u32(max(size.value, len(buf) * 2))
+        else:
+            return None
+        items = ctypes.cast(buf, ctypes.POINTER(_PdhFmtItemW))
+        prefix = f"pid_{os.getpid()}_"
+        return sum(int(items[i].FmtValue.largeValue) for i in range(count.value)
+                   if (items[i].szName or "").startswith(prefix) and items[i].FmtValue.CStatus in _PDH_CSTATUS_OK)
+    finally:
+        pdh.PdhCloseQuery(query)
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+
+def _windows_device_vram() -> int | None:
+    """Device-global used VRAM of GPU 0: NVML (nvml.dll ships with the NVIDIA driver; with the
+    static cudart there is no cudart64_*.dll to ask) or the AMD HIP runtime (amdhip64*.dll)."""
+    nvml_dirs = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),
+                 os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "NVIDIA Corporation", "NVSMI")]
+    for path in [os.path.join(d, "nvml.dll") for d in nvml_dirs] + ["nvml.dll"]:
+        try:
+            nvml = ctypes.CDLL(path)
+        except OSError:
+            continue
+        try:
+            nvml.nvmlInit_v2.argtypes = []
+            nvml.nvmlInit_v2.restype = ctypes.c_int
+            nvml.nvmlShutdown.argtypes = []
+            nvml.nvmlShutdown.restype = ctypes.c_int
+            nvml.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            nvml.nvmlDeviceGetHandleByIndex_v2.restype = ctypes.c_int
+            nvml.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
+            nvml.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+        except AttributeError:
+            break
+        if nvml.nvmlInit_v2() == 0:
+            try:   # every successful nvmlInit_v2 takes a reference: release it on every path
+                handle, mem = ctypes.c_void_p(), _NvmlMemory()
+                if (nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) == 0
+                        and nvml.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) == 0):
+                    return int(mem.used)
+            finally:
+                nvml.nvmlShutdown()
+        break
+    hip_dirs = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")]
+    hip_dirs += [os.path.join(os.environ[v], "bin") for v in ("HIP_PATH", "ROCM_PATH") if os.environ.get(v)]
+    for path in sorted({p for d in hip_dirs for p in glob.glob(os.path.join(d, "amdhip64*.dll"))}, reverse=True):
+        try:
+            f = ctypes.CDLL(path).hipMemGetInfo
+        except (OSError, AttributeError):
+            continue
+        f.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+        f.restype = ctypes.c_int
+        free, total = ctypes.c_size_t(), ctypes.c_size_t()
+        if f(ctypes.byref(free), ctypes.byref(total)) == 0:
+            return total.value - free.value
+    return None
+
+
+def _vram_reader_windows():
+    # the source is chosen once: per-process PDH and device-global readings are not comparable, so a
+    # series never mixes them (a PDH sample that still fails after its retries is None -> G7 reports it)
+    if _pdh_gpu_process_memory() is not None:
+        return (r"per-process PDH \GPU Process Memory(pid_<PID>_*)\Dedicated Usage",
+                _pdh_gpu_process_memory)
+    return "device-global NVML / hipMemGetInfo (PDH GPU counters unavailable)", _windows_device_vram
+
+
+class _ProcessMemoryCountersEx(ctypes.Structure):
+    _fields_ = [("cb", ctypes.c_uint32), ("PageFaultCount", ctypes.c_uint32),
+                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t)]
+
+
+def _rss_windows() -> int:
+    """Private commit (PROCESS_MEMORY_COUNTERS_EX.PrivateUsage; leak-sensitive and not affected by
+    working-set trimming), else WorkingSetSize, via psapi.GetProcessMemoryInfo."""
+    kernel32, psapi = ctypes.WinDLL("kernel32"), ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessMemoryCountersEx),
+                                           ctypes.c_uint32]
+    psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+    c = _ProcessMemoryCountersEx()
+    c.cb = ctypes.sizeof(c)
+    if not psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(c), c.cb):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return int(c.PrivateUsage or c.WorkingSetSize)
 
 
 def g7_lifecycle(s: Suite) -> None:
@@ -733,7 +918,14 @@ def g7_lifecycle(s: Suite) -> None:
     check(not errors, "G7 20x (new core -> LoadPlugin -> QTGMC Slower -> 30 frames -> destroy)",
           f"{20 - len(errors)}/20 cycles OK, {dt:.1f} s" + (f"; {errors[:3]}" if errors else ""))
     if after[0] is None:
-        check(False, "G7 VRAM measurement", "no VRAM source (sysfs / hipMemGetInfo / cudaMemGetInfo)")
+        check(False, "G7 VRAM measurement",
+              "no VRAM source (" + ("PDH / NVML / hipMemGetInfo" if IS_WINDOWS
+                                    else "sysfs / hipMemGetInfo / cudaMemGetInfo") + ")")
+    elif not alive or any(v is None for v in (base_vram, *alive, *after)):
+        n_none = sum(v is None for v in (base_vram, *alive, *after))
+        check(False, "G7 VRAM measurement",
+              f"{what}: {n_none} of {1 + len(alive) + len(after)} samples unavailable"
+              + ("" if alive else " (no cycle completed)"))
     else:
         footprint = [(a - b) / MiB for a, b in zip(alive, after)]
         drift = (after[-1] - after[0]) / MiB
@@ -751,24 +943,25 @@ def g7_lifecycle(s: Suite) -> None:
 
     # vspipe: exit code 0 and y4m output == CLI
     vpy = os.path.join(s.work, "g7.vpy")
-    with open(vpy, "w") as fp:
+    with open(vpy, "w", encoding="utf-8") as fp:
         fp.write(VPY_TEMPLATE)
     out = os.path.join(s.work, "vspipe_out.y4m")
-    base = ["vspipe", "-a", f"tests={HERE}", "-a", f"plugin={s.plugin}", "-a", f"weights={s.weights}",
-            "-a", f"y4m={s.clip_y4m}", "-a", "preset=Slower", "-c", "y4m", vpy]
-    r = subprocess.run(base + ["/dev/null"], capture_output=True, text=True)
-    check(r.returncode == 0, "G7 vspipe -c y4m script.vpy /dev/null exit code 0",
+    common = ["-a", f"tests={HERE}", "-a", f"plugin={s.plugin}", "-a", f"weights={s.weights}",
+              "-a", f"y4m={s.clip_y4m}", "-a", "preset=Slower"] + _vpy_alt_args()
+    base = [s.vspipe] + common + ["-c", "y4m", vpy]
+    # os.devnull: /dev/null on Linux (label unchanged), nul on Windows
+    r = subprocess.run(base + [os.devnull], capture_output=True, text=True, **UTF8)
+    check(r.returncode == 0, f"G7 vspipe -c y4m script.vpy {os.devnull} exit code 0",
           f"rc={r.returncode} {r.stderr.strip()[-200:]}")
-    r = subprocess.run(base + [out], capture_output=True, text=True)
+    r = subprocess.run(base + [out], capture_output=True, text=True, **UTF8)
     if r.returncode == 0:
         ok, d = md5_cmp(y4m_md5s(out), s.cli_md5s(s.clip_y4m, ["--preset", "Slower"]))
         os.unlink(out)
         check(ok, "G7 vspipe y4m output == CLI output (Slower)", d)
     else:
         check(False, "G7 vspipe y4m output == CLI output", r.stderr[-300:])
-    r = subprocess.run(["vspipe", "-a", f"tests={HERE}", "-a", f"plugin={s.plugin}", "-a",
-                        f"weights={s.weights}", "-a", f"y4m={s.clip_y4m}", "-a", "preset=Slower",
-                        "-a", "fieldbased=0", vpy, "--"], capture_output=True, text=True)
+    r = subprocess.run([s.vspipe] + common + ["-a", "fieldbased=0", vpy, "--"],
+                       capture_output=True, text=True, **UTF8)
     check(r.returncode != 0 and "field order could not be determined" in r.stderr,
           "G7 vspipe script error (no field order) -> non-zero exit, message shown", f"rc={r.returncode}")
 
@@ -778,9 +971,9 @@ import sys
 import vapoursynth as vs
 sys.dont_write_bytecode = True   # keep tests/vs free of __pycache__
 sys.path.insert(0, tests)
-from y4m_source import y4m_clip
+from y4m_source import load_plugin, y4m_clip
 core = vs.core
-core.std.LoadPlugin(plugin)
+load_plugin(core, plugin, altsearchpath=globals().get("altsearchpath") == "1")
 fb = int(globals().get("fieldbased", "2"))
 clip = y4m_clip(core, y4m, field_based=fb)
 core.qtgmc_hip.QTGMC(clip, Preset=preset, WeightsPath=weights).set_output()
@@ -792,7 +985,7 @@ import numpy as np
 import vapoursynth as vs
 sys.dont_write_bytecode = True   # keep tests/vs free of __pycache__
 sys.path.insert(0, tests)
-from y4m_source import planes_clip, synthetic_frames
+from y4m_source import load_plugin, planes_clip, synthetic_frames
 core = vs.core
 core.num_threads = int(threads)
 w, h, n = int(width), int(height), int(frames)
@@ -800,7 +993,7 @@ K = 16
 pool = synthetic_frames(w, h, 8, "420", K, seed=5)
 clip = planes_clip(core, lambda k: pool[k % K], n, w, h, vs.YUV420P8, 30000, 1001, {"_FieldBased": 2})
 if mode == "qtgmc":
-    core.std.LoadPlugin(plugin)
+    load_plugin(core, plugin, altsearchpath=globals().get("altsearchpath") == "1")
     clip = core.qtgmc_hip.QTGMC(clip, Preset=preset, WeightsPath=weights)
 clip.set_output()
 '''
@@ -813,12 +1006,17 @@ _VSPIPE_FPS = re.compile(r"Output (\d+) frames in ([\d.]+) seconds \(([\d.]+) fp
 _CLI_FPS = re.compile(r"\[Done\].*?\(([\d.]+) out-fps\)")
 
 
+def _vpy_alt_args() -> list[str]:
+    """vspipe -a arguments forwarding --altsearchpath to the .vpy templates (none by default)."""
+    return ["-a", "altsearchpath=1"] if ALTSEARCHPATH else []
+
+
 def _vspipe_fps(s: Suite, vpy: str, args: dict) -> tuple[float, float]:
-    cmd = ["vspipe", "-p"]
+    cmd = [s.vspipe, "-p"] + _vpy_alt_args()
     for k, v in args.items():
         cmd += ["-a", f"{k}={v}"]
     t0 = time.time()
-    r = subprocess.run(cmd + [vpy, "--"], capture_output=True, text=True)
+    r = subprocess.run(cmd + [vpy, "--"], capture_output=True, text=True, **UTF8)
     wall = time.time() - t0
     m = _VSPIPE_FPS.search(r.stderr)
     if r.returncode != 0 or not m:
@@ -830,7 +1028,7 @@ def g8_bench(s: Suite, full: bool) -> None:
     print(f"\n=== G8: throughput {'(full benchmark)' if full else '(smoke; --bench for the full table)'} ===",
           flush=True)
     vpy = os.path.join(s.work, "bench.vpy")
-    with open(vpy, "w") as fp:
+    with open(vpy, "w", encoding="utf-8") as fp:
         fp.write(BENCH_VPY)
     if full:
         sizes = [(640, 360), (1280, 720), (1920, 1080)]
@@ -850,16 +1048,16 @@ def g8_bench(s: Suite, full: bool) -> None:
                                                              "preset": preset})
                 r = subprocess.run([s.cli, "--benchmark", "--bench-size", f"{w}x{h}", "--bench-frames",
                                     str(nframes), "--preset", preset, "--nnedi3-weights", s.weights],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, **UTF8)
                 m = _CLI_FPS.search(r.stderr)
                 row["cli_bench"] = float(m.group(1)) if m else float("nan")
                 # CLI fed by the same synthetic source through a Y4M pipe (file-mode path)
-                vsp = subprocess.Popen(["vspipe", "-c", "y4m"] + sum((["-a", f"{k}={v}"] for k, v in
+                vsp = subprocess.Popen([s.vspipe, "-c", "y4m"] + _vpy_alt_args() + sum((["-a", f"{k}={v}"] for k, v in
                                        {**common, "threads": 12, "mode": "src", "preset": "-"}.items()), [])
                                        + [vpy, "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 r = subprocess.run([s.cli, "-i", "-", "-o", "-", "--preset", preset, "--nnedi3-weights",
                                     s.weights], stdin=vsp.stdout, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.PIPE, text=True)
+                                   stderr=subprocess.PIPE, text=True, **UTF8)
                 vsp.stdout.close()
                 vsp.wait()
                 m = _CLI_FPS.search(r.stderr)
@@ -955,24 +1153,53 @@ def g9_validation(s: Suite) -> None:
 
 
 def main() -> int:
+    global ALTSEARCHPATH
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--plugin", default=os.path.join(REPO, "build", "libqtgmc_hip.so"))
-    ap.add_argument("--cli", default=os.path.join(REPO, "build", "qtgmc-hip"))
+    ap.add_argument("--plugin", default=_default_artifact(REPO, "libqtgmc_hip.so", "qtgmc_hip.dll"),
+                    help="plugin file (default: build/ or build/Release/ libqtgmc_hip.so | qtgmc_hip.dll)")
+    ap.add_argument("--cli", default=_default_artifact(REPO, "qtgmc-hip", "qtgmc-hip.exe"),
+                    help="CLI binary (default: build/ or build/Release/ qtgmc-hip | qtgmc-hip.exe)")
     ap.add_argument("--weights", default=None, help="nnedi3_weights.bin (default: next to the plugin)")
+    ap.add_argument("--vspipe", default=shutil.which("vspipe") or ("vspipe.exe" if IS_WINDOWS else "vspipe"),
+                    help="vspipe executable (default: vspipe from PATH)")
     ap.add_argument("--clip", default=os.path.join(REPO, "..", "testvid_outputs", "interlaced_inputs",
                                                    "360p_Jellyfish_interlaced_tff.mkv"))
-    ap.add_argument("--workdir", required=True, help="scratch directory (caller cleans it up)")
+    ap.add_argument("--workdir", default=None,
+                    help="scratch directory, kept (caller cleans it up); default: a temporary directory "
+                         "removed on exit")
     ap.add_argument("--only", default="", help="comma separated groups, e.g. G1,G5")
     ap.add_argument("--bench", action="store_true", help="full gate-8 benchmark table")
     ap.add_argument("--jobs", type=int, default=4, help="parallel CLI reference runs")
+    ap.add_argument("--altsearchpath", action="store_true",
+                    help="LoadPlugin(..., altsearchpath=True): let Windows search PATH for the plugin's "
+                         "DLL dependencies (dev builds only; masks packaging bugs)")
     args = ap.parse_args()
+    ALTSEARCHPATH = args.altsearchpath
     if args.weights is None:
-        args.weights = os.path.join(os.path.dirname(os.path.abspath(args.plugin)), "nnedi3_weights.bin")
+        # build tree: next to the plugin; portable dist/: <plugin dir>/qtgmc_hip/; else next to the CLI
+        pdir = os.path.dirname(os.path.abspath(args.plugin))
+        cdir = os.path.dirname(os.path.abspath(args.cli))
+        cands = [os.path.join(pdir, "nnedi3_weights.bin"),
+                 os.path.join(pdir, "qtgmc_hip", "nnedi3_weights.bin"),
+                 os.path.join(cdir, "nnedi3_weights.bin")]
+        args.weights = next((c for c in cands if os.path.exists(c)), cands[0])
     for p in (args.plugin, args.cli, args.weights):
         if not os.path.exists(p):
             print(f"[FAIL] missing {p}")
             return 2
 
+    own_workdir = args.workdir is None
+    if own_workdir:
+        args.workdir = tempfile.mkdtemp(prefix="qtgmc_vs_tests.")
+    try:
+        return run_suite(args)
+    finally:
+        if own_workdir:
+            gc.collect()   # drop memory maps of scratch files first (Windows cannot delete mapped files)
+            shutil.rmtree(args.workdir, ignore_errors=True)
+
+
+def run_suite(args: argparse.Namespace) -> int:
     s = Suite(args)
     print(f"=== qtgmc_hip VapourSynth suite: plugin {s.plugin} | CLI {s.cli} ===", flush=True)
     s.prepare_clip()

@@ -1,12 +1,20 @@
 #include "qtgmc_io.hpp"
+#include "qtgmc_platform.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
 
+// QTGMC_HAVE_FFMPEG=0 (-DQTGMC_CLI_FFMPEG=OFF, or AUTO without FFmpeg): Y4M-only CLI
+#ifndef QTGMC_HAVE_FFMPEG
+#define QTGMC_HAVE_FFMPEG 1
+#endif
+
+#if QTGMC_HAVE_FFMPEG
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -14,6 +22,7 @@ extern "C" {
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 }
+#endif
 
 namespace qtgmc {
 
@@ -21,10 +30,21 @@ namespace {
 
 bool is_y4m_path(const std::string& path) {
     if (path == "-") return true;
-    if (path.size() >= 4 && path.substr(path.size() - 4) == ".y4m") return true;
-    return false;
+    // Case-insensitive ".y4m" (".Y4M" is common on Windows)
+    static constexpr char kExt[] = ".y4m";
+    constexpr size_t n = sizeof(kExt) - 1;
+    if (path.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(path[path.size() - n + i]);
+        if (std::tolower(c) != kExt[i]) return false;
+    }
+    return true;
 }
 
+// Large stdio buffer for Y4M pipes (Windows anonymous pipes are slow with the default 4 KiB CRT buffer)
+constexpr size_t kPipeBufferBytes = size_t{1} << 20;
+
+#if QTGMC_HAVE_FFMPEG
 PixelFormat av_to_pixel_format(AVPixelFormat avfmt) {
     switch (avfmt) {
         case AV_PIX_FMT_YUV420P:
@@ -66,6 +86,7 @@ AVPixelFormat pixel_format_to_av(PixelFormat fmt) {
     }
     return AV_PIX_FMT_YUV420P;
 }
+#endif // QTGMC_HAVE_FFMPEG
 
 const char* y4m_colorspace_tag(PixelFormat fmt) {
     switch (fmt) {
@@ -95,8 +116,10 @@ public:
             if (path == "-") {
                 fp_ = stdin;
                 owns_fp_ = false;
+                set_binary_mode(fp_);           // Windows: no CRLF translation / 0x1A EOF on Y4M input
+                (void)std::setvbuf(fp_, nullptr, _IOFBF, kPipeBufferBytes);
             } else {
-                fp_ = std::fopen(path.c_str(), "rb");
+                fp_ = fopen_utf8(path, "rb");   // path is UTF-8
                 if (!fp_) throw std::runtime_error("Cannot open Y4M input: " + path);
                 owns_fp_ = true;
             }
@@ -220,8 +243,10 @@ public:
         if (path == "-") {
             fp_ = stdout;
             owns_fp_ = false;
+            set_binary_mode(fp_);               // Windows: no LF -> CRLF expansion inside frame data
+            (void)std::setvbuf(fp_, nullptr, _IOFBF, kPipeBufferBytes);
         } else {
-            fp_ = std::fopen(path.c_str(), "wb");
+            fp_ = fopen_utf8(path, "wb");       // path is UTF-8
             if (!fp_) throw std::runtime_error("Cannot open Y4M output: " + path);
             owns_fp_ = true;
         }
@@ -267,6 +292,7 @@ private:
     VideoFormat fmt_;
 };
 
+#if QTGMC_HAVE_FFMPEG
 // ============================================================================
 // FFmpeg Reader (libavformat + libavcodec)
 // ============================================================================
@@ -652,6 +678,12 @@ private:
     bool             header_written_ = false;
     VideoFormat      fmt_;
 };
+#else
+[[noreturn]] void throw_no_ffmpeg() {
+    throw std::runtime_error("qtgmc-hip was built without FFmpeg support: only .y4m files and '-' "
+                             "(stdin/stdout) are supported");
+}
+#endif // QTGMC_HAVE_FFMPEG
 
 } // namespace
 
@@ -659,7 +691,11 @@ std::unique_ptr<VideoReader> VideoReader::open(const std::string& path, FieldOrd
     if (is_y4m_path(path)) {
         return std::make_unique<Y4mReader>(path, override_order);
     }
+#if QTGMC_HAVE_FFMPEG
     return std::make_unique<FfmpegReader>(path, override_order);
+#else
+    throw_no_ffmpeg();
+#endif
 }
 
 std::unique_ptr<VideoWriter> VideoWriter::open(const std::string& path, const VideoFormat& fmt,
@@ -667,7 +703,13 @@ std::unique_ptr<VideoWriter> VideoWriter::open(const std::string& path, const Vi
     if (is_y4m_path(path)) {
         return std::make_unique<Y4mWriter>(path, fmt);
     }
+#if QTGMC_HAVE_FFMPEG
     return std::make_unique<FfmpegWriter>(path, fmt, codec_name, crf);
+#else
+    (void)codec_name;
+    (void)crf;
+    throw_no_ffmpeg();
+#endif
 }
 
 } // namespace qtgmc

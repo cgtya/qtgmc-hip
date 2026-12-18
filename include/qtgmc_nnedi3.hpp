@@ -54,13 +54,18 @@ struct Nnedi3GpuWeights {
 inline constexpr std::uintmax_t NNEDI3_WEIGHTS_BYTES = 3393732ull * sizeof(float);
 
 // Discover nnedi3_weights.bin. Search order (first file of exactly NNEDI3_WEIGHTS_BYTES wins):
-//   1. $QTGMC_WEIGHTS_PATH (a file, or a directory containing nnedi3_weights.bin)
+//   1. $QTGMC_WEIGHTS_PATH / %QTGMC_WEIGHTS_PATH% (a file, or a directory containing
+//      nnedi3_weights.bin; read with GetEnvironmentVariableW on Windows)
 //   2. extra_first, in order (each entry a file, or a directory containing nnedi3_weights.bin)
-//   3. executable directory (/proc/self/exe, fallback argv0) and ../, ../znedi3/, ../../znedi3/
+//   3. executable directory and ../, ../znedi3/, ../../znedi3/
+//      (Linux: /proc/self/exe; Windows: GetModuleFileNameW(nullptr); fallback: argv0 as UTF-8)
 //   4. working directory: ./, ./znedi3/, ../znedi3/
-//   5. system paths: /usr/share/qtgmc-hip, /usr/local/share/qtgmc-hip, /usr/lib/vapoursynth,
-//      /usr/lib/x86_64-linux-gnu/vapoursynth
-// Returns the canonical path, or an empty string if nothing was found.
+//   5. system paths (qtgmc::platform_weights_dirs()):
+//        Linux  : /usr/share/qtgmc-hip, /usr/local/share/qtgmc-hip, /usr/lib/vapoursynth,
+//                 /usr/lib/x86_64-linux-gnu/vapoursynth
+//        Windows: %APPDATA%\VapourSynth\plugins64, %APPDATA%\VapourSynth\plugins64\qtgmc_hip,
+//                 %ProgramFiles%\VapourSynth\plugins
+// Returns the canonical path as UTF-8, or an empty string if nothing was found.
 std::string find_nnedi3_weights(const std::vector<std::filesystem::path>& extra_first,
                                 const char* argv0 = nullptr);
 

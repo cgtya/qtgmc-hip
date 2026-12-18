@@ -2,6 +2,8 @@
 #include "qtgmc_arch.hpp"
 #include "qtgmc_kernels.hpp"
 
+#include <algorithm>
+
 namespace qtgmc {
 namespace kernels {
 

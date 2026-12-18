@@ -7,11 +7,13 @@
 #include <iostream>
 #include <numeric>
 #include <string>
+#include <vector>
 
 #include "qtgmc_arch.hpp"
 #include "qtgmc_config.hpp"
 #include "qtgmc_io.hpp"
 #include "qtgmc_pipeline.hpp"
+#include "qtgmc_platform.hpp"
 
 using namespace qtgmc;
 
@@ -145,7 +147,9 @@ static void print_profile(const PipelineStats& st, bool show_stages) {
     }
 }
 
-int main(int argc, char** argv) {
+// The CLI body. argv is UTF-8 on every platform (on Windows via the wmain shim below), which is
+// what FFmpeg (avformat_open_input / avio_open) and the qtgmc_platform path helpers expect.
+static int qtgmc_main(int argc, char** argv) {
     try {
         std::string input_path;
         std::string output_path;
@@ -411,3 +415,22 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+
+#ifdef _WIN32
+// Windows: the narrow main() argv is in the ANSI code page, so non-ASCII paths would be lost.
+// Take the UTF-16 command line and hand UTF-8 to qtgmc_main (MSVC / MinGW pick wmainCRTStartup).
+int wmain(int argc, wchar_t** wargv) {
+    std::vector<std::string> args;
+    args.reserve(static_cast<size_t>(argc > 0 ? argc : 0));
+    for (int i = 0; i < argc; ++i) args.push_back(qtgmc::wide_to_utf8(wargv[i]));
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    return qtgmc_main(argc, argv.data());
+}
+#else
+int main(int argc, char** argv) {
+    return qtgmc_main(argc, argv);
+}
+#endif

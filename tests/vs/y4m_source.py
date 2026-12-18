@@ -9,6 +9,8 @@ plugin:
   * synthetic_frames()- deterministic moving interlaced test pattern (any supported format)
   * write_y4m()       - planes -> Y4M file (the CLI input for the synthetic formats)
   * iter_y4m_planes() / frame_md5() / y4m_md5s() / node_md5s() - per-frame plane byte md5s
+  * load_plugin()     - LoadPlugin that tolerates an autoloaded copy of the same plugin file
+                        (shared by the test suite and the .vpy scripts it runs through vspipe)
 
 Supported: 8/10/12/16-bit x 4:2:0/4:2:2/4:4:4 (samples > 8 bit are little-endian uint16).
 """
@@ -123,6 +125,27 @@ class Y4MFile:
                 self.offsets.append(data)
                 pos = data + fsize
         self._mm = np.memmap(self.path, dtype=np.uint8, mode="r")
+
+    def close(self) -> None:
+        """Release the memory map. Windows cannot unlink a file that is still mapped, so short-lived
+        readers (y4m_md5s, temporary outputs) close explicitly instead of relying on refcounting.
+        Plane views handed out earlier keep the mapping alive until they are dropped too."""
+        mm = getattr(self, "_mm", None)
+        self._mm = None
+        if mm is not None:
+            inner = getattr(mm, "_mmap", None)   # numpy.memmap keeps the mmap.mmap object here
+            del mm
+            if inner is not None:
+                try:
+                    inner.close()
+                except (BufferError, ValueError):
+                    pass   # still exported to a live view: released when that view is collected
+
+    def __enter__(self) -> "Y4MFile":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     @property
     def bps(self) -> int:
@@ -281,6 +304,38 @@ def write_y4m(path: str, frames: Iterable[Sequence[np.ndarray]], width: int, hei
 
 
 # ----------------------------------------------------------------------------
+# Plugin loading
+# ----------------------------------------------------------------------------
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def load_plugin(core: vs.Core, path: str, altsearchpath: bool = False, namespace: str = "qtgmc_hip") -> None:
+    """core.std.LoadPlugin(path), unless the same file is already loaded (e.g. autoloaded from a
+    VapourSynth plugin directory, which makes LoadPlugin fail with "already loaded").
+
+    A *different* file already registered under `namespace` raises vs.Error naming both paths, so a
+    stale autoloaded build can never be tested by accident. altsearchpath=True (Windows dev builds
+    only) lets the loader search PATH for the plugin's dependencies; it masks packaging bugs."""
+    try:
+        loaded = getattr(core, namespace)
+    except AttributeError:
+        loaded = None
+    if loaded is not None:
+        if _same_file(loaded.plugin_path, path):
+            return
+        raise vs.Error(f"{namespace} is already loaded from {loaded.plugin_path} (autoload?), not {path}: "
+                       f"remove it from the plugin autoload directory or test that file")
+    if altsearchpath:
+        core.std.LoadPlugin(path, altsearchpath=True)
+    else:
+        core.std.LoadPlugin(path)
+
+
+# ----------------------------------------------------------------------------
 # md5 helpers
 # ----------------------------------------------------------------------------
 def frame_md5(planes: Sequence[np.ndarray]) -> str:
@@ -296,8 +351,8 @@ def vsframe_md5(f: vs.VideoFrame) -> str:
 
 
 def y4m_md5s(path: str) -> list[str]:
-    y4m = Y4MFile(path)
-    return [frame_md5(y4m.planes(n)) for n in range(y4m.num_frames)]
+    with Y4MFile(path) as y4m:
+        return [frame_md5(y4m.planes(n)) for n in range(y4m.num_frames)]
 
 
 def node_md5s(node: vs.VideoNode, order: Iterable[int] | None = None) -> dict[int, str]:
@@ -307,6 +362,6 @@ def node_md5s(node: vs.VideoNode, order: Iterable[int] | None = None) -> dict[in
 
 
 def iter_y4m_planes(path: str) -> Iterator[list[np.ndarray]]:
-    y4m = Y4MFile(path)
-    for n in range(y4m.num_frames):
-        yield y4m.planes(n)
+    with Y4MFile(path) as y4m:
+        for n in range(y4m.num_frames):
+            yield y4m.planes(n)

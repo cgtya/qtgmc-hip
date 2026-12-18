@@ -1,9 +1,9 @@
 # qtgmc-hip
 
-`qtgmc-hip` is a standalone, GPU-accelerated C++ and HIP implementation of the **QTGMC** motion-compensated deinterlacing pipeline for **AMD ROCm/HIP** and **NVIDIA CUDA**. It executes the entire deinterlacing workflow in VRAM from input unpacking to output packing and ships in two forms that share one GPU core:
+`qtgmc-hip` is a standalone, GPU-accelerated C++ and HIP implementation of the **QTGMC** motion-compensated deinterlacing pipeline for **AMD ROCm/HIP** and **NVIDIA CUDA** on **Linux** and **Windows**. It executes the entire deinterlacing workflow in VRAM from input unpacking to output packing and ships in two forms that share one GPU core:
 
-- **`qtgmc-hip` CLI:** Standalone deinterlacer with native FFmpeg and Y4M I/O that requires no AviSynth or VapourSynth runtime.
-- **`libqtgmc_hip.so` VapourSynth plugin:** API 4 plugin (VapourSynth R55+) exposing `core.qtgmc_hip.QTGMC` with `havsfunc.QTGMC`-style PascalCase arguments and output bit-exact to the CLI.
+- **`qtgmc-hip` CLI** (`qtgmc-hip.exe` on Windows): Standalone deinterlacer with native FFmpeg and Y4M I/O that requires no AviSynth or VapourSynth runtime.
+- **VapourSynth plugin** (`libqtgmc_hip.so` on Linux, `qtgmc_hip.dll` on Windows): API 4 plugin (VapourSynth R55+) exposing `core.qtgmc_hip.QTGMC` with `havsfunc.QTGMC`-style PascalCase arguments and output bit-exact to the CLI.
 
 For the complete CLI flag reference, VapourSynth parameter mapping, preset tables, tuning guidance, practical recipes, and troubleshooting, see [USAGE_GUIDE.md](USAGE_GUIDE.md).
 
@@ -41,7 +41,8 @@ For the complete CLI flag reference, VapourSynth parameter mapping, preset table
 
 - **Full Preset Ladder:** All 11 standard QTGMC presets (`Placebo`, `VerySlow`, `Slower`, `Slow`, `Medium`, `Fast`, `Faster`, `VeryFast`, `SuperFast`, `UltraFast`, `Draft`), defaulting to `Slower` (with `Placebo` and `VerySlow` defaulting to `NoiseProcess=2`, disable via `--noise-process 0`).
 - **32-bit Float Pipeline and Native I/O:** Supports `yuv420p`, `yuv422p`, and `yuv444p` at **8-bit, 10-bit, 12-bit, and 16-bit** through direct FFmpeg container I/O (preserving color primaries, transfer curve, matrix, range, chroma location, and SAR) and `.y4m` / stdin-stdout (`-`) pipes.
-- **ROCm/HIP and CUDA:** Shared `src/kernels/*.hip` codebase compiles natively for **AMD ROCm/HIP** (RDNA 1 through RDNA 4) and **NVIDIA CUDA** (Turing SM 7.5 through Hopper/Blackwell via PTX forward compatibility).
+- **ROCm/HIP and CUDA:** Shared `src/kernels/*.hip` codebase compiles natively for **AMD ROCm/HIP** (RDNA 1 through RDNA 4 on Linux, RDNA 2 through RDNA 4 on Windows) and **NVIDIA CUDA** (Turing SM 7.5 through Hopper/Blackwell via PTX forward compatibility).
+- **Linux and Windows:** One CMake project builds both backends on both platforms. Windows builds handle non-ASCII UTF-8 file and plugin paths at runtime, binary-mode Y4M pipes, and a portable install layout for VapourSynth.
 
 ### VapourSynth Plugin
 
@@ -53,11 +54,11 @@ For the complete CLI flag reference, VapourSynth parameter mapping, preset table
 
 ### Prerequisites
 
-- **GPU Toolchain:** AMD ROCm/HIP (`amdclang++` / `hip`) or NVIDIA CUDA Toolkit (`nvcc` / `CUDAToolkit`)
-- **Build Tools:** CMake >= 3.24, Ninja (recommended) or Make, `pkg-config`, and a C++20 host compiler (HIP and CUDA kernels compile with C++17)
-- **Libraries:** FFmpeg development libraries (`libavformat`, `libavcodec`, `libavutil`) for the CLI
-- **Optional VapourSynth:** VapourSynth R55+ API 4 headers (`VapourSynth4.h`, `VSHelper4.h`) for the plugin, found through `pkg-config vapoursynth` or `-DVS_INCLUDE_DIR=<dir>`. The plugin does not link against `libvapoursynth` or FFmpeg.
-- **Optional NNEDI3 Weights:** `nnedi3_weights.bin` (the exact 13,574,928-byte `znedi3` weight file). If `../znedi3/nnedi3_weights.bin` exists alongside this directory, CMake copies it next to the binary automatically. Without weights, default presets fall back to built-in `EDI` unless `NNEDI3` is explicitly requested.
+- **GPU Toolchain:** AMD ROCm/HIP (`amdclang++` on Linux, HIP SDK or ROCm for Windows `clang++.exe` on Windows) or NVIDIA CUDA Toolkit (`nvcc`)
+- **Build Tools:** CMake >= 3.24, Ninja (recommended) or Make, `pkg-config` on Linux, and a C++20 host compiler (HIP and CUDA kernels compile with C++17). Windows builds run inside an `x64 Native Tools Command Prompt for VS`.
+- **Optional FFmpeg:** Development libraries (`libavformat`, `libavcodec`, `libavutil`) enable container I/O in the CLI. Without them, `QTGMC_CLI_FFMPEG=AUTO` builds a Y4M-only CLI.
+- **Optional VapourSynth:** VapourSynth R55+ API 4 headers (`VapourSynth4.h`, `VSHelper4.h`) for the plugin, found through `-DVS_INCLUDE_DIR=<dir>`, `pkg-config vapoursynth`, the Python `vapoursynth.get_include()` probe, or (Windows) the VapourSynth install and registry. The plugin does not link against `libvapoursynth` or FFmpeg.
+- **Optional NNEDI3 Weights:** `nnedi3_weights.bin` (the exact 13,574,928-byte `znedi3` weight file). If `../znedi3/nnedi3_weights.bin` exists alongside this directory (override with `-DQTGMC_WEIGHTS_SRC=<file>`), CMake copies it next to the binaries and installs it. Without weights, default presets fall back to built-in `EDI` unless `NNEDI3` is explicitly requested.
 
 ### Build for AMD ROCm / HIP
 
@@ -83,12 +84,17 @@ For faster local builds, override with `-DCMAKE_CUDA_ARCHITECTURES=native` or yo
 
 ### Build Targets and Installation
 
-Both backends build the CLI (`build/qtgmc-hip`) and, when the VapourSynth headers are found, the plugin (`build/libqtgmc_hip.so`). Select targets with:
+Both backends build the CLI (`build/qtgmc-hip`) and, when the VapourSynth headers are found, the plugin (`build/libqtgmc_hip.so`, or `build\qtgmc_hip.dll` on Windows). Select targets with:
 
 | Option | Values | Effect |
 | :--- | :--- | :--- |
+| `-DQTGMC_BACKEND` | `AUTO` (default), `ROCM`, `CUDA` | GPU backend. On Windows, `AUTO` stops with an error when both the HIP SDK and the CUDA Toolkit are installed. |
 | `-DQTGMC_BUILD_VS_PLUGIN` | `AUTO` (default), `ON`, `OFF` | `AUTO` builds the plugin when the headers are found, `ON` fails configuration without them, `OFF` skips it. |
 | `-DQTGMC_BUILD_CLI` | `ON` (default), `OFF` | `OFF` skips the CLI and its FFmpeg dependency, for plugin-only builds. |
+| `-DQTGMC_CLI_FFMPEG` | `AUTO` (default), `ON`, `OFF` | `AUTO` uses FFmpeg when found, `ON` requires it, `OFF` builds a Y4M-only CLI. |
+| `-DFFMPEG_ROOT` | Directory | FFmpeg root with `include/`, `lib/`, `bin/` when `pkg-config` does not find it. |
+| `-DVS_INCLUDE_DIR` | Directory | VapourSynth header directory, skipping automatic discovery. |
+| `-DQTGMC_WEIGHTS_SRC` | File | `nnedi3_weights.bin` copied into the build directory and installed (default `../znedi3/nnedi3_weights.bin`). |
 
 ```bash
 # Plugin-only build, then install into a prefix
@@ -97,7 +103,44 @@ cmake --build build -j
 cmake --install build --prefix /usr/local
 ```
 
-`cmake --install` places `bin/qtgmc-hip`, `lib/vapoursynth/libqtgmc_hip.so`, and `share/qtgmc-hip/nnedi3_weights.bin` (when `../znedi3/nnedi3_weights.bin` exists) under the prefix. The plugin finds the installed weights automatically from any prefix.
+On Linux, `cmake --install` places `bin/qtgmc-hip`, `lib/vapoursynth/libqtgmc_hip.so`, and `share/qtgmc-hip/nnedi3_weights.bin` (when the weights source exists) under the prefix. The plugin finds the installed weights automatically from any prefix.
+
+### Build on Windows
+
+Run every command inside an `x64 Native Tools Command Prompt for VS` (vcvars64), use the Ninja generator, and select the backend explicitly.
+
+**AMD HIP SDK / ROCm for Windows (recommended).** Use the HIP SDK `clang++.exe` as both the C++ and the HIP compiler; CMake warns when the C++ compiler is MSVC. CMake finds the SDK through `HIP_PATH` or `ROCM_PATH`; the default targets are RDNA 2 through RDNA 4 (`gfx1030` through `gfx1201`), since ROCm on Windows has no RDNA 1 runtime.
+
+```bat
+REM HIP SDK 5.x/6.x: %HIP_PATH%/bin/clang++.exe   ROCm for Windows (TheRock): %HIP_PATH%/lib/llvm/bin/clang++.exe
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQTGMC_BACKEND=ROCM ^
+  -DCMAKE_CXX_COMPILER="%HIP_PATH%/bin/clang++.exe" ^
+  -DCMAKE_HIP_COMPILER="%HIP_PATH%/bin/clang++.exe"
+cmake --build build -j
+```
+
+**NVIDIA CUDA.** `nvcc` uses MSVC `cl.exe` as its host compiler. The CUDA runtime is linked statically (`cudart_static`) into `qtgmc_hip.dll` and `qtgmc-hip.exe`, so no `cudart64_*.dll` has to ship with them. Keep the source and build paths ASCII-only for `nvcc`.
+
+```bat
+cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DQTGMC_BACKEND=CUDA -DCMAKE_CXX_COMPILER=cl
+cmake --build build-cuda -j
+```
+
+**CLI and FFmpeg.** Add `-DQTGMC_CLI_FFMPEG=OFF` for a Y4M-only CLI without FFmpeg, point `-DFFMPEG_ROOT=<dir>` at a shared FFmpeg build (or use vcpkg via `pkg-config`) for the full FFmpeg CLI, or pass `-DQTGMC_BUILD_CLI=OFF` for a plugin-only build. Multi-config generators (Visual Studio, Ninja Multi-Config) default to `Release;RelWithDebInfo` and need `cmake --build build --config Release`; their outputs land in `build\Release`.
+
+**Portable package.** `cmake --install build --prefix dist` writes a flat layout ready to copy:
+
+```text
+dist\
+├── vapoursynth\
+│   ├── qtgmc_hip.dll              # copy both entries into a VapourSynth plugin folder
+│   └── qtgmc_hip\nnedi3_weights.bin
+└── cli\
+    ├── qtgmc-hip.exe              # plus FFmpeg DLLs when built with -DFFMPEG_ROOT
+    └── nnedi3_weights.bin
+```
+
+See [USAGE_GUIDE.md](USAGE_GUIDE.md#windows-plugin-setup-and-runtime-notes) for plugin folders, weights lookup, runtime DLLs, and multi-GPU notes.
 
 ## Quick Start
 
@@ -127,7 +170,9 @@ ffmpeg -i input_1080i.mkv -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe - \
 # script.vpy
 import vapoursynth as vs
 core = vs.core
-core.std.LoadPlugin("/path/to/qtgmc-hip/build/libqtgmc_hip.so")  # not needed when autoloaded
+# Not needed when autoloaded. Linux:
+core.std.LoadPlugin("/path/to/qtgmc-hip/build/libqtgmc_hip.so")
+# Windows: core.std.LoadPlugin(r"C:\qtgmc-hip\dist\vapoursynth\qtgmc_hip.dll")
 
 clip = core.ffms2.Source("input_1080i.mkv")
 clip = core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=True)
@@ -138,7 +183,7 @@ clip.set_output()
 vspipe -c y4m script.vpy - | ffmpeg -i - -c:v libx265 -crf 18 output_1080p60.mkv
 ```
 
-Instead of `LoadPlugin`, install the plugin with `cmake --install` into VapourSynth's plugin directory or set `VAPOURSYNTH_EXTRA_PLUGIN_PATH=/path/to/qtgmc-hip/build` for autoloading.
+Instead of `LoadPlugin`, autoload the plugin: on Linux, install it with `cmake --install` into VapourSynth's plugin directory or set `VAPOURSYNTH_EXTRA_PLUGIN_PATH=/path/to/qtgmc-hip/build`; on Windows, copy `qtgmc_hip.dll` and the `qtgmc_hip` weights folder from `dist\vapoursynth` into the folder printed by `python -m vapoursynth get-plugin-dir` or into `%APPDATA%\VapourSynth\plugins64`.
 
 > **Note:** `--source-match >= 1` cannot be combined with `--me-fusion` or `--preset Draft` (rejected with `[Error]`). See [USAGE_GUIDE.md](USAGE_GUIDE.md) for the complete CLI flag reference, denoiser and grain recipes, preset tables, and troubleshooting.
 
@@ -165,17 +210,21 @@ Host Input (FFmpeg / Y4M)
 
 ```text
 qtgmc-hip/
-├── CMakeLists.txt           # Dual ROCm/HIP and CUDA build configuration and target selection
+├── CMakeLists.txt           # Dual ROCm/HIP and CUDA build for Linux and Windows, targets, install layout
 ├── USAGE_GUIDE.md           # Full CLI reference, preset tables, recipes, and troubleshooting
+├── .github/workflows/
+│   └── windows-build.yml    # Windows HIP and CUDA CI: build, DLL export/import checks, smoke test, dist package
 ├── include/                 # Pipeline, config, I/O, NNEDI3, kernel, and GPU API headers
+│   └── qtgmc_platform.hpp   # OS abstraction: UTF-8 paths, module paths, weights dirs, binary stdio
 ├── src/
 │   ├── main.cpp             # CLI entry point, startup summary, benchmark runner, and profiler
 │   ├── qtgmc_config.cpp     # Preset tables, parameter resolution, and validation rules
 │   ├── qtgmc_io.cpp         # Native FFmpeg (libavformat/libavcodec) and Y4M I/O
 │   ├── qtgmc_nnedi3.cpp     # znedi3 weight loader, search paths, and GPU weight upload
 │   ├── qtgmc_pipeline.cpp   # Ring-buffered stage scheduler (Stages A, B, C1, C, S1-S3, D)
+│   ├── qtgmc_platform.cpp   # The only TU with OS headers (Win32 or POSIX implementations)
 │   ├── vs_plugin.cpp        # VapourSynth API 4 plugin: argument mapping, frame props, seek/pre-roll bridge
-│   ├── vs_plugin.map        # Linker version script (exports only VapourSynthPluginInit2)
+│   ├── vs_plugin.map        # Linux linker version script (exports only VapourSynthPluginInit2)
 │   └── kernels/             # Shared GPU kernels compiled natively for HIP and CUDA:
 │       ├── io_convert.hip       # 8/10/12/16-bit unpack/pack and border padding
 │       ├── spatial_interp.hip   # Bob, EDI, NNEDI3, BWDIF, Yadif, RepYadif
@@ -187,7 +236,12 @@ qtgmc-hip/
 │       └── me_fusion.hip        # Multi-branch pixel fusion (mostdiff, median, adaptive)
 └── tests/
     ├── run_tests.sh         # 36-check CLI regression test suite
-    └── vs/                  # 76-check VapourSynth plugin suite (run_vs_tests.sh, test_vs_plugin.py, y4m_source.py)
+    └── vs/
+        ├── test_vs_plugin.py    # 76-check VapourSynth plugin suite (cross-platform entry point)
+        ├── run_vs_tests.sh      # Linux runner
+        ├── run_vs_tests.ps1     # Windows PowerShell runner
+        ├── ci_smoke.py          # Smoke test for GPU-less CI: load, arguments, UTF-8 paths, teardown
+        └── y4m_source.py        # Y4M reader helper for the suite
 ```
 
 ## Performance
@@ -222,7 +276,18 @@ tests/vs/run_vs_tests.sh ./build-cuda/libqtgmc_hip.so ./build-cuda/qtgmc-hip  # 
 
 - **Coverage:** CLI-vs-VS bit-exact output, random seeks and concurrent async requests matching sequential output, 1- to 3-frame short clips with EOF flush, 8/10/12/16-bit 4:2:0/4:2:2/4:4:4 formats and non-trivial strides, frame properties (`_FieldBased`, `_Range`/`_ColorRange`, durations, color and SAR passthrough), multi-instance concurrency, lifecycle with VRAM and RSS stability over 20 core cycles, and `vspipe` exit codes and throughput.
 
-All temporary test files live in a `mktemp -d` directory removed automatically on exit.
+On Windows, run the plugin suite through the PowerShell runner (it finds `build\qtgmc_hip.dll` or `build\Release\qtgmc_hip.dll` and the matching `qtgmc-hip.exe`) or call the Python entry point directly:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tests\vs\run_vs_tests.ps1
+powershell -ExecutionPolicy Bypass -File tests\vs\run_vs_tests.ps1 -Plugin dist\vapoursynth\qtgmc_hip.dll -Cli dist\cli\qtgmc-hip.exe
+python tests/vs/test_vs_plugin.py --plugin build\qtgmc_hip.dll --cli build\qtgmc-hip.exe
+python tests/vs/ci_smoke.py --plugin build\qtgmc_hip.dll --cli build\qtgmc-hip.exe --expect-gpu
+```
+
+Run the CLI suite under Git Bash with the `.exe` path, for example `tests/run_tests.sh ./build/qtgmc-hip.exe`. `tests/vs/ci_smoke.py` needs only the `vapoursynth` module. Pass `--expect-gpu` on GPU machines; without it, the script expects a clean `no GPU device found` error, which is how `.github/workflows/windows-build.yml` runs it on GPU-less hosted runners after building both Windows backends.
+
+All temporary test files live in a scratch directory removed automatically on exit.
 
 ## Credits
 
