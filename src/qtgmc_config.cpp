@@ -140,6 +140,24 @@ std::string fusion_mode_name(FusionMode m) {
     return "MostDiff";
 }
 
+const char* pixel_format_name(PixelFormat f) {
+    switch (f) {
+        case PixelFormat::YUV420P:   return "YUV420P";
+        case PixelFormat::YUV422P:   return "YUV422P";
+        case PixelFormat::YUV444P:   return "YUV444P";
+        case PixelFormat::YUV420P10: return "YUV420P10";
+        case PixelFormat::YUV422P10: return "YUV422P10";
+        case PixelFormat::YUV444P10: return "YUV444P10";
+        case PixelFormat::YUV420P12: return "YUV420P12";
+        case PixelFormat::YUV422P12: return "YUV422P12";
+        case PixelFormat::YUV444P12: return "YUV444P12";
+        case PixelFormat::YUV420P16: return "YUV420P16";
+        case PixelFormat::YUV422P16: return "YUV422P16";
+        case PixelFormat::YUV444P16: return "YUV444P16";
+    }
+    return "unknown";
+}
+
 void QTGMCParams::resolve() {
     const int p = static_cast<int>(preset);
     if (p < 0 || p > 10) {

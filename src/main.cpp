@@ -339,7 +339,7 @@ int main(int argc, char** argv) {
                       << " YUV420P, " << bench_frames << " interlaced frames ("
                       << (bench_frames * 2 / params.fps_divisor) << " output frames)...\n";
 
-            QtgmcPipeline pipe(fmt, params, profile);
+            QtgmcPipeline pipe(fmt, params, profile, device_id);
             PipelineStats st = pipe.run_benchmark(bench_frames);
             print_profile(st, profile);
             return 0;
@@ -368,7 +368,7 @@ int main(int argc, char** argv) {
                   << (in_fmt.order == FieldOrder::BFF ? "BFF" : "TFF") << ")\n";
 
         auto writer = VideoWriter::open(output_path, out_fmt, codec_name, crf);
-        QtgmcPipeline pipe(in_fmt, params, profile);
+        QtgmcPipeline pipe(in_fmt, params, profile, device_id);
 
         struct ScopedPinnedFrame {
             PinnedHostFrame frame;

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -21,6 +22,7 @@ namespace {
 
 static constexpr size_t EXPECTED_NNEDI3_FLOATS = 3393732;
 static constexpr size_t EXPECTED_NNEDI3_BYTES  = EXPECTED_NNEDI3_FLOATS * sizeof(float);
+static_assert(EXPECTED_NNEDI3_BYTES == NNEDI3_WEIGHTS_BYTES, "nnedi3_weights.bin size mismatch");
 
 static constexpr int XDIA_TABLE[7] = { 8, 16, 32, 48, 8, 16, 32 };
 static constexpr int YDIA_TABLE[7] = { 6,  6,  6,  6, 4,  4,  4 };
@@ -259,9 +261,29 @@ void Nnedi3GpuWeights::free() {
     loaded = false;
 }
 
-std::string find_default_nnedi3_weights(const char* argv0) {
+std::string find_nnedi3_weights(const std::vector<std::filesystem::path>& extra_first,
+                                const char* argv0) {
     namespace fs = std::filesystem;
     std::vector<fs::path> candidates;
+
+    // A user/plugin supplied entry may name the weights file itself or a directory holding it
+    auto add_file_or_dir = [&](const fs::path& p) {
+        if (p.empty()) return;
+        std::error_code ec;
+        if (fs::is_directory(p, ec)) {
+            candidates.push_back(p / "nnedi3_weights.bin");
+        } else {
+            candidates.push_back(p);
+        }
+    };
+
+    // 0. QTGMC_WEIGHTS_PATH environment override (file or directory)
+    if (const char* env = std::getenv("QTGMC_WEIGHTS_PATH"); env && env[0] != '\0') {
+        add_file_or_dir(fs::path(env));
+    }
+
+    // 0b. Caller-supplied locations (e.g. the VapourSynth plugin directory)
+    for (const auto& p : extra_first) add_file_or_dir(p);
 
     // 1. Executable directory (via /proc/self/exe on Linux, fallback to argv0)
     fs::path exe_dir;
@@ -305,6 +327,10 @@ std::string find_default_nnedi3_weights(const char* argv0) {
         }
     }
     return {};
+}
+
+std::string find_default_nnedi3_weights(const char* argv0) {
+    return find_nnedi3_weights({}, argv0);
 }
 
 } // namespace qtgmc

@@ -1,8 +1,11 @@
 # qtgmc-hip
 
-`qtgmc-hip` is a standalone, GPU-accelerated C++ and HIP implementation of the **QTGMC** motion-compensated deinterlacing pipeline for **AMD ROCm/HIP** and **NVIDIA CUDA**. It executes the entire deinterlacing workflow in VRAM from input unpacking to output packing, provides native FFmpeg and Y4M I/O, and requires no AviSynth or VapourSynth runtime.
+`qtgmc-hip` is a standalone, GPU-accelerated C++ and HIP implementation of the **QTGMC** motion-compensated deinterlacing pipeline for **AMD ROCm/HIP** and **NVIDIA CUDA**. It executes the entire deinterlacing workflow in VRAM from input unpacking to output packing and ships in two forms that share one GPU core:
 
-For the complete CLI flag reference, preset tables, tuning guidance, practical recipes, and troubleshooting, see [USAGE_GUIDE.md](USAGE_GUIDE.md).
+- **`qtgmc-hip` CLI:** Standalone deinterlacer with native FFmpeg and Y4M I/O that requires no AviSynth or VapourSynth runtime.
+- **`libqtgmc_hip.so` VapourSynth plugin:** API 4 plugin (VapourSynth R55+) exposing `core.qtgmc_hip.QTGMC` with `havsfunc.QTGMC`-style PascalCase arguments and output bit-exact to the CLI.
+
+For the complete CLI flag reference, VapourSynth parameter mapping, preset tables, tuning guidance, practical recipes, and troubleshooting, see [USAGE_GUIDE.md](USAGE_GUIDE.md).
 
 ## Features
 
@@ -37,8 +40,14 @@ For the complete CLI flag reference, preset tables, tuning guidance, practical r
 ### Presets, Native I/O, and Dual GPU Backends
 
 - **Full Preset Ladder:** All 11 standard QTGMC presets (`Placebo`, `VerySlow`, `Slower`, `Slow`, `Medium`, `Fast`, `Faster`, `VeryFast`, `SuperFast`, `UltraFast`, `Draft`), defaulting to `Slower` (with `Placebo` and `VerySlow` defaulting to `NoiseProcess=2`, disable via `--noise-process 0`).
-- **32-bit Float Pipeline and Native I/O:** Supports `yuv420p`, `yuv422p`, and `yuv444p` at **8-bit, 10-bit, and 16-bit** through direct FFmpeg container I/O (preserving color primaries, transfer curve, matrix, range, chroma location, and SAR) and `.y4m` / stdin-stdout (`-`) pipes.
+- **32-bit Float Pipeline and Native I/O:** Supports `yuv420p`, `yuv422p`, and `yuv444p` at **8-bit, 10-bit, 12-bit, and 16-bit** through direct FFmpeg container I/O (preserving color primaries, transfer curve, matrix, range, chroma location, and SAR) and `.y4m` / stdin-stdout (`-`) pipes.
 - **ROCm/HIP and CUDA:** Shared `src/kernels/*.hip` codebase compiles natively for **AMD ROCm/HIP** (RDNA 1 through RDNA 4) and **NVIDIA CUDA** (Turing SM 7.5 through Hopper/Blackwell via PTX forward compatibility).
+
+### VapourSynth Plugin
+
+- **Drop-In Filter:** `core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=True)` accepts constant-format integer YUV 4:2:0, 4:2:2, and 4:4:4 clips at 8, 10, 12, or 16 bits and maps every CLI option to its `havsfunc.QTGMC` PascalCase name, plus `MEFusion`, `FusionMode`, `WeightsPath`, `DeviceId`, and `ShowSettings`.
+- **Frame Properties:** Field order comes from `TFF` or frame 0 `_FieldBased`; color range comes from `_Range` (R81 semantics) with a legacy `_ColorRange` fallback. Outputs carry `_FieldBased=0`, drop `_Field`, halve `_DurationNum/_DurationDen` at double rate, and pass every other source property through.
+- **Random Access:** Sequential requests stream through the GPU ring; seeks reset the ring and pre-roll automatically, so every frame is bit-identical to a sequential run regardless of request order or thread count.
 
 ## Requirements and Building
 
@@ -46,7 +55,8 @@ For the complete CLI flag reference, preset tables, tuning guidance, practical r
 
 - **GPU Toolchain:** AMD ROCm/HIP (`amdclang++` / `hip`) or NVIDIA CUDA Toolkit (`nvcc` / `CUDAToolkit`)
 - **Build Tools:** CMake >= 3.24, Ninja (recommended) or Make, `pkg-config`, and a C++20 host compiler (HIP and CUDA kernels compile with C++17)
-- **Libraries:** FFmpeg development libraries (`libavformat`, `libavcodec`, `libavutil`)
+- **Libraries:** FFmpeg development libraries (`libavformat`, `libavcodec`, `libavutil`) for the CLI
+- **Optional VapourSynth:** VapourSynth R55+ API 4 headers (`VapourSynth4.h`, `VSHelper4.h`) for the plugin, found through `pkg-config vapoursynth` or `-DVS_INCLUDE_DIR=<dir>`. The plugin does not link against `libvapoursynth` or FFmpeg.
 - **Optional NNEDI3 Weights:** `nnedi3_weights.bin` (the exact 13,574,928-byte `znedi3` weight file). If `../znedi3/nnedi3_weights.bin` exists alongside this directory, CMake copies it next to the binary automatically. Without weights, default presets fall back to built-in `EDI` unless `NNEDI3` is explicitly requested.
 
 ### Build for AMD ROCm / HIP
@@ -71,6 +81,24 @@ cmake --build build-cuda -j
 
 For faster local builds, override with `-DCMAKE_CUDA_ARCHITECTURES=native` or your GPU's compute capability (for example `-DCMAKE_CUDA_ARCHITECTURES=89`).
 
+### Build Targets and Installation
+
+Both backends build the CLI (`build/qtgmc-hip`) and, when the VapourSynth headers are found, the plugin (`build/libqtgmc_hip.so`). Select targets with:
+
+| Option | Values | Effect |
+| :--- | :--- | :--- |
+| `-DQTGMC_BUILD_VS_PLUGIN` | `AUTO` (default), `ON`, `OFF` | `AUTO` builds the plugin when the headers are found, `ON` fails configuration without them, `OFF` skips it. |
+| `-DQTGMC_BUILD_CLI` | `ON` (default), `OFF` | `OFF` skips the CLI and its FFmpeg dependency, for plugin-only builds. |
+
+```bash
+# Plugin-only build, then install into a prefix
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQTGMC_BUILD_CLI=OFF -DQTGMC_BUILD_VS_PLUGIN=ON
+cmake --build build -j
+cmake --install build --prefix /usr/local
+```
+
+`cmake --install` places `bin/qtgmc-hip`, `lib/vapoursynth/libqtgmc_hip.so`, and `share/qtgmc-hip/nnedi3_weights.bin` (when `../znedi3/nnedi3_weights.bin` exists) under the prefix. The plugin finds the installed weights automatically from any prefix.
+
 ## Quick Start
 
 ```bash
@@ -92,6 +120,25 @@ ffmpeg -i input_1080i.mkv -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe - \
 # 5. Synthetic in-memory GPU benchmark with per-stage timing breakdown
 ./build/qtgmc-hip --benchmark --profile --preset Slower --bench-size 1920x1080
 ```
+
+### VapourSynth
+
+```python
+# script.vpy
+import vapoursynth as vs
+core = vs.core
+core.std.LoadPlugin("/path/to/qtgmc-hip/build/libqtgmc_hip.so")  # not needed when autoloaded
+
+clip = core.ffms2.Source("input_1080i.mkv")
+clip = core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=True)
+clip.set_output()
+```
+
+```bash
+vspipe -c y4m script.vpy - | ffmpeg -i - -c:v libx265 -crf 18 output_1080p60.mkv
+```
+
+Instead of `LoadPlugin`, install the plugin with `cmake --install` into VapourSynth's plugin directory or set `VAPOURSYNTH_EXTRA_PLUGIN_PATH=/path/to/qtgmc-hip/build` for autoloading.
 
 > **Note:** `--source-match >= 1` cannot be combined with `--me-fusion` or `--preset Draft` (rejected with `[Error]`). See [USAGE_GUIDE.md](USAGE_GUIDE.md) for the complete CLI flag reference, denoiser and grain recipes, preset tables, and troubleshooting.
 
@@ -127,8 +174,10 @@ qtgmc-hip/
 │   ├── qtgmc_io.cpp         # Native FFmpeg (libavformat/libavcodec) and Y4M I/O
 │   ├── qtgmc_nnedi3.cpp     # znedi3 weight loader, search paths, and GPU weight upload
 │   ├── qtgmc_pipeline.cpp   # Ring-buffered stage scheduler (Stages A, B, C1, C, S1-S3, D)
+│   ├── vs_plugin.cpp        # VapourSynth API 4 plugin: argument mapping, frame props, seek/pre-roll bridge
+│   ├── vs_plugin.map        # Linker version script (exports only VapourSynthPluginInit2)
 │   └── kernels/             # Shared GPU kernels compiled natively for HIP and CUDA:
-│       ├── io_convert.hip       # 8/10/16-bit unpack/pack and border padding
+│       ├── io_convert.hip       # 8/10/12/16-bit unpack/pack and border padding
 │       ├── spatial_interp.hip   # Bob, EDI, NNEDI3, BWDIF, Yadif, RepYadif
 │       ├── prefilter_morph.hip  # TR0 + frame SCD, Rep0, SrchClipPP, DitherLumaRebuild, pyramids
 │       ├── motion_est.hip       # Hierarchical ME, subpel refinement, RefineMotion, SCD
@@ -137,7 +186,8 @@ qtgmc-hip/
 │       ├── denoise.hip          # 3D-FFT Wiener, 3D-DFT, 3D NLMeans, grain/noise stabilization
 │       └── me_fusion.hip        # Multi-branch pixel fusion (mostdiff, median, adaptive)
 └── tests/
-    └── run_tests.sh         # 36-check automated regression test suite
+    ├── run_tests.sh         # 36-check CLI regression test suite
+    └── vs/                  # 76-check VapourSynth plugin suite (run_vs_tests.sh, test_vs_plugin.py, y4m_source.py)
 ```
 
 ## Performance
@@ -162,6 +212,15 @@ tests/run_tests.sh ./build-cuda/qtgmc-hip  # CUDA build
 
 - **Standalone and FFmpeg checks (17):** CLI validation, odd dimensions with `--border`, `RefineMotion` + QPEL, `ME Fusion`, GPU denoisers (`DenoiseMC`, `EZKeepGrain` + `StabilizeNoise`, 3D `NLMeans`), `[Config]` and `[Ring]` regressions, `SourceMatch` rejections and missing-weights fallback, and synthetic `TR0` scene-cut detection.
 - **Real-clip checks (19, run automatically when `../testvid_outputs` is present):** PSNR thresholds (including `SourceMatch` 1/2/3 pairwise-distinct outputs above `SM0`), `Lossless=1` bit-exact source scanlines, `NoiseProcess=1` + `Lossless`/`SourceMatch`, `RepYadif` vs `Yadif` luma-only repair, 1- and 3-frame short-clip matrices, metadata preservation, and 10-bit Y4M pipe round-trips.
+
+Run the VapourSynth plugin suite (76 checks; needs `python3` with `numpy` and the `vapoursynth` module, plus `vspipe`):
+
+```bash
+tests/vs/run_vs_tests.sh                                                  # ./build/libqtgmc_hip.so vs ./build/qtgmc-hip
+tests/vs/run_vs_tests.sh ./build-cuda/libqtgmc_hip.so ./build-cuda/qtgmc-hip  # CUDA build
+```
+
+- **Coverage:** CLI-vs-VS bit-exact output, random seeks and concurrent async requests matching sequential output, 1- to 3-frame short clips with EOF flush, 8/10/12/16-bit 4:2:0/4:2:2/4:4:4 formats and non-trivial strides, frame properties (`_FieldBased`, `_Range`/`_ColorRange`, durations, color and SAR passthrough), multi-instance concurrency, lifecycle with VRAM and RSS stability over 20 core cycles, and `vspipe` exit codes and throughput.
 
 All temporary test files live in a `mktemp -d` directory removed automatically on exit.
 

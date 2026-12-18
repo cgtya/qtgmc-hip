@@ -2,7 +2,9 @@
 
 #include "qtgmc_gpu_api.hpp"
 #include <cstdint>
+#include <filesystem>
 #include <string>
+#include <vector>
 
 namespace qtgmc {
 
@@ -48,7 +50,21 @@ struct Nnedi3GpuWeights {
     void free();
 };
 
-// Auto-discover nnedi3_weights.bin near the executable or common project/system paths.
+// Size of a valid nnedi3_weights.bin (3393732 float32 values)
+inline constexpr std::uintmax_t NNEDI3_WEIGHTS_BYTES = 3393732ull * sizeof(float);
+
+// Discover nnedi3_weights.bin. Search order (first file of exactly NNEDI3_WEIGHTS_BYTES wins):
+//   1. $QTGMC_WEIGHTS_PATH (a file, or a directory containing nnedi3_weights.bin)
+//   2. extra_first, in order (each entry a file, or a directory containing nnedi3_weights.bin)
+//   3. executable directory (/proc/self/exe, fallback argv0) and ../, ../znedi3/, ../../znedi3/
+//   4. working directory: ./, ./znedi3/, ../znedi3/
+//   5. system paths: /usr/share/qtgmc-hip, /usr/local/share/qtgmc-hip, /usr/lib/vapoursynth,
+//      /usr/lib/x86_64-linux-gnu/vapoursynth
+// Returns the canonical path, or an empty string if nothing was found.
+std::string find_nnedi3_weights(const std::vector<std::filesystem::path>& extra_first,
+                                const char* argv0 = nullptr);
+
+// CLI default discovery: find_nnedi3_weights({}, argv0).
 // Returns empty string if not found.
 std::string find_default_nnedi3_weights(const char* argv0 = nullptr);
 

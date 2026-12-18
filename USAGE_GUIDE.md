@@ -1,6 +1,6 @@
 # qtgmc-hip Usage Guide
 
-`qtgmc-hip` is a standalone GPU video deinterlacer for AMD ROCm/HIP and NVIDIA CUDA that runs the QTGMC pipeline natively in VRAM from input unpacking to output packing. This guide covers build setup, preset selection, every CLI flag, key tuning knobs, recipes, benchmarks, and troubleshooting.
+`qtgmc-hip` is a standalone GPU video deinterlacer for AMD ROCm/HIP and NVIDIA CUDA that runs the QTGMC pipeline natively in VRAM from input unpacking to output packing. The same pipeline also ships as the VapourSynth plugin `libqtgmc_hip.so`. This guide covers build setup, preset selection, every CLI flag, the VapourSynth plugin, key tuning knobs, recipes, benchmarks, and troubleshooting.
 
 ---
 
@@ -8,7 +8,7 @@
 
 ### Build Requirements and Commands
 
-Requirements: AMD RDNA 1 to RDNA 4 with ROCm/HIP or NVIDIA Turing SM 7.5 to Blackwell with CUDA, FFmpeg development libraries `libavformat`, `libavcodec`, and `libavutil`, CMake, Ninja, a C++ compiler, and optionally `nnedi3_weights.bin` for neural `NNEDI3` interpolation.
+Requirements: AMD RDNA 1 to RDNA 4 with ROCm/HIP or NVIDIA Turing SM 7.5 to Blackwell with CUDA, FFmpeg development libraries `libavformat`, `libavcodec`, and `libavutil`, CMake, Ninja, a C++ compiler, and optionally `nnedi3_weights.bin` for neural `NNEDI3` interpolation. The VapourSynth plugin additionally needs the VapourSynth R55 or newer API 4 headers.
 
 ```bash
 # AMD ROCm/HIP
@@ -20,7 +20,7 @@ cmake -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DQTGMC_BACKEND=CUDA
 cmake --build build-cuda -j
 ```
 
-For faster local builds, add `-DCMAKE_HIP_ARCHITECTURES=gfx1201` on ROCm or `-DCMAKE_CUDA_ARCHITECTURES=native` on CUDA.
+For faster local builds, add `-DCMAKE_HIP_ARCHITECTURES=gfx1201` on ROCm or `-DCMAKE_CUDA_ARCHITECTURES=native` on CUDA. When the VapourSynth headers are found, both builds also produce `libqtgmc_hip.so`; see section 4 for plugin options.
 
 ### Basic Command and Startup Check
 
@@ -41,9 +41,9 @@ With no extra flags, `qtgmc-hip` runs `--preset Slower`, auto-detects field orde
 
 - Field order: `--order auto` reads decoded FFmpeg frame flags first, then falls back to container display-order metadata treating `BB` and `TB` as BFF and everything else as TFF. For Y4M inputs, `Ib` selects BFF and `It` or any other tag selects TFF. Override wrong tags with `--order tff` or `--order bff`.
 - Frame rate: `--fps-divisor 1` outputs double-rate progressive video such as 50p or 59.94p. `--fps-divisor 2` keeps every second frame for same-rate 25p or 29.97p output.
-- Formats and color metadata: supports FFmpeg containers and raw `.y4m` files or `-` pipes in `yuv420p`, `yuv422p`, and `yuv444p` at 8-bit, 10-bit, and 16-bit, processed internally in 32-bit float on a 0 to 255 scale. FFmpeg outputs preserve color primaries, transfer curve, matrix, chroma location, color range, and SAR. Y4M outputs always write `Ip`; Y4M inputs carry no color-range tag and are treated as limited TV range.
+- Formats and color metadata: supports FFmpeg containers and raw `.y4m` files or `-` pipes in `yuv420p`, `yuv422p`, and `yuv444p` at 8-bit, 10-bit, 12-bit, and 16-bit, processed internally in 32-bit float on a 0 to 255 scale. FFmpeg outputs preserve color primaries, transfer curve, matrix, chroma location, color range, and SAR. Y4M outputs always write `Ip`; Y4M inputs carry no color-range tag and are treated as limited TV range.
 - Default encoder: without `--codec`, FFmpeg output tries `libx264`, then `ffv1`, then the container default. Encoders whose names contain `264` or `265` receive `--crf` and encoder preset `fast`.
-- `nnedi3_weights.bin` lookup: expects the exact 13,574,928-byte `znedi3` weight file. Without `--nnedi3-weights`, `qtgmc-hip` searches next to the binary `<exe_dir>/nnedi3_weights.bin`, `<exe_dir>/../nnedi3_weights.bin`, `<exe_dir>/../znedi3/nnedi3_weights.bin`, and `<exe_dir>/../../znedi3/nnedi3_weights.bin`; then working directory paths `nnedi3_weights.bin`, `znedi3/nnedi3_weights.bin`, and `../znedi3/nnedi3_weights.bin`; then `/usr/share/qtgmc-hip/nnedi3_weights.bin`, `/usr/local/share/qtgmc-hip/nnedi3_weights.bin`, `/usr/lib/vapoursynth/nnedi3_weights.bin`, and `/usr/lib/x86_64-linux-gnu/vapoursynth/nnedi3_weights.bin`. If missing and `--edi` is not set, presets `Placebo` through `SuperFast` fall back to built-in `EDI`.
+- `nnedi3_weights.bin` lookup: expects the exact 13,574,928-byte `znedi3` weight file. Without `--nnedi3-weights`, `qtgmc-hip` first checks the `QTGMC_WEIGHTS_PATH` environment variable as a file or directory, then searches next to the binary `<exe_dir>/nnedi3_weights.bin`, `<exe_dir>/../nnedi3_weights.bin`, `<exe_dir>/../znedi3/nnedi3_weights.bin`, and `<exe_dir>/../../znedi3/nnedi3_weights.bin`; then working directory paths `nnedi3_weights.bin`, `znedi3/nnedi3_weights.bin`, and `../znedi3/nnedi3_weights.bin`; then `/usr/share/qtgmc-hip/nnedi3_weights.bin`, `/usr/local/share/qtgmc-hip/nnedi3_weights.bin`, `/usr/lib/vapoursynth/nnedi3_weights.bin`, and `/usr/lib/x86_64-linux-gnu/vapoursynth/nnedi3_weights.bin`. If missing and `--edi` is not set, presets `Placebo` through `SuperFast` fall back to built-in `EDI`.
 
 ---
 
@@ -170,7 +170,116 @@ Preset guidance:
 
 ---
 
-## 4. How Key Setting Groups Work
+## 4. VapourSynth Plugin
+
+`libqtgmc_hip.so` is a VapourSynth API 4 plugin for VapourSynth R55 or newer. It registers `core.qtgmc_hip.QTGMC`, runs the same GPU pipeline as the CLI, and returns output that is bit-exact with the CLI for the same input and settings.
+
+### Building and Installation
+
+| CMake Option | Values and Default | What It Does |
+| :--- | :--- | :--- |
+| `-DQTGMC_BUILD_VS_PLUGIN` | `AUTO`, `ON`, `OFF`, default `AUTO` | `AUTO` builds the plugin when `VapourSynth4.h` and `VSHelper4.h` are found. `ON` stops configuration if they are missing. `OFF` skips the plugin. |
+| `-DQTGMC_BUILD_CLI` | `ON`, `OFF`, default `ON` | `OFF` skips the CLI and its FFmpeg dependency for plugin-only builds. |
+| `-DVS_INCLUDE_DIR` | Directory | Header location when `pkg-config vapoursynth` cannot find them. |
+
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQTGMC_BUILD_VS_PLUGIN=ON
+cmake --build build -j
+cmake --install build --prefix /usr
+```
+
+`cmake --install` writes `<prefix>/lib/vapoursynth/libqtgmc_hip.so` and `<prefix>/share/qtgmc-hip/nnedi3_weights.bin`, plus `<prefix>/bin/qtgmc-hip` when the CLI is built. The weights file is installed only when `../znedi3/nnedi3_weights.bin` exists next to the source tree. When present, the build also copies it next to `build/libqtgmc_hip.so`.
+
+### Loading the Plugin
+
+- Explicit load: call `core.std.LoadPlugin` with the path to `libqtgmc_hip.so` at the top of the script.
+- Extra plugin path: set `VAPOURSYNTH_EXTRA_PLUGIN_PATH` to the build or install directory and VapourSynth autoloads the plugin.
+- System install: install with `--prefix /usr` or the prefix of your VapourSynth install so the plugin lands in a directory VapourSynth autoloads.
+
+### Basic Usage
+
+```python
+import vapoursynth as vs
+core = vs.core
+core.std.LoadPlugin("/path/to/qtgmc-hip/build/libqtgmc_hip.so")
+
+clip = core.lsmas.LWLibavSource("input_1080i.mkv")
+clip = core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=True)
+clip.set_output()
+```
+
+More examples:
+
+```python
+# Archival: SourceMatch 2, Lossless 1, grain kept
+clip = core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=False, SourceMatch=2, Lossless=1, EZKeepGrain=0.8)
+
+# Same-rate output on the second GPU with BWDIF+NNEDI3
+clip = core.qtgmc_hip.QTGMC(clip, Preset="Fast", EdiMode="BWDIF+NNEDI3", FPSDivisor=2, DeviceId=1)
+
+# Explicit weights and a log line with the resolved settings
+clip = core.qtgmc_hip.QTGMC(clip, TFF=True, WeightsPath="/opt/weights/nnedi3_weights.bin", ShowSettings=True)
+```
+
+Pipe the script into an encoder with `vspipe`:
+
+```bash
+vspipe -c y4m script.vpy - | ffmpeg -i - -c:v libx265 -crf 18 output_1080p60.mkv
+```
+
+### Parameter Mapping
+
+Parameter names follow `havsfunc.QTGMC` and are case-sensitive. String values ignore case, spaces, hyphens, and underscores. Boolean parameters accept `True`, `False`, `1`, or `0`. Defaults match the CLI.
+
+| VapourSynth Parameter | CLI Flag |
+| :--- | :--- |
+| `Preset` | `--preset` |
+| `TR0`, `TR1`, `TR2` | `--tr0`, `--tr1`, `--tr2` |
+| `Rep0`, `Rep2` | `--rep0`, `--rep2` |
+| `EdiMode` | `--edi` |
+| `NNSize`, `NNeurons`, `EdiQual`, `NNPscrn`, `NNEtype` | `--nsize`, `--nns`, `--qual`, `--pscrn`, `--etype` |
+| `Sharpness`, `SVThin`, `Border` | `--sharpness`, `--svthin`, `--border` |
+| `SubPel`, `BlockSize`, `RefineMotion` | `--subpel`, `--block-size`, `--refine-motion` |
+| `Str`, `Amp` | `--luma-str`, `--luma-amp` |
+| `SourceMatch`, `Lossless` | `--source-match`, `--lossless` |
+| `MatchPreset`, `MatchPreset2` | `--match-preset`, `--match-preset2` |
+| `MatchEdi`, `MatchEdi2` | `--match-edi`, `--match-edi2` |
+| `MatchTR2`, `MatchEnhance` | `--match-tr2`, `--match-enhance` |
+| `NoiseProcess`, `NoisePreset`, `Denoiser` | `--noise-process`, `--noise-preset`, `--denoiser` |
+| `EZDenoise`, `EZKeepGrain` | `--ez-denoise`, `--ez-keep-grain` |
+| `DenoiseMC` | `--denoise-mc` or `--no-denoise-mc` |
+| `NoiseTR`, `Sigma`, `ChromaNoise` | `--noise-tr`, `--sigma`, `--chroma-noise` |
+| `GrainRestore`, `NoiseRestore`, `StabilizeNoise`, `ShowNoise` | `--grain-restore`, `--noise-restore`, `--stabilize-noise`, `--show-noise` |
+| `FPSDivisor` | `--fps-divisor`, limited to `1` or `2` |
+| `TFF` | `--order` |
+| `MEFusion`, `FusionMode` | `--me-fusion`, `--fusion-mode` |
+| `WeightsPath` | `--nnedi3-weights` |
+| `DeviceId` or its alias `device` | `--device` |
+| `ShowSettings` | No CLI flag. Logs the resolved settings summary as an information message. |
+
+Parameters available only in the plugin, with `havsfunc` meaning and preset defaults: `Rep1`, `RepChroma`, `SMode`, `SLMode`, `SLRad`, `SOvs`, `Sbb`, `SrchClipPP`, `Overlap`, `SearchParam`, `ChromaMotion`, `TrueMotion`, `Lambda`, `ThSAD1`, `ThSAD2`, `ThSCD1`, `ThSCD2`, and `Precise`.
+
+Value notes:
+
+- `Denoiser` accepts the `havsfunc` names `fft3df`, `dfttest`, and `KNLMeansCL`, which map to the GPU `fft3d`, `dfttest`, and `nlmeans` denoisers.
+- `ShowNoise=True` equals `ShowNoise=10.0`, as in `havsfunc`.
+- `MEFusion` accepts `off`, `low`, `medium`, or `high`. `FusionMode` accepts `mostdiff`, `median`, or `adaptive`.
+- Passing both `DeviceId` and `device` raises an error.
+
+### Key Behaviors and Differences from havsfunc
+
+- Field order: an explicit `TFF` always wins and logs a warning if it conflicts with frame 0 `_FieldBased`. Without `TFF`, `_FieldBased=2` selects TFF and `_FieldBased=1` selects BFF. If `TFF` is missing and `_FieldBased` is absent or `0`, the filter raises an error.
+- Color range: frame 0 `_Range` is read first, where `1` is full and `0` is limited. Without it, legacy `_ColorRange` is used, where `0` is full and `1` is limited. With neither, the clip is treated as limited range. The range selects the `DitherLumaRebuild` curve exactly like the CLI.
+- Supported formats: constant-format integer YUV 4:2:0, 4:2:2, and 4:4:4 at 8, 10, 12, or 16 bits, such as `YUV420P8`, `YUV422P10`, `YUV420P12`, `YUV422P12`, `YUV444P12`, or `YUV444P16`. Height must be even. RGB, Gray, float, and variable-format clips are rejected. `FPSDivisor` accepts only `1` or `2`.
+- Output clip: `FPSDivisor=1` doubles the frame count and frame rate and halves `_DurationNum` over `_DurationDen`. Every output frame gets `_FieldBased=0`, loses `_Field`, and keeps all other properties of its source frame.
+- Unsupported `havsfunc` parameters: `FftThreads`, `opencl`, `GlobalNames`, `PrevGlobals`, and `GlobalMotion` are accepted and ignored. `Tuning="None"`, `SubPelInterp=2`, `DCT=0`, `InputType=0`, `ShutterBlur=0`, `ForceTR=0`, and `ProgSADMask=0.0` are accepted only at these defaults; any other value raises an error. `EdiExt` always raises an error, and any `EEDI3` mode in `EdiMode`, `MatchEdi`, or `MatchEdi2` raises an error. Parameters not listed in this section are unknown to VapourSynth and rejected.
+- Weights lookup order: `WeightsPath` as a file or directory, then the `QTGMC_WEIGHTS_PATH` environment variable as a file or directory, then the plugin directory and its `qtgmc_hip` subdirectory, then the installed `share/qtgmc-hip` two levels above the plugin and three levels above it for a Debian multiarch `lib/<triplet>/vapoursynth` layout, then `/usr/share/qtgmc-hip`, `/usr/local/share/qtgmc-hip`, `/usr/lib/vapoursynth`, and `/usr/lib/x86_64-linux-gnu/vapoursynth`, then paths next to the host executable and the current directory. An invalid `WeightsPath` raises an error. Missing weights fall back to `EDI` exactly as in the CLI. The plugin logs a warning for both fallbacks, the preset default `EdiMode` and the `SourceMatch` default `MatchEdi2`, while the CLI warns only for the `MatchEdi2` fallback.
+- Seeking: sequential encoding streams frames continuously through the GPU ring. Backward seeks and large forward jumps reset the ring and pre-roll automatically, so every frame is bit-exact with a sequential run in any request order and at any thread count.
+- Memory: each filter instance allocates its own GPU ring buffer, so several concurrent instances in one script multiply VRAM use. Plan VRAM for every `QTGMC` call in the script.
+
+---
+
+## 5. How Key Setting Groups Work
 
 ### Spatial Interpolation and `--edi`
 
@@ -221,7 +330,7 @@ SourceMatch compares the motion-compensated deinterlaced frame against original 
 
 ---
 
-## 5. Practical Recipes
+## 6. Practical Recipes
 
 Clean broadcast or DVD:
 
@@ -309,7 +418,7 @@ Synthetic GPU benchmark with stage profiling:
 
 ---
 
-## 6. RX 9070 XT Performance and Ring Reference
+## 7. RX 9070 XT Performance and Ring Reference
 
 Measured with `--benchmark --preset Slower` on an AMD Radeon RX 9070 XT. Reference PSNR is measured on the 360p Jellyfish 300-frame clip against progressive ground truth. When `--source-match 0` is used, SourceMatch allocates zero sub-ring VRAM `sm=0/0/0`.
 
@@ -322,7 +431,7 @@ Measured with `--benchmark --preset Slower` on an AMD Radeon RX 9070 XT. Referen
 
 ---
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 - Missing `nnedi3_weights.bin`: omitted `--edi` silently falls back to `EDI`; `--edi EDI --source-match 2` falls back default `MatchEdi2` to `EDI` with a `[Warning]`; explicit `NNEDI3` requests exit with `[Error]` until weights are placed in a searched path or passed via `--nnedi3-weights`.
 - Back-and-forth jerky motion: field order is inverted. Check `[Input]` and rerun with `--order bff` or `--order tff`.
@@ -334,4 +443,6 @@ Measured with `--benchmark --preset Slower` on an AMD Radeon RX 9070 XT. Referen
 - Flickering top or bottom scanlines: add `--border`.
 - Ringing halos on sharp edges: lower `--sharpness` to `0.2` or `0.0`.
 - Over-smoothed faces after denoising: lower `--ez-denoise`, add `--grain-restore 0.3`, or switch to `--ez-keep-grain 0.7`.
+- VapourSynth error about missing field order: the clip has no `_FieldBased` tag. Pass `TFF=True` or `TFF=False`, or tag the clip with `core.std.SetFieldBased`.
+- VapourSynth runs out of VRAM: reduce the number of `QTGMC` calls in the script, since each instance holds its own GPU ring, or pick a lighter preset.
 - Slow real encode despite fast `--benchmark`: run `--profile` to check whether CPU encoding is the bottleneck, then pipe `-o -` to a faster or hardware encoder.

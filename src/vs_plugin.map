@@ -1,0 +1,7 @@
+/* libqtgmc_hip.so: export only the VapourSynth API 4 entry point */
+{
+    global:
+        VapourSynthPluginInit2;
+    local:
+        *;
+};

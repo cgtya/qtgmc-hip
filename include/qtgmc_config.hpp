@@ -74,7 +74,10 @@ enum class PixelFormat : int {
     YUV444P10 = 5,
     YUV420P16 = 6,
     YUV422P16 = 7,
-    YUV444P16 = 8
+    YUV444P16 = 8,
+    YUV420P12 = 9,
+    YUV422P12 = 10,
+    YUV444P12 = 11
 };
 
 struct VideoFormat {
@@ -100,6 +103,9 @@ struct VideoFormat {
             case PixelFormat::YUV420P10:
             case PixelFormat::YUV422P10:
             case PixelFormat::YUV444P10: return 10;
+            case PixelFormat::YUV420P12:
+            case PixelFormat::YUV422P12:
+            case PixelFormat::YUV444P12: return 12;
             default:                     return 16;
         }
     }
@@ -113,6 +119,8 @@ struct VideoFormat {
             case PixelFormat::YUV422P:
             case PixelFormat::YUV420P10:
             case PixelFormat::YUV422P10:
+            case PixelFormat::YUV420P12:
+            case PixelFormat::YUV422P12:
             case PixelFormat::YUV420P16:
             case PixelFormat::YUV422P16: return 1;
             default:                     return 0;
@@ -123,6 +131,7 @@ struct VideoFormat {
         switch (fmt) {
             case PixelFormat::YUV420P:
             case PixelFormat::YUV420P10:
+            case PixelFormat::YUV420P12:
             case PixelFormat::YUV420P16: return 1;
             default:                     return 0;
         }
@@ -333,5 +342,7 @@ MeFusionPreset parse_me_fusion(const std::string& name);
 std::string me_fusion_name(MeFusionPreset m);
 FusionMode parse_fusion_mode(const std::string& name);
 std::string fusion_mode_name(FusionMode m);
+// Short planar YUV name, e.g. "YUV420P", "YUV422P10", "YUV444P12"
+const char* pixel_format_name(PixelFormat f);
 
 } // namespace qtgmc

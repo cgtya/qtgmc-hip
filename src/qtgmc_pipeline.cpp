@@ -94,8 +94,11 @@ std::vector<MeBranchSpec> get_fusion_branches(MeFusionPreset preset) {
 
 } // namespace
 
-QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, bool enable_profiling)
-    : fmt_(fmt), proc_fmt_(fmt), params_(params), profiling_(enable_profiling) {
+QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, bool enable_profiling,
+                             int device_id, LogCallback log_cb)
+    : fmt_(fmt), proc_fmt_(fmt), params_(params), profiling_(enable_profiling),
+      device_id_(device_id), log_cb_(std::move(log_cb)) {
+    DeviceGuard device_guard(device_id_);
     try {
     // Discover the weights before resolve(): a preset-default MatchEdi2=NNEDI3 only falls back to
     // EDI when no nnedi3_weights.bin can be found at all
@@ -115,8 +118,8 @@ QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, 
     // command without usable weights: fall back to EDI with a warning. The main EDI and an
     // explicit NNEDI3 MatchEdi / MatchEdi2 still require the weights.
     auto fall_back_match_edi2 = [&](const std::string& why) {
-        std::cerr << "[Warning] " << why << ": SourceMatch MatchEdi2 falls back from NNEDI3 to EDI "
-                     "(pass --nnedi3-weights <path> or --match-edi2 <mode>)\n";
+        log(LOG_WARNING, why + ": SourceMatch MatchEdi2 falls back from NNEDI3 to EDI "
+                               "(pass --nnedi3-weights <path> or --match-edi2 <mode>)");
         params_.match_edi2                 = EdiMode::EDI;
         params_.match_edi2_nnedi3_fallback = true;
     };
@@ -239,6 +242,7 @@ QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, 
     const int pipeline_depth = b_lookahead + (need_mc_clean ? 2 : 1) * params_.max_tr + params_.tr2 +
                                sm_depth;
     const int back_ref       = std::max({params_.tr2, params_.max_tr, b_lookahead});
+    pipeline_depth_ = pipeline_depth;
     ring_size_     = pipeline_depth + back_ref + 4;
     src_ring_size_ = (ring_size_ + 1) / 2 + 2;
 
@@ -320,7 +324,26 @@ int QtgmcPipeline::stage_b_lookahead() const {
     });
 }
 
+void QtgmcPipeline::log(int level, const std::string& msg) const {
+    if (log_cb_) {
+        try {
+            log_cb_(level, msg);
+        } catch (...) {
+            // a throwing log sink must never break the pipeline
+        }
+        return;
+    }
+    if (level >= LOG_ERROR) {
+        std::cerr << "[Error] " << msg << "\n";
+    } else if (level == LOG_WARNING) {
+        std::cerr << "[Warning] " << msg << "\n";
+    } else {
+        std::cerr << "[Info] " << msg << "\n";
+    }
+}
+
 void QtgmcPipeline::destroy() noexcept {
+    DeviceGuard device_guard(device_id_, /*nothrow=*/true);
     if (compute_stream_)  (void)hipStreamSynchronize(compute_stream_);
     if (transfer_stream_) (void)hipStreamSynchronize(transfer_stream_);
 
@@ -399,6 +422,30 @@ QtgmcPipeline::~QtgmcPipeline() {
 
 void QtgmcPipeline::push_interlaced_frame(const PinnedHostFrame& host_in,
                                           const OutputCallback& on_output) {
+    push_interlaced_frame(host_in.as_view(), on_output);
+}
+
+void QtgmcPipeline::push_interlaced_frame(const HostFrameView& view,
+                                          const OutputCallback& on_output) {
+    if (flushed_) {
+        throw std::logic_error("QtgmcPipeline::push_interlaced_frame: pipeline was flushed; "
+                               "call reset() before pushing new frames");
+    }
+    DeviceGuard device_guard(device_id_);
+    const int bps = fmt_.bytes_per_sample();
+    for (int p = 0; p < 3; ++p) {
+        if (!view.ptr[p] || view.width[p] != fmt_.plane_width(p) ||
+            view.height[p] != fmt_.plane_height(p) ||
+            view.stride[p] < static_cast<ptrdiff_t>(view.width[p]) * bps) {
+            throw std::invalid_argument("QtgmcPipeline::push_interlaced_frame: plane " + std::to_string(p) +
+                                        " does not match the pipeline format (" +
+                                        std::to_string(view.width[p]) + "x" + std::to_string(view.height[p]) +
+                                        ", stride " + std::to_string(view.stride[p]) + ", expected " +
+                                        std::to_string(fmt_.plane_width(p)) + "x" +
+                                        std::to_string(fmt_.plane_height(p)) + ")");
+        }
+    }
+
     int buf = io_buf_idx_ & 1;
     io_buf_idx_ ^= 1;
 
@@ -406,10 +453,10 @@ void QtgmcPipeline::push_interlaced_frame(const PinnedHostFrame& host_in,
         GpuTimer t(compute_stream_, profiling_, stats_.ms_h2d_unpack);
         HIP_CHECK(hipStreamWaitEvent(transfer_stream_, ev_unpack_done_[buf], 0));
         for (int p = 0; p < 3; ++p) {
-            size_t row_bytes = static_cast<size_t>(host_in.width[p]) * fmt_.bytes_per_sample();
+            size_t row_bytes = static_cast<size_t>(view.width[p]) * bps;
             HIP_CHECK(hipMemcpy2DAsync(d_raw_in_[buf].ptr[p], d_raw_in_[buf].stride[p],
-                                       host_in.ptr[p], host_in.stride[p],
-                                       row_bytes, host_in.height[p],
+                                       view.ptr[p], static_cast<size_t>(view.stride[p]),
+                                       row_bytes, view.height[p],
                                        hipMemcpyHostToDevice, transfer_stream_));
         }
         HIP_CHECK(hipEventRecord(ev_h2d_done_[buf], transfer_stream_));
@@ -443,7 +490,12 @@ void QtgmcPipeline::drain_d2h_slot(int buf, const OutputCallback* on_output) {
 }
 
 void QtgmcPipeline::flush(const OutputCallback& on_output) {
-    if (next_field_in_ == 0) return;
+    if (flushed_) return;
+    if (next_field_in_ == 0) {
+        flushed_ = true;
+        return;
+    }
+    DeviceGuard device_guard(device_id_);
     advance_pipeline(next_field_in_ - 1, true, &on_output);
     // Drain any in-flight async D2H output frames in chronological field order
     if (d2h_pending_[0] && d2h_pending_[1]) {
@@ -458,6 +510,43 @@ void QtgmcPipeline::flush(const OutputCallback& on_output) {
     }
     HIP_CHECK(hipStreamSynchronize(compute_stream_));
     HIP_CHECK(hipStreamSynchronize(transfer_stream_));
+    flushed_ = true;
+}
+
+// Lightweight restart without reallocation. Correct because no stage ever reads a ring / sub-ring
+// slot before writing it for the current field (a freshly constructed pipeline starts from
+// uninitialized VRAM and is still deterministic), so stale contents are equivalent to
+// uninitialized ones; per-launch device counters (TR0 SADs, SCD bad blocks, NNEDI3 worklist)
+// are cleared by every launch.
+void QtgmcPipeline::reset() {
+    DeviceGuard device_guard(device_id_);
+    HIP_CHECK(hipStreamSynchronize(compute_stream_));
+    HIP_CHECK(hipStreamSynchronize(transfer_stream_));
+
+    // Undelivered outputs are dropped; ev_unpack_done_ / ev_h2d_done_ are complete after the syncs
+    d2h_pending_[0]   = d2h_pending_[1]   = false;
+    d2h_field_idx_[0] = d2h_field_idx_[1] = -1;
+    io_buf_idx_ = 0;
+    out_seq_    = 0;
+
+    next_field_in_ = next_stage_b_ = next_stage_c1_ = next_stage_c_ = 0;
+    next_sm1_ = next_sm2_ = next_sm3_ = next_stage_d_ = 0;
+
+    for (auto& s : ring_) {
+        s.field_idx      = -1;
+        s.parity         = 0;
+        s.stage_a_done   = false;
+        s.stage_b_done   = false;
+        s.stage_c1_done  = false;
+        s.edi_clean_done = false;
+        s.stage_c_done   = false;
+    }
+    // Stale tags could otherwise satisfy a read of the same field index after the restart
+    for (SmRing* r : {&sm_m1_, &sm_m2_, &sm_m3_}) {
+        std::fill(r->tags.begin(), r->tags.end(), int64_t{-1});
+    }
+
+    flushed_ = false;
 }
 
 void QtgmcPipeline::advance_pipeline(int64_t max_valid_field, bool flushing,
@@ -1656,7 +1745,8 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
     }
 
     // 6. Pack float32 -> raw format & overlapped async D2H on dedicated transfer_stream_
-    int out_buf  = static_cast<int>(stats_.frames_output & 1);
+    // out_seq_ (not the cumulative stats_) so the double-buffer parity restarts at 0 after reset()
+    int out_buf  = static_cast<int>(out_seq_ & 1);
     int prev_buf = out_buf ^ 1;
     // Ensure out_buf is free before compute_stream_ overwrites d_raw_out_[out_buf]
     if (d2h_pending_[out_buf]) {
@@ -1682,6 +1772,7 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
     }
 
     stats_.frames_output++;
+    out_seq_++;
     // Deliver previous frame while current frame's D2H & next frame's GPU compute overlap!
     if (d2h_pending_[prev_buf]) {
         drain_d2h_slot(prev_buf, on_output);
@@ -1692,6 +1783,7 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
 // Built-in Synthetic GPU Benchmark (Moving Diagonal Grating + Interlacing)
 // ============================================================================
 PipelineStats QtgmcPipeline::run_benchmark(int num_interlaced_frames) {
+    DeviceGuard device_guard(device_id_);
     // Read-only ring-capacity report (benchmark only; lets tests assert SM0 allocates no sub-ring)
     std::cerr << "[Ring] ring=" << ring_size_ << " src=" << src_ring_size_ << " sm=" << sm_m1_.size
               << "/" << sm_m2_.size << "/" << sm_m3_.size << "\n";

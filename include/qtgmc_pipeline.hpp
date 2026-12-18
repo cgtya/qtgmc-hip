@@ -29,9 +29,59 @@ struct PipelineStats {
     double  ms_total_wall    = 0.0;
 };
 
+// RAII guard for the calling thread's current GPU device (thread-local runtime state).
+// device_id >= 0: makes it current (hipSetDevice) and restores the previous device on scope exit.
+// device_id <  0: no-op. With nothrow = true, failures are ignored (destructor / noexcept paths)
+// and the runtime's last-error state is cleared (hipGetLastError / cudaGetLastError), so an ignored
+// failure is not reported later by an unrelated QTGMC_CHECK_KERNEL().
+class DeviceGuard {
+public:
+    explicit DeviceGuard(int device_id, bool nothrow = false) {
+        if (device_id < 0) return;
+        int prev = -1;
+        hipError_t err = hipGetDevice(&prev);
+        if (err == hipSuccess && prev == device_id) return;   // already current: nothing to restore
+        if (err != hipSuccess) {
+            if (!nothrow) HIP_CHECK(err);
+            (void)hipGetLastError();
+            prev = -1;
+        }
+        err = hipSetDevice(device_id);
+        if (err != hipSuccess) {
+            if (!nothrow) HIP_CHECK(err);
+            (void)hipGetLastError();
+            return;
+        }
+        prev_device_ = prev;
+        restore_     = (prev >= 0);
+    }
+    ~DeviceGuard() {
+        if (restore_ && hipSetDevice(prev_device_) != hipSuccess) (void)hipGetLastError();
+    }
+    DeviceGuard(const DeviceGuard&) = delete;
+    DeviceGuard& operator=(const DeviceGuard&) = delete;
+
+private:
+    int  prev_device_ = -1;
+    bool restore_     = false;
+};
+
 class QtgmcPipeline {
 public:
-    QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, bool enable_profiling = false);
+    // Log levels passed to LogCallback
+    static constexpr int LOG_DEBUG   = 0;
+    static constexpr int LOG_INFO    = 1;
+    static constexpr int LOG_WARNING = 2;
+    static constexpr int LOG_ERROR   = 3;
+    // Receives runtime diagnostics (message without "[Warning] " prefix / trailing newline).
+    // Without a callback, warnings/errors go to std::cerr as "[Warning] ..." / "[Error] ...".
+    using LogCallback = std::function<void(int level, const std::string& message)>;
+
+    // device_id >= 0: every public entry point (incl. the destructor) runs with that GPU current
+    // and restores the caller's device afterwards (DeviceGuard); -1 = use the current device.
+    // log_cb (optional) already receives diagnostics emitted during construction.
+    QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, bool enable_profiling = false,
+                  int device_id = -1, LogCallback log_cb = {});
     ~QtgmcPipeline();
 
     QtgmcPipeline(const QtgmcPipeline&) = delete;
@@ -40,11 +90,31 @@ public:
     using OutputCallback = std::function<void(const PinnedHostFrame& out_frame, int64_t field_idx)>;
 
     // Push one interlaced host frame (contains 2 fields: TFF or BFF).
-    // Calls on_output whenever a deinterlaced frame finishes Stage D.
+    // Calls on_output whenever a deinterlaced frame finishes Stage D (the frame passed to the
+    // callback is transient: copy it before returning). field_idx is relative to the last reset().
+    // The host memory of `view` may be reused as soon as this call returns.
+    // Throws std::logic_error after flush() until reset() is called.
+    void push_interlaced_frame(const HostFrameView& view, const OutputCallback& on_output);
     void push_interlaced_frame(const PinnedHostFrame& host_in, const OutputCallback& on_output);
 
-    // Flush remaining frames at end-of-stream (edge-clamping last field).
+    // Flush remaining frames at end-of-stream (edge-clamping last field). Afterwards flushed()
+    // is true and further pushes require reset().
     void flush(const OutputCallback& on_output);
+
+    // Lightweight restart (no VRAM reallocation): waits for the GPU, drops undelivered outputs and
+    // rewinds every stage cursor so the next pushed frame becomes field 0 / 1 again. The output of
+    // a restarted stream equals a fresh pipeline fed with the same frames.
+    void reset();
+
+    // Fields a pushed field needs ahead of it before its Stage D can run (pipeline depth Fd)
+    int  lookahead_fields() const { return pipeline_depth_; }
+    // Conservative backward dependency radius R = Fd + 1 (fields): after reset() on input frame b,
+    // output field fa is identical to a sequential run when b == 0 or fa >= 2 * b + R
+    int  history_fields() const { return pipeline_depth_ + 1; }
+    bool flushed() const { return flushed_; }
+    int  device_id() const { return device_id_; }
+
+    void set_log_callback(LogCallback cb) { log_cb_ = std::move(cb); }
 
     // Run GPU-only benchmark on N synthetic interlaced frames (zero disk I/O).
     PipelineStats run_benchmark(int num_interlaced_frames);
@@ -170,6 +240,7 @@ private:
 
     void destroy() noexcept;
     void drain_d2h_slot(int buf, const OutputCallback* on_output);
+    void log(int level, const std::string& msg) const;
 
     int64_t clamp_field_idx(int64_t idx, int64_t total_fields) const {
         if (idx < 0) return 0;
@@ -278,7 +349,12 @@ private:
     bool        use_refine_   = false; // True when RefineMotion active on single-pass ME
     QTGMCParams params_;
     bool        profiling_ = false;
+    int         device_id_ = -1;
+    LogCallback log_cb_;
     PipelineStats stats_;
+    int         pipeline_depth_ = 0;   // Fd (see lookahead_fields())
+    bool        flushed_        = false;
+    int64_t     out_seq_        = 0;   // Stage D outputs since the last reset() (D2H buffer parity)
 
     hipStream_t compute_stream_ = nullptr;
     hipStream_t transfer_stream_ = nullptr;

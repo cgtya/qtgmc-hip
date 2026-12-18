@@ -36,13 +36,16 @@ PixelFormat av_to_pixel_format(AVPixelFormat avfmt) {
         case AV_PIX_FMT_YUV420P10LE: return PixelFormat::YUV420P10;
         case AV_PIX_FMT_YUV422P10LE: return PixelFormat::YUV422P10;
         case AV_PIX_FMT_YUV444P10LE: return PixelFormat::YUV444P10;
+        case AV_PIX_FMT_YUV420P12LE: return PixelFormat::YUV420P12;
+        case AV_PIX_FMT_YUV422P12LE: return PixelFormat::YUV422P12;
+        case AV_PIX_FMT_YUV444P12LE: return PixelFormat::YUV444P12;
         case AV_PIX_FMT_YUV420P16LE: return PixelFormat::YUV420P16;
         case AV_PIX_FMT_YUV422P16LE: return PixelFormat::YUV422P16;
         case AV_PIX_FMT_YUV444P16LE: return PixelFormat::YUV444P16;
         default:
             throw std::runtime_error(std::string("Unsupported input pixel format: ") +
                                      (av_get_pix_fmt_name(avfmt) ? av_get_pix_fmt_name(avfmt) : "unknown") +
-                                     " (supported: yuv420p/422p/444p 8/10/16-bit)");
+                                     " (supported: yuv420p/422p/444p 8/10/12/16-bit)");
     }
 }
 
@@ -54,6 +57,9 @@ AVPixelFormat pixel_format_to_av(PixelFormat fmt) {
         case PixelFormat::YUV420P10: return AV_PIX_FMT_YUV420P10LE;
         case PixelFormat::YUV422P10: return AV_PIX_FMT_YUV422P10LE;
         case PixelFormat::YUV444P10: return AV_PIX_FMT_YUV444P10LE;
+        case PixelFormat::YUV420P12: return AV_PIX_FMT_YUV420P12LE;
+        case PixelFormat::YUV422P12: return AV_PIX_FMT_YUV422P12LE;
+        case PixelFormat::YUV444P12: return AV_PIX_FMT_YUV444P12LE;
         case PixelFormat::YUV420P16: return AV_PIX_FMT_YUV420P16LE;
         case PixelFormat::YUV422P16: return AV_PIX_FMT_YUV422P16LE;
         case PixelFormat::YUV444P16: return AV_PIX_FMT_YUV444P16LE;
@@ -69,6 +75,9 @@ const char* y4m_colorspace_tag(PixelFormat fmt) {
         case PixelFormat::YUV420P10: return "420p10";
         case PixelFormat::YUV422P10: return "422p10";
         case PixelFormat::YUV444P10: return "444p10";
+        case PixelFormat::YUV420P12: return "420p12";
+        case PixelFormat::YUV422P12: return "422p12";
+        case PixelFormat::YUV444P12: return "444p12";
         case PixelFormat::YUV420P16: return "420p16";
         case PixelFormat::YUV422P16: return "422p16";
         case PixelFormat::YUV444P16: return "444p16";
@@ -141,6 +150,9 @@ public:
                     if (val == "420p10")                            fmt_.fmt = PixelFormat::YUV420P10;
                     else if (val == "422p10")                       fmt_.fmt = PixelFormat::YUV422P10;
                     else if (val == "444p10")                       fmt_.fmt = PixelFormat::YUV444P10;
+                    else if (val == "420p12")                       fmt_.fmt = PixelFormat::YUV420P12;
+                    else if (val == "422p12")                       fmt_.fmt = PixelFormat::YUV422P12;
+                    else if (val == "444p12")                       fmt_.fmt = PixelFormat::YUV444P12;
                     else if (val == "420p16")                       fmt_.fmt = PixelFormat::YUV420P16;
                     else if (val == "422p16")                       fmt_.fmt = PixelFormat::YUV422P16;
                     else if (val == "444p16")                       fmt_.fmt = PixelFormat::YUV444P16;
@@ -150,7 +162,7 @@ public:
                              val == "420mpeg2" || val == "420paldv") fmt_.fmt = PixelFormat::YUV420P;
                     else {
                         throw std::runtime_error("Unsupported Y4M colorspace: C" + val +
-                                                 " (supported: 420/422/444 8/10/16-bit)");
+                                                 " (supported: 420/422/444 8/10/12/16-bit)");
                     }
                 }
             }

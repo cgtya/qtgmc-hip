@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qtgmc_gpu_api.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -195,6 +196,15 @@ struct GpuRawFrame {
     }
 };
 
+// Non-owning read-only view of a planar host frame (3 planes). Strides are in bytes and may be
+// any value >= width * bytes_per_sample (e.g. a VapourSynth frame plane or a PinnedHostFrame).
+struct HostFrameView {
+    const uint8_t* ptr[3]    = {nullptr, nullptr, nullptr};
+    ptrdiff_t      stride[3] = {0, 0, 0}; // in bytes
+    int            width[3]  = {0, 0, 0}; // in samples
+    int            height[3] = {0, 0, 0};
+};
+
 // Pinned host frame for zero-stall async PCIe DMA
 struct PinnedHostFrame {
     uint8_t* ptr[3] = {nullptr, nullptr, nullptr};
@@ -220,6 +230,17 @@ struct PinnedHostFrame {
             if (ptr[p]) { (void)hipHostFree(ptr[p]); ptr[p] = nullptr; }
             stride[p] = width[p] = height[p] = 0;
         }
+    }
+
+    HostFrameView as_view() const {
+        HostFrameView v;
+        for (int p = 0; p < 3; ++p) {
+            v.ptr[p]    = ptr[p];
+            v.stride[p] = static_cast<ptrdiff_t>(stride[p]);
+            v.width[p]  = width[p];
+            v.height[p] = height[p];
+        }
+        return v;
     }
 };
 
