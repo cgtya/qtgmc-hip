@@ -22,6 +22,7 @@ extern "C" {
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/time.h>
 }
 #endif
 
@@ -510,35 +511,35 @@ private:
 
     bool decode_next_frame() {
         while (true) {
-            int ret = avcodec_receive_frame(dec_ctx_, frame_);
+            const int ret = avcodec_receive_frame(dec_ctx_, frame_);
             if (ret == 0) {
                 ++decoded_;
+                errors_in_a_row_ = 0;
                 return true;
             }
-            if (ret == AVERROR_EOF) {
-                if (decoded_ == 0 && corrupt_ > 0) {
-                    throw std::runtime_error("FFmpeg could not decode any video frame (corrupt input)");
+            if (ret == AVERROR_EOF) return end_of_stream();
+            if (ret != AVERROR(EAGAIN)) {
+                // Frame-threaded decoders report a damaged packet here, also while draining: keep going, the
+                // good frames queued behind it are still to come
+                note_corrupt(ret);
+                if (++errors_in_a_row_ >= kMaxErrorsInARow) {
+                    throw std::runtime_error("FFmpeg decoder does not recover from corrupt data: " + av_error(ret));
                 }
-                return false;
-            }
-            if (ret == AVERROR_INVALIDDATA) {   // frame-threaded decoders report a damaged packet here
-                note_corrupt();
                 continue;
             }
-            if (ret != AVERROR(EAGAIN)) {
-                throw std::runtime_error("FFmpeg decode error: " + av_error(ret));
-            }
-
-            if (eof_sent_) return false;
+            errors_in_a_row_ = 0;
+            if (eof_sent_) return end_of_stream();
 
             while (true) {
                 // A packet the decoder refused with EAGAIN is kept and sent again after the next receive
-                int r = pkt_held_ ? 0 : av_read_frame(fmt_ctx_, pkt_);
+                const int r = pkt_held_ ? 0 : av_read_frame(fmt_ctx_, pkt_);
+                if (r == AVERROR(EAGAIN)) {   // live input without data yet
+                    av_usleep(10000);
+                    continue;
+                }
                 if (r < 0) {
-                    if (r != AVERROR_EOF) {
-                        std::cerr << "[Warning] FFmpeg: input ended early: " << av_error(r) << "\n";
-                    }
-                    int sr = avcodec_send_packet(dec_ctx_, nullptr);
+                    if (r != AVERROR_EOF) read_error_ = r;   // reported once the decoder is drained
+                    const int sr = avcodec_send_packet(dec_ctx_, nullptr);
                     if (sr < 0 && sr != AVERROR_EOF) {
                         throw std::runtime_error("FFmpeg failed to flush decoder: " + av_error(sr));
                     }
@@ -546,15 +547,11 @@ private:
                     break;
                 }
                 if (pkt_->stream_index == stream_idx_) {
-                    int sr = avcodec_send_packet(dec_ctx_, pkt_);
+                    const int sr = avcodec_send_packet(dec_ctx_, pkt_);
                     pkt_held_ = (sr == AVERROR(EAGAIN));
                     if (pkt_held_) break;
                     av_packet_unref(pkt_);
-                    if (sr == AVERROR_INVALIDDATA) {
-                        note_corrupt();   // skip the damaged packet like ffmpeg does
-                    } else if (sr < 0) {
-                        throw std::runtime_error("FFmpeg failed to send packet to decoder: " + av_error(sr));
-                    }
+                    if (sr < 0) note_corrupt(sr);
                     break;
                 }
                 av_packet_unref(pkt_);
@@ -562,9 +559,26 @@ private:
         }
     }
 
-    void note_corrupt() {
+    // Everything decodable has been delivered: report what was skipped, fail if the input could not be read to its end
+    bool end_of_stream() {
+        if (corrupt_ > 0) {
+            if (decoded_ == 0) {
+                throw std::runtime_error("FFmpeg could not decode any video frame: " + av_error(corrupt_error_));
+            }
+            std::cerr << "[Warning] FFmpeg: skipped " << corrupt_ << " corrupt video packet(s) in total\n";
+        }
+        if (read_error_ != 0) throw std::runtime_error("FFmpeg read error: " + av_error(read_error_));
+        return false;
+    }
+
+    // Skips a packet the decoder rejected, like ffmpeg does. AVERROR_INVALIDDATA is only the most common
+    // code (ProRes also returns EINVAL, EPERM and AVERROR_PATCHWELCOME), so only running out of memory is fatal.
+    void note_corrupt(int err) {
+        if (err == AVERROR(ENOMEM)) throw std::runtime_error("FFmpeg decode error: " + av_error(err));
+        corrupt_error_ = err;
         if (corrupt_++ == 0) {
-            std::cerr << "[Warning] FFmpeg: skipping corrupt video data; the output may miss frames\n";
+            std::cerr << "[Warning] FFmpeg: skipping corrupt video data (" << av_error(err)
+                      << "); the output may be shorter than the input\n";
         }
     }
 
@@ -584,6 +598,9 @@ private:
         }
     }
 
+    // More than any decoder has frames in flight, so a run this long is a stuck decoder
+    static constexpr int kMaxErrorsInARow = 1024;
+
     AVFormatContext* fmt_ctx_ = nullptr;
     AVCodecContext*  dec_ctx_ = nullptr;
     AVPacket*        pkt_     = nullptr;
@@ -592,7 +609,10 @@ private:
     bool             eof_sent_   = false;
     bool             pkt_held_   = false;   // pkt_ still has to be sent to the decoder
     int64_t          decoded_    = 0;
-    int64_t          corrupt_    = 0;
+    int64_t          corrupt_    = 0;       // packets the decoder rejected
+    int              corrupt_error_   = 0;  // error code of the last one
+    int              errors_in_a_row_ = 0;  // receive errors since the decoder last made progress
+    int              read_error_      = 0;  // av_read_frame error that ended the input
     bool             has_pending_frame_ = false;
     int64_t          total_frames_ = -1;
     VideoFormat      fmt_;

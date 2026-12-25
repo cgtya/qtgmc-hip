@@ -315,6 +315,33 @@ if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then
         got="$(count_frames "$BAD_OUT")"
         (( got > 48 && got < 96 )) || fail "Damaged FFmpeg input: expected 49..95 of 96 frames, got $got"
         pass "Damaged FFmpeg input: corrupt packets skipped with a [Warning] ($got of 96 frames)"
+
+        # M1: damaged packets mid-file (frame 20) and near EOF (frame 56 of 0..59, reported while the
+        # frame-threaded decoder drains). Every frame ffmpeg recovers must arrive, including the ones
+        # queued behind the last damaged packet. ProRes rejects packets with codes other than
+        # AVERROR_INVALIDDATA, Ut Video with AVERROR_INVALIDDATA.
+        for spec in "prores_ks|yuv422p10le|15|mov" "utvideo|yuv420p|20|mkv"; do
+            IFS='|' read -r codec pix amount ext <<<"$spec"
+            CORRUPT="$TMPDIR/corrupt_$codec.$ext"
+            ffmpeg -v error -y -f lavfi -i "testsrc2=s=160x96:r=25,format=$pix" -frames:v 60 -c:v "$codec" \
+                -bsf:v "noise=amount=if(eq(n\,20)+eq(n\,56)\,$amount\,0)" "$CORRUPT"
+            want="$({ ffmpeg -v error -i "$CORRUPT" -map 0:v -fps_mode passthrough -f framecrc - 2>/dev/null || true; } | grep -c '^0,')"
+            (( want > 56 && want < 60 )) || fail "M1 $codec: unsuitable test clip, ffmpeg decodes $want of 60 frames"
+            err="$("$BIN" -i "$CORRUPT" -o "$BAD_OUT" --preset Draft --fps-divisor 2 2>&1 >/dev/null)" || fail "M1 $codec: rc != 0: $err"
+            got="$(count_frames "$BAD_OUT")"
+            [[ "$got" == "$want" ]] || fail "M1 $codec: got $got frames, ffmpeg recovers $want"
+            grep -q "skipped $(( 60 - want )) corrupt video packet" <<<"$err" || fail "M1 $codec: no skipped total in: $err"
+            pass "M1 $codec: damage mid-file and near EOF skipped, all $got frames ffmpeg recovers are kept"
+        done
+
+        # M2: FFmpeg opens "file:x" as x, so the prefix must not bypass the same-file check
+        cp "$CORRUPT" "$TMPDIR/uri.mkv"
+        for io in "file:$TMPDIR/uri.mkv|$TMPDIR/uri.mkv" "$TMPDIR/uri.mkv|file:$TMPDIR/uri.mkv"; do
+            if err="$("$BIN" -i "${io%%|*}" -o "${io#*|}" --preset Draft 2>&1 >/dev/null)"; then fail "M2: accepted $io"; fi
+            grep -q "^\[Error\].*same file" <<<"$err" || fail "M2: expected a same-file error for $io: $err"
+            cmp -s "$CORRUPT" "$TMPDIR/uri.mkv" || fail "M2: source modified by $io"
+        done
+        pass "M2: file: prefix on either path does not bypass the same-file check"
     else
         skip "Encoder selection and damaged FFmpeg input (CLI built without FFmpeg)"
     fi
