@@ -126,6 +126,11 @@ static float parse_float(const std::string& opt, const std::string& v) {
     return out;
 }
 
+// Path of a local file as FFmpeg opens it: its file protocol drops a leading "file:" and uses the rest verbatim
+static std::filesystem::path local_path(const std::string& arg) {
+    return utf8_to_path(arg.rfind("file:", 0) == 0 ? arg.substr(5) : arg);
+}
+
 static void print_gpu_info(int device_id) {
     hipDeviceProp_t prop{};
     HIP_CHECK(hipGetDeviceProperties(&prop, device_id));
@@ -412,9 +417,10 @@ static int qtgmc_main(int argc, char** argv) {
             return 1;
         }
         if (input_path != "-" && output_path != "-") {
+            const auto in_file  = local_path(input_path);
+            const auto out_file = local_path(output_path);
             std::error_code ec;   // set when a path does not exist yet: not the same file
-            if (input_path == output_path ||
-                std::filesystem::equivalent(utf8_to_path(input_path), utf8_to_path(output_path), ec)) {
+            if (in_file == out_file || std::filesystem::equivalent(in_file, out_file, ec)) {
                 throw std::invalid_argument("Input and output are the same file, which would destroy the source: " +
                                             output_path);
             }

@@ -235,7 +235,7 @@ qtgmc-hip/
 │       ├── denoise.hip          # 3D-FFT Wiener, 3D-DFT, 3D NLMeans, grain/noise stabilization
 │       └── me_fusion.hip        # Multi-branch pixel fusion (mostdiff, median, adaptive)
 └── tests/
-    ├── run_tests.sh         # 44-check CLI regression test suite
+    ├── run_tests.sh         # 47-check CLI regression test suite
     └── vs/
         ├── test_vs_plugin.py    # 136-check VapourSynth plugin suite (cross-platform entry point)
         ├── run_vs_tests.sh      # Linux runner
@@ -257,14 +257,14 @@ Representative GPU throughput measured with `--benchmark --preset Slower` on an 
 
 ## Testing
 
-Run the automated regression suite (44 checks total) against either build:
+Run the automated regression suite (47 checks total) against either build:
 
 ```bash
 tests/run_tests.sh                         # Default ROCm build (./build/qtgmc-hip)
 tests/run_tests.sh ./build-cuda/qtgmc-hip  # CUDA build
 ```
 
-- **Standalone and FFmpeg checks (25):** CLI validation, rejection of out-of-range, NaN and malformed values, same-file input/output protection, Y4M `XCOLORRANGE` and 4:2:0 chroma siting round-trip, frame sizes from 1x2 up, odd dimensions with `--border`, `RefineMotion` + QPEL, `ME Fusion`, GPU denoisers (`DenoiseMC`, `EZKeepGrain` + `StabilizeNoise`, 3D `NLMeans`), `[Config]` and `[Ring]` regressions, `SourceMatch` rejections and missing-weights fallback, synthetic `TR0` scene-cut detection, damaged Y4M and FFmpeg inputs, and default encoder selection by pixel format.
+- **Standalone and FFmpeg checks (28):** CLI validation, rejection of out-of-range, NaN and malformed values, same-file input/output protection, Y4M `XCOLORRANGE` and 4:2:0 chroma siting round-trip, frame sizes from 1x2 up, odd dimensions with `--border`, `RefineMotion` + QPEL, `ME Fusion`, GPU denoisers (`DenoiseMC`, `EZKeepGrain` + `StabilizeNoise`, 3D `NLMeans`), `[Config]` and `[Ring]` regressions, `SourceMatch` rejections and missing-weights fallback, synthetic `TR0` scene-cut detection, damaged Y4M and FFmpeg inputs (including ProRes and Ut Video packets damaged near the end of the file), and default encoder selection by pixel format.
 - **Real-clip checks (19, run automatically when `../testvid_outputs` is present):** PSNR thresholds (including `SourceMatch` 1/2/3 pairwise-distinct outputs above `SM0`), `Lossless=1` bit-exact source scanlines, `NoiseProcess=1` + `Lossless`/`SourceMatch`, `RepYadif` vs `Yadif` luma-only repair, 1- and 3-frame short-clip matrices, metadata preservation, and 10-bit Y4M pipe round-trips.
 
 Run the VapourSynth plugin suite (136 checks; needs `python3` with `numpy` and the `vapoursynth` module, plus `vspipe`):
