@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "qtgmc_config.hpp"
 
@@ -201,6 +202,47 @@ struct HostFrameView {
     int            height[3] = {0, 0, 0};
 };
 
+// Non-owning writable planar host frame (3 planes), the destination of every frame reader: pinned staging
+// memory (PinnedHostFrame) or plain memory (HostFrame). Strides are in bytes.
+struct HostFrameSpan {
+    uint8_t*  ptr[3]    = {nullptr, nullptr, nullptr};
+    ptrdiff_t stride[3] = {0, 0, 0}; // in bytes
+    int       width[3]  = {0, 0, 0}; // in samples
+    int       height[3] = {0, 0, 0};
+};
+
+// Host frame in plain, tightly packed memory: needs no GPU, driver or device context
+struct HostFrame {
+    std::vector<uint8_t> data;
+    HostFrameSpan        span;
+
+    HostFrame() = default;
+    HostFrame(HostFrame&&) = default;                 // the vector keeps its buffer, so span stays valid
+    HostFrame& operator=(HostFrame&&) = default;
+    HostFrame(const HostFrame&) = delete;             // a copy would point into the source's buffer
+    HostFrame& operator=(const HostFrame&) = delete;
+
+    static size_t bytes(const VideoFormat& fmt) {
+        size_t n = 0;
+        for (int p = 0; p < 3; ++p) {
+            n += static_cast<size_t>(fmt.plane_width(p)) * static_cast<size_t>(fmt.plane_height(p));
+        }
+        return n * static_cast<size_t>(fmt.bytes_per_sample());
+    }
+
+    void alloc(const VideoFormat& fmt) {
+        data.resize(bytes(fmt));
+        size_t off = 0;
+        for (int p = 0; p < 3; ++p) {
+            span.width[p]  = fmt.plane_width(p);
+            span.height[p] = fmt.plane_height(p);
+            span.stride[p] = static_cast<ptrdiff_t>(span.width[p]) * fmt.bytes_per_sample();
+            span.ptr[p]    = data.data() + off;
+            off += static_cast<size_t>(span.stride[p]) * static_cast<size_t>(span.height[p]);
+        }
+    }
+};
+
 // Pinned host frame for zero-stall async PCIe DMA
 struct PinnedHostFrame {
     uint8_t* ptr[3] = {nullptr, nullptr, nullptr};
@@ -226,6 +268,17 @@ struct PinnedHostFrame {
             if (ptr[p]) { (void)hipHostFree(ptr[p]); ptr[p] = nullptr; }
             stride[p] = width[p] = height[p] = 0;
         }
+    }
+
+    HostFrameSpan as_span() const {
+        HostFrameSpan v;
+        for (int p = 0; p < 3; ++p) {
+            v.ptr[p]    = ptr[p];
+            v.stride[p] = static_cast<ptrdiff_t>(stride[p]);
+            v.width[p]  = width[p];
+            v.height[p] = height[p];
+        }
+        return v;
     }
 
     HostFrameView as_view() const {

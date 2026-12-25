@@ -16,6 +16,8 @@ Checks (one [PASS]/[FAIL]/[SKIP] line each; exit code 1 if anything failed):
   6  vspipe runs a script that loads the plugin and outputs a BlankClip (exit code 0)
   7  CLI: --help prints the usage (also from a non-ASCII working directory); --benchmark fails
      cleanly with "[Error]" without a GPU, or completes with --expect-gpu
+  8  AutoTune: registered, needs no GPU, returns valid QTGMC arguments, rejects bad arguments, writes a
+     UTF-8 ReportPath; the CLI --auto-dry-run runs without a GPU
 
 Needs only Python 3.10+ and the vapoursynth module (no numpy). Every child process has a timeout,
 so a hang at plugin load / core teardown / process exit fails the check instead of the CI job.
@@ -27,6 +29,7 @@ import argparse
 import contextlib
 import gc
 import glob
+import json
 import os
 import re
 import shutil
@@ -43,6 +46,10 @@ NO_GPU = "no GPU device found"
 EXPECTED_ARGS = {           # name -> type in the registered QTGMC signature (src/vs_plugin.cpp kArgs)
     "clip": "vnode", "Preset": "data", "TFF": "int", "WeightsPath": "data", "DeviceId": "int",
     "ShowSettings": "int", "SourceMatch": "int", "ProgSADMask": "float",
+}
+AUTOTUNE_ARGS = {
+    "clip": "vnode", "Budget": "data", "Grain": "data", "ReportPath": "data", "Force": "int", "TFF": "int",
+    "Preset": "data",
 }
 UTF8 = {"encoding": "utf-8", "errors": "replace"}
 TIMEOUT = 180
@@ -353,6 +360,73 @@ def check7_cli(a: argparse.Namespace, tmp: str) -> None:
               rc_text(r.returncode) + " " + short(r.stderr))
 
 
+def check8_autotune(a: argparse.Namespace, tmp: str) -> None:
+    print("\n=== 8: AutoTune (CPU only) ===", flush=True)
+    with fresh_core() as core:
+        load_plugin(core, a.plugin)
+        fn = core.qtgmc_hip.AutoTune
+
+        def names(f) -> dict[str, str]:
+            return dict(p.split(":")[:2] for p in f.signature.split(";") if p)
+        sig, qtgmc = names(fn), names(core.qtgmc_hip.QTGMC)
+        bad = {k: sig.get(k) for k, t in AUTOTUNE_ARGS.items() if sig.get(k) != t}
+        own = {"Budget", "Grain", "ReportPath", "Force"}
+        strange = {k for k in sig if k not in own and qtgmc.get(k) != sig[k]}
+        check(not bad and not strange, "8 AutoTune signature: expected parameters, the rest as in QTGMC",
+              f"{len(sig)} arguments" + (f"; missing/wrong: {bad} {strange}" if bad or strange else ""))
+        clip = core.std.SetFrameProps(core.std.BlankClip(format=vs.YUV420P8, width=640, height=480, length=30),
+                                      _FieldBased=1)
+        report = os.path.join(tmp, NON_ASCII_DIR, "report_Ω.json")
+        os.makedirs(os.path.dirname(report), exist_ok=True)
+        got = dict(fn(clip, Preset="Fast", ReportPath=report))
+        preset = got.get("Preset")
+        preset = preset.decode() if isinstance(preset, bytes) else preset
+        check(set(got) == {"Preset", "TFF"} and preset == "Fast" and got["TFF"] == 0,
+              "8 AutoTune(BlankClip flagged BFF) -> Preset and TFF, without a GPU" if not a.expect_gpu else
+              "8 AutoTune(BlankClip flagged BFF) -> Preset and TFF", str(got))
+        try:
+            with open(report, encoding="utf-8") as fp:
+                rep = json.load(fp)
+            check(rep["recommendation"]["params"] == {"Preset": "Fast", "TFF": False},
+                  "8 ReportPath=<non-ASCII path> holds the report as UTF-8 JSON")
+        except (OSError, ValueError, KeyError) as e:
+            check(False, "8 ReportPath=<non-ASCII path> holds the report as UTF-8 JSON", f"{type(e).__name__}: {e}")
+        kept = {v: dict(fn(clip, StabilizeNoise=v)).get("StabilizeNoise") for v in (0, 1)}
+        check(kept == {0: 0, 1: 1}, "8 AutoTune(StabilizeNoise=0 / 1) is kept", str(kept))
+        for label, needle, kw in (("Budget='huge'", "budget", {"Budget": "huge"}),
+                                  ("Grain='some'", "grain", {"Grain": "some"}),
+                                  ("Preset='Auto'", "AutoTune", {"Preset": "Auto"}),
+                                  ("Preset='Nope'", "unknown Preset", {"Preset": "Nope"}),
+                                  ("TR2=9", "TR2", {"TR2": 9}),
+                                  ("ReportPath=<missing directory>", "cannot open ReportPath",
+                                   {"ReportPath": os.path.join(tmp, "missing_dir", "r.json")})):
+            try:
+                check(False, f"8 AutoTune({label}) -> vs.Error", f"returned {fn(clip, **kw)}")
+            except vs.Error as e:
+                check(needle in str(e), f"8 AutoTune({label}) -> vs.Error", short(e))
+        try:
+            core.qtgmc_hip.QTGMC(clip, Preset="Auto")
+            check(False, "8 QTGMC(Preset='Auto') -> vs.Error pointing to AutoTune", "accepted")
+        except vs.Error as e:
+            check("AutoTune" in str(e), "8 QTGMC(Preset='Auto') -> vs.Error pointing to AutoTune", short(e))
+        rgb = core.std.BlankClip(format=vs.RGB24, width=64, height=48, length=2)
+        try:
+            fn(rgb)
+            check(False, "8 AutoTune(RGB24) -> vs.Error", "accepted")
+        except vs.Error as e:
+            check("only constant-format YUV" in str(e), "8 AutoTune(RGB24) -> vs.Error", short(e))
+        del clip, rgb, fn
+    y4m = os.path.join(tmp, "still.y4m")
+    with open(y4m, "wb") as fp:
+        fp.write(b"YUV4MPEG2 W64 H48 F25:1 Ib A1:1 C420mpeg2\n")
+        for _ in range(20):
+            fp.write(b"FRAME\n" + bytes([90]) * (64 * 48) + bytes([128]) * (64 * 48 // 2))
+    r = run([a.cli, "-i", y4m, "--auto-dry-run"])
+    check(r.returncode == 2 and "CLI: " in r.stderr and "--order bff" in r.stderr,
+          "8 CLI --auto-dry-run of a still picture: exit code 2 (low confidence), order from the flag",
+          f"rc={r.returncode} " + short(r.stderr))
+
+
 # ----------------------------------------------------------------------------
 # Child processes
 # ----------------------------------------------------------------------------
@@ -430,6 +504,7 @@ def main() -> int:
     try:
         loaded = check1_registration(a)
         steps = [lambda: check2_no_gpu_error(a), lambda: check3_utf8_weights(a, tmp)] if loaded else []
+        steps += [lambda: check8_autotune(a, tmp)] if loaded else []
         steps += [lambda: check4_non_ascii_plugin_dir(a, tmp), lambda: check5_lifecycle(a),
                   lambda: check6_vspipe(a, tmp), lambda: check7_cli(a, tmp)]
         for step in steps:

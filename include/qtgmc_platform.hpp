@@ -11,6 +11,7 @@
 // on Windows, the narrow fs::path constructor / path::string() use the ANSI code page (and
 // path::string() can throw for unrepresentable characters). On POSIX both are identity-like.
 
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <optional>
@@ -55,6 +56,9 @@ std::vector<std::filesystem::path> platform_weights_dirs();
 
 // std::fopen with a UTF-8 path (Windows: _wfopen on the UTF-16 conversion of path and mode).
 std::FILE* fopen_utf8(const std::string& path, const char* mode);
+
+// Absolute fseek with a 64-bit offset (fseek takes a long, 32 bits on Windows). false on failure.
+bool seek64(std::FILE* fp, int64_t offset);
 
 // Switch a stdio stream (stdin / stdout) to binary mode: no CRLF translation, no 0x1A EOF.
 // Windows: _setmode(_fileno(fp), _O_BINARY); POSIX: no-op.

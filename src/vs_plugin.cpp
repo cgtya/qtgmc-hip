@@ -2,6 +2,7 @@
 // qtgmc_hip.dll / libqtgmc_hip.so - VapourSynth plugin front-end for the qtgmc-hip GPU pipeline
 //
 //   core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=True, ...)
+//   core.qtgmc_hip.AutoTune(clip, ...)    analyses the clip on the CPU and returns arguments for QTGMC
 //
 // API 4.0 base (VS_USE_LATEST_API is intentionally NOT defined): binary compatible with
 // VapourSynth R55+. Newer properties such as _Range are read by string key.
@@ -23,6 +24,7 @@
 #include <cctype>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -35,6 +37,7 @@
 #include <utility>
 #include <vector>
 
+#include "qtgmc_autotune.hpp"
 #include "qtgmc_config.hpp"
 #include "qtgmc_gpu_types.hpp"
 #include "qtgmc_nnedi3.hpp"
@@ -62,6 +65,7 @@ constexpr const char* kPluginId   = "com.qtgmc_hip.qtgmc";
 constexpr const char* kNamespace  = "qtgmc_hip";
 constexpr const char* kPluginName = "QTGMC GPU deinterlacer (ROCm/HIP & CUDA)";
 constexpr const char* kFilterName = "QTGMC";
+constexpr const char* kAutoTuneName = "AutoTune";
 
 // Output cache byte budget (frames produced ahead of the request)
 constexpr size_t kCacheBudgetBytes = size_t{512} << 20;
@@ -655,6 +659,10 @@ CreateOptions parse_args(const VSMap* in, const VSAPI* vsapi) {
     bool bv = false;
 
     if (a.get_string("Preset", s)) {
+        if (lower_trim(s) == "auto") {
+            throw VsArgError("QTGMC: Preset='" + s + "' does not exist; to have the settings chosen for a clip use "
+                             "core.qtgmc_hip.QTGMC(clip, **core.qtgmc_hip.AutoTune(clip))");
+        }
         try {
             p.preset = parse_preset(s);
         } catch (const std::exception&) {
@@ -865,6 +873,30 @@ PixelFormat map_pixel_format(const VSVideoFormat& f) {
     }
 }
 
+PixelFormat check_clip(const VSVideoInfo& vi) {
+    if (!vsh::isConstantVideoFormat(&vi)) {
+        throw VsArgError("QTGMC: only constant-format clips (fixed format and dimensions) are supported");
+    }
+    const PixelFormat pix = map_pixel_format(vi.format);
+    if (vi.width <= 0 || vi.height <= 0) throw VsArgError("QTGMC: clip dimensions must be positive");
+    if (vi.height % 2 != 0) {
+        throw VsArgError("QTGMC: clip height must be even (interlaced frames hold two fields), got " +
+                         std::to_string(vi.height));
+    }
+    if (vi.numFrames <= 0) throw VsArgError("QTGMC: clip must have at least one frame");
+    return pix;
+}
+
+// AVColorRange of a frame: 0 = unspecified (TV), 1 = limited (TV), 2 = full (PC)
+int color_range_of(const VSMap* props, const VSAPI* vsapi) {
+    int e = 0;
+    const int64_t range = vsapi->mapGetInt(props, "_Range", 0, &e);
+    if (!e) return range == 1 ? 2 : range == 0 ? 1 : 0;      // R6x+, API 4.2 semantics: 1 = full, 0 = limited
+    const int64_t legacy = vsapi->mapGetInt(props, "_ColorRange", 0, &e);
+    if (!e) return legacy == 0 ? 2 : legacy == 1 ? 1 : 0;    // legacy: 0 = full, 1 = limited
+    return 0;
+}
+
 // ----------------------------------------------------------------------------
 // create
 // ----------------------------------------------------------------------------
@@ -881,17 +913,7 @@ void VS_CC qtgmcCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core
         if (!vi) throw VsArgError("QTGMC: clip must be a video clip");
         d->vi_in = *vi;
 
-        // ---- format checks ----
-        if (!vsh::isConstantVideoFormat(vi)) {
-            throw VsArgError("QTGMC: only constant-format clips (fixed format and dimensions) are supported");
-        }
-        const PixelFormat pix = map_pixel_format(vi->format);
-        if (vi->width <= 0 || vi->height <= 0) throw VsArgError("QTGMC: clip dimensions must be positive");
-        if (vi->height % 2 != 0) {
-            throw VsArgError("QTGMC: clip height must be even (interlaced frames hold two fields), got " +
-                             std::to_string(vi->height));
-        }
-        if (vi->numFrames <= 0) throw VsArgError("QTGMC: clip must have at least one frame");
+        const PixelFormat pix = check_clip(*vi);
 
         // ---- arguments ----
         CreateOptions opt = parse_args(in, vsapi);
@@ -939,21 +961,7 @@ void VS_CC qtgmcCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core
             int e = 0;
             const int64_t fb = vsapi->mapGetInt(props, "_FieldBased", 0, &e);
             if (!e) field_based = static_cast<int>(fb);
-            e = 0;
-            const int64_t range = vsapi->mapGetInt(props, "_Range", 0, &e);
-            if (!e) {
-                // _Range (R6x+, API 4.2 semantics): 1 = full, 0 = limited
-                if (range == 1) color_range = 2;
-                else if (range == 0) color_range = 1;
-            } else {
-                e = 0;
-                const int64_t crange = vsapi->mapGetInt(props, "_ColorRange", 0, &e);
-                // legacy _ColorRange: 0 = full, 1 = limited
-                if (!e) {
-                    if (crange == 0) color_range = 2;
-                    else if (crange == 1) color_range = 1;
-                }
-            }
+            color_range = color_range_of(props, vsapi);
             vsapi->freeFrame(f0);
         }
 
@@ -1108,6 +1116,166 @@ void VS_CC qtgmcCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core
     }
 }
 
+// ----------------------------------------------------------------------------
+// AutoTune: source analysis on the CPU. It must work without a GPU or driver: no GPU call here
+// ----------------------------------------------------------------------------
+class VsFrameProvider final : public qtgmc::FrameProvider {
+public:
+    VsFrameProvider(VSNode* node, const VSVideoInfo& vi, PixelFormat pix, const VSAPI* vsapi)
+        : node_(node), vsapi_(vsapi), frames_(vi.numFrames) {
+        const bool has_fps = vi.fpsNum > 0 && vi.fpsDen > 0;
+        fmt_.width   = vi.width;
+        fmt_.height  = vi.height;
+        fmt_.fps_num = has_fps ? static_cast<int>(std::min<int64_t>(vi.fpsNum, INT_MAX)) : 25;
+        fmt_.fps_den = has_fps ? static_cast<int>(std::min<int64_t>(vi.fpsDen, INT_MAX)) : 1;
+        fmt_.fmt     = pix;
+        const FramePtr f0 = get(0);
+        fmt_.color_range = color_range_of(vsapi_->getFramePropertiesRO(f0.get()), vsapi_);
+    }
+
+    const VideoFormat& format() const override { return fmt_; }
+    int64_t frame_count() const override { return frames_; }
+    bool seekable() const override { return true; }
+
+    std::shared_ptr<const qtgmc::HostFrame> read(int64_t n, qtgmc::FieldTag& tag) override {
+        if (n < 0 || n >= frames_) return nullptr;
+        const FramePtr f = get(static_cast<int>(n));
+        int e = 0;
+        const int64_t fb = vsapi_->mapGetInt(vsapi_->getFramePropertiesRO(f.get()), "_FieldBased", 0, &e);
+        tag = e       ? qtgmc::FieldTag::Unknown
+            : fb == 0 ? qtgmc::FieldTag::Progressive
+            : fb == 1 ? qtgmc::FieldTag::BFF
+            : fb == 2 ? qtgmc::FieldTag::TFF
+                      : qtgmc::FieldTag::Unknown;
+        auto out = std::make_shared<qtgmc::HostFrame>();
+        out->alloc(fmt_);
+        for (int p = 0; p < 3; ++p) {
+            vsh::bitblt(out->span.ptr[p], out->span.stride[p], vsapi_->getReadPtr(f.get(), p),
+                        vsapi_->getStride(f.get(), p),
+                        static_cast<size_t>(fmt_.plane_width(p)) * static_cast<size_t>(fmt_.bytes_per_sample()),
+                        static_cast<size_t>(fmt_.plane_height(p)));
+        }
+        return out;
+    }
+
+private:
+    struct Free {
+        const VSAPI* vsapi;
+        void operator()(const VSFrame* f) const { vsapi->freeFrame(f); }
+    };
+    using FramePtr = std::unique_ptr<const VSFrame, Free>;
+
+    FramePtr get(int n) const {
+        char err[1024] = {0};
+        const VSFrame* f = vsapi_->getFrame(n, node_, err, sizeof(err));
+        if (!f) {
+            throw VsArgError("QTGMC.AutoTune: failed to read frame " + std::to_string(n) + " of the input clip: " + err);
+        }
+        return FramePtr(f, Free{vsapi_});
+    }
+
+    VSNode* node_;
+    const VSAPI* vsapi_;
+    int64_t frames_;
+    VideoFormat fmt_;
+};
+
+void write_report(const std::string& path, const std::string& json) {
+    if (path.empty()) throw VsArgError("QTGMC.AutoTune: ReportPath must not be empty");
+    std::FILE* fp = qtgmc::fopen_utf8(path, "wb");
+    if (!fp) throw VsArgError("QTGMC.AutoTune: cannot open ReportPath '" + path + "' for writing");
+    const bool written = std::fwrite(json.data(), 1, json.size(), fp) == json.size();
+    if (std::fclose(fp) != 0 || !written) {
+        throw VsArgError("QTGMC.AutoTune: failed to write ReportPath '" + path + "'");
+    }
+}
+
+void VS_CC autoTuneCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core, const VSAPI* vsapi) {
+    struct NodeGuard {
+        VSNode* node;
+        const VSAPI* vsapi;
+        ~NodeGuard() { if (node) vsapi->freeNode(node); }
+    };
+    try {
+        const NodeGuard clip{vsapi->mapGetNode(in, "clip", 0, nullptr), vsapi};
+        if (!clip.node) throw VsArgError("QTGMC.AutoTune: clip is required");
+        const VSVideoInfo* vi = vsapi->getVideoInfo(clip.node);
+        if (!vi) throw VsArgError("QTGMC.AutoTune: clip must be a video clip");
+        const PixelFormat pix = check_clip(*vi);
+
+        const CreateOptions given = parse_args(in, vsapi);
+        qtgmc::AutoTuneOptions opt;
+        opt.params = given.params;   // as given: never resolved here, resolve() rewrites settings in place
+        if (given.tff_given) opt.params.field_order = given.tff ? FieldOrder::TFF : FieldOrder::BFF;
+        const ArgReader a(in, vsapi);
+        opt.noise_pinned = a.has("NoiseProcess") || a.has("EZDenoise") || a.has("EZKeepGrain") || a.has("ShowNoise");
+        std::string s;
+        try {
+            if (a.get_string("Budget", s)) opt.budget = qtgmc::parse_auto_budget(s);
+            if (a.get_string("Grain", s)) opt.grain = qtgmc::parse_grain_policy(s);
+        } catch (const std::exception& e) {
+            throw VsArgError(std::string("QTGMC.AutoTune: ") + e.what());
+        }
+        a.get_bool("Force", opt.force);
+        std::string report_path;
+        const bool report = a.get_string("ReportPath", report_path);
+        {
+            // Contradicting arguments are reported here, not by the later QTGMC call
+            QTGMCParams check = opt.params;
+            if (!given.weights_given) check.nnedi3_weights_path = discover_weights(static_cast<VSPlugin*>(userData), vsapi);
+            check.resolve();
+        }
+
+        VsFrameProvider frames(clip.node, *vi, pix, vsapi);
+        qtgmc::AutoTuneResult r = qtgmc::auto_tune(frames, opt);
+        r.source_name = "VapourSynth clip";
+        if (report) write_report(report_path, qtgmc::to_json(r));
+
+        std::string text = "QTGMC.AutoTune\n" + qtgmc::to_text(r);
+        if (!r.stop()) text += "clip = " + qtgmc::to_vs_call(r.params);
+        vsapi->logMessage(mtInformation, text.c_str(), core);
+        if (r.stop()) {
+            throw VsArgError("QTGMC.AutoTune: " + r.guidance + " Pass Force=True to deinterlace it anyway.");
+        }
+
+        for (const qtgmc::ExportedParam& p : qtgmc::export_params(r.params)) {
+            const char* key = p.vs.c_str();
+            switch (p.type) {
+                case qtgmc::ExportedParam::Type::Flag:
+                case qtgmc::ExportedParam::Type::Int:
+                    vsapi->mapSetInt(out, key, p.i, maReplace);
+                    break;
+                case qtgmc::ExportedParam::Type::Float:
+                    vsapi->mapSetFloat(out, key, p.f, maReplace);
+                    break;
+                case qtgmc::ExportedParam::Type::Text:
+                    vsapi->mapSetData(out, key, p.s.data(), static_cast<int>(p.s.size()), dtUtf8, maReplace);
+                    break;
+            }
+        }
+    } catch (const std::exception& e) {
+        vsapi->mapSetError(out, with_prefix(e.what()).c_str());
+    } catch (...) {
+        vsapi->mapSetError(out, "QTGMC.AutoTune: unknown internal error");
+    }
+}
+
+// The QTGMC arguments that the command line has too (see qtgmc::export_params): each one given is kept as is
+constexpr const char* kAutoTuneArgs =
+    "clip:vnode;"
+    "Budget:data:opt;Grain:data:opt;ReportPath:data:opt;Force:int:opt;"
+    "TFF:int:opt;Preset:data:opt;FPSDivisor:int:opt;"
+    "TR0:int:opt;TR1:int:opt;TR2:int:opt;Rep0:int:opt;Rep2:int:opt;"
+    "EdiMode:data:opt;NNSize:int:opt;NNeurons:int:opt;EdiQual:int:opt;NNPscrn:int:opt;NNEtype:int:opt;"
+    "Sharpness:float:opt;SVThin:float:opt;Str:float:opt;Amp:float:opt;"
+    "RefineMotion:int:opt;SubPel:int:opt;BlockSize:int:opt;"
+    "SourceMatch:int:opt;MatchPreset:data:opt;MatchPreset2:data:opt;MatchEdi:data:opt;MatchEdi2:data:opt;"
+    "MatchTR2:int:opt;MatchEnhance:float:opt;Lossless:int:opt;Border:int:opt;"
+    "NoiseProcess:int:opt;EZDenoise:float:opt;EZKeepGrain:float:opt;NoisePreset:data:opt;"
+    "Denoiser:data:opt;DenoiseMC:int:opt;NoiseTR:int:opt;Sigma:float:opt;ChromaNoise:int:opt;"
+    "ShowNoise:float:opt;GrainRestore:float:opt;NoiseRestore:float:opt;StabilizeNoise:int:opt;"
+    "MEFusion:data:opt;FusionMode:data:opt;WeightsPath:data:opt;";
+
 constexpr const char* kArgs =
     "clip:vnode;"
     "Preset:data:opt;"
@@ -1143,4 +1311,6 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
     vspapi->configPlugin(kPluginId, kNamespace, kPluginName, VS_MAKE_VERSION(1, 0),
                          VAPOURSYNTH_API_VERSION, 0, plugin);
     vspapi->registerFunction(kFilterName, kArgs, "clip:vnode;", qtgmcCreate, plugin, plugin);
+    // Returns a map of QTGMC arguments: core.qtgmc_hip.QTGMC(clip, **core.qtgmc_hip.AutoTune(clip))
+    vspapi->registerFunction(kAutoTuneName, kAutoTuneArgs, "any", autoTuneCreate, plugin, plugin);
 }

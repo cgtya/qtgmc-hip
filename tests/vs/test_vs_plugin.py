@@ -14,6 +14,8 @@ measurement unless --bench is given.
   G8  vspipe -p throughput (num_threads 1/4/12) vs CLI (--benchmark and Y4M pipe)
   G9  argument / format validation: K4 rejections, WeightsPath, DeviceId+device, unsupported
       formats, overflow-safe double-rate _Duration / fps rationals
+  G10 AutoTune: QTGMC(clip, **AutoTune(clip)), same report as the CLI, UTF-8 ReportPath, Force,
+      progressive / telecined clips rejected (accuracy: tests/autotune/validate_autotune.py)
 
 Every test prints one [PASS]/[FAIL] line; the exit code is non-zero when anything failed.
 
@@ -30,6 +32,7 @@ import contextlib
 import ctypes
 import gc
 import glob
+import json
 import os
 import re
 import shutil
@@ -268,6 +271,8 @@ G1_MATRIX: list[tuple[dict, list[str]]] = [
      ["--preset", "Slower", "--ez-denoise", "2.0", "--noise-preset", "Slow"]),
     ({"Preset": "Slower", "EZKeepGrain": 1.0, "NoisePreset": "Slow", "StabilizeNoise": True},
      ["--preset", "Slower", "--ez-keep-grain", "1.0", "--noise-preset", "Slow", "--stabilize-noise"]),
+    ({"Preset": "Slower", "EZKeepGrain": 1.0, "NoisePreset": "Slow", "StabilizeNoise": False},
+     ["--preset", "Slower", "--ez-keep-grain", "1.0", "--noise-preset", "Slow", "--no-stabilize-noise"]),
     ({"Preset": "Slower", "EZKeepGrain": 1.0, "NoisePreset": "Slow", "StabilizeNoise": True, "FPSDivisor": 2},
      ["--preset", "Slower", "--ez-keep-grain", "1.0", "--noise-preset", "Slow", "--stabilize-noise",
       "--fps-divisor", "2"]),
@@ -1188,6 +1193,102 @@ def g9_validation(s: Suite) -> None:
         del src, big, odd, tff, blank, c
 
 
+# ============================================================================
+# G10  AutoTune
+# ============================================================================
+def moving_frames(kind: str, num: int, width: int = 320, height: int = 192) -> list[list[np.ndarray]]:
+    """Smooth random texture panning 2 pixels per field: interlaced tff / bff, prog(ressive), or film (3:2 TFF)."""
+    rng = np.random.default_rng(5)
+    span = width + 4 * num + 64
+    tex = rng.normal(size=(height, span)).astype(np.float32)
+    for axis in (0, 1):
+        for _ in range(12):
+            tex = (np.roll(tex, 1, axis) + 2 * tex + np.roll(tex, -1, axis)) / 4
+    tex = np.clip(np.rint(125 + 40 * tex / tex.std()), 16, 235).astype(np.uint8)
+    chroma = np.full((height // 2, width // 2), 128, np.uint8)
+    film = [j for k in range(num) for j, reps in ((2 * k, 2), (2 * k + 1, 3)) for _ in range(reps)]
+    frames = []
+    for n in range(num):
+        first, second = 2 * n, 2 * n + 1
+        if kind == "prog":
+            second = first
+        elif kind == "film":                     # one film picture lasts 2.5 fields
+            first, second = (int(round(2.5 * film[t])) for t in (first, second))
+        top, bottom = (second, first) if kind == "bff" else (first, second)
+        luma = np.empty((height, width), np.uint8)
+        luma[0::2] = tex[0::2, 2 * top:2 * top + width]
+        luma[1::2] = tex[1::2, 2 * bottom:2 * bottom + width]
+        frames.append([luma, chroma, chroma])
+    return frames
+
+
+def g10_autotune(s: Suite) -> None:
+    print("\n=== G10: AutoTune ===", flush=True)
+    clips = {}
+    for kind, tag in (("tff", "t"), ("bff", "t"), ("prog", "t"), ("film", "t")):   # bff: wrong flag on purpose
+        clips[kind] = os.path.join(s.work, f"auto_{kind}.y4m")
+        write_y4m(clips[kind], moving_frames(kind, 90), 320, 192, 8, "420", 25, 1, tag)
+    report = os.path.join(s.work, "Rapor_Öçşğü_Ω.json")
+
+    def cli_report(y4m: str, *flags: str) -> tuple[int, dict]:
+        r = subprocess.run([s.cli, "-i", y4m, "--auto-dry-run", "--auto-json", "-", *flags], capture_output=True)
+        return r.returncode, json.loads(r.stdout.decode("utf-8"))
+
+    def comparable(rep: dict) -> dict:
+        return {k: v for k, v in rep.items() if k != "source"}
+
+    with fresh_core(s.plugin) as ctx:
+        tune = ctx.core.qtgmc_hip.AutoTune
+        cases = [("test clip", s.clip_y4m, {}, []),
+                 ("TFF", clips["tff"], {"Preset": "Fast", "FPSDivisor": 2}, ["--preset", "Fast", "--fps-divisor", "2"]),
+                 ("BFF flagged TFF", clips["bff"], {"Preset": "Fast", "Grain": "keep", "Budget": "thorough"},
+                  ["--preset", "Fast", "--auto-grain", "keep", "--auto-budget", "thorough"])]
+        for name, y4m, kw, flags in cases:
+            clip = s.src(ctx, y4m)
+            args = dict(tune(clip, ReportPath=report, **kw))
+            with open(report, encoding="utf-8") as fp:
+                rep = json.load(fp)
+            rc, rep_cli = cli_report(y4m, *flags)
+            check(comparable(rep) == comparable(rep_cli) and rc == 0,
+                  f"G10 {name}: AutoTune and --auto-dry-run give the same report", f"rc {rc}, {args}")
+            want = "BFF" if "BFF" in name else "TFF"
+            check(args["TFF"] == (want == "TFF") and rep["field_order"]["order"] == want, f"G10 {name}: field order {want}",
+                  f"e {rep['field_order']['e']}, {rep['field_order']['confidence']}")
+            got = seq_md5s(s.qtgmc(ctx, clip, **args))
+            ref = s.cli_md5s(y4m, rep_cli["recommendation"]["cli"].split())
+            same, detail = md5_cmp(got, ref)
+            check(same, f"G10 {name}: QTGMC(clip, **AutoTune(clip)) == CLI", detail)
+        paste = [m for t, m in ctx.logs if "core.qtgmc_hip.QTGMC(clip, Preset=" in m and "Field order" in m]
+        check(len(paste) == len(cases) and all(t == vs.MESSAGE_TYPE_INFORMATION for t, m in ctx.logs if m in paste),
+              "G10 summary and paste line are logged as information")
+        check(any("flagged TFF, but its motion is BFF" in m for m in paste), "G10 the wrong flag is reported")
+
+        user = dict(tune(s.src(ctx, clips["tff"]), TFF=False, SourceMatch=1, Lossless=2))
+        check(user["TFF"] == 0 and user["SourceMatch"] == 1 and user["Lossless"] == 2,
+              "G10 explicit arguments are kept", str(user))
+        for kind, needle in (("prog", "progressive"), ("film", "telecined")):
+            clip = s.src(ctx, clips[kind])
+            _expect_error(ctx, f"G10 {kind}: vs.Error with guidance", needle, lambda clip=clip: tune(clip))
+            _expect_error(ctx, f"G10 {kind}: the error names Force=True", "Force=True", lambda clip=clip: tune(clip))
+            check(cli_report(clips[kind])[0] == 3, f"G10 {kind}: the CLI exits with code 3")
+            forced = dict(tune(clip, Force=True))
+            f = s.qtgmc(ctx, clip, **forced).get_frame(0)
+            check(set(forced) == {"Preset", "TFF"} and f.width == 320, f"G10 {kind}: Force=True returns usable arguments",
+                  str(forced))
+            del f, clip
+        noisy = [[np.clip(np.rint(p + np.random.default_rng(n).normal(0, 5, p.shape)), 16, 235).astype(np.uint8)
+                  for p in planes] for n, planes in enumerate(moving_frames("tff", 40))]
+        clip = planes_clip(ctx.core, lambda n: noisy[n], 40, 320, 192, vs.YUV420P8, props={"_FieldBased": 2})
+        quiet, loud = dict(tune(clip)), dict(tune(clip, Grain="denoise"))
+        pinned = dict(tune(clip, Grain="denoise", EZDenoise=0.7))
+        check(set(quiet) == {"Preset", "TFF"} and 1.5 <= loud.get("EZDenoise", 0) <= 3.0 and
+              abs(pinned["EZDenoise"] - 0.7) < 1e-6 and "ChromaNoise" not in pinned,
+              "G10 noise: only Grain='denoise' denoises, an explicit EZDenoise wins", f"{quiet} | {loud} | {pinned}")
+        _expect_error(ctx, "G10 Preset='Auto' -> points to AutoTune", "AutoTune",
+                      lambda: s.qtgmc(ctx, clip, Preset="Auto"))
+        del clip, tune
+
+
 def main() -> int:
     global ALTSEARCHPATH
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1241,7 +1342,7 @@ def run_suite(args: argparse.Namespace) -> int:
     s.prepare_clip()
     groups = [("G1", g1_cli_vs), ("G2", g2_random_seek), ("G3", g3_short_clips), ("G4", g4_formats),
               ("G5", g5_props), ("G6", g6_multi_instance), ("G7", g7_lifecycle),
-              ("G8", lambda s_: g8_bench(s_, args.bench)), ("G9", g9_validation)]
+              ("G8", lambda s_: g8_bench(s_, args.bench)), ("G9", g9_validation), ("G10", g10_autotune)]
     only = {g.strip().upper() for g in args.only.split(",") if g.strip()}
     t_all = time.time()
     for name, fn in groups:

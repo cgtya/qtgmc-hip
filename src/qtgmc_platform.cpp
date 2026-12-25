@@ -19,6 +19,7 @@
 #  include <io.h>
 #else
 #  include <dlfcn.h>
+#  include <sys/types.h>
 #  include <unistd.h>
 #endif
 
@@ -154,6 +155,10 @@ std::FILE* fopen_utf8(const std::string& path, const char* mode) {
     return _wfopen(wpath.c_str(), wmode.c_str());
 }
 
+bool seek64(std::FILE* fp, int64_t offset) {
+    return fp && _fseeki64(fp, offset, SEEK_SET) == 0;
+}
+
 void set_binary_mode(std::FILE* fp) {
     if (!fp) return;
     const int fd = _fileno(fp);
@@ -222,6 +227,11 @@ std::vector<fs::path> platform_weights_dirs() {
 
 std::FILE* fopen_utf8(const std::string& path, const char* mode) {
     return std::fopen(path.c_str(), mode);
+}
+
+bool seek64(std::FILE* fp, int64_t offset) {
+    static_assert(sizeof(off_t) >= sizeof(int64_t));
+    return fp && fseeko(fp, static_cast<off_t>(offset), SEEK_SET) == 0;
 }
 
 void set_binary_mode(std::FILE* /*fp*/) {
