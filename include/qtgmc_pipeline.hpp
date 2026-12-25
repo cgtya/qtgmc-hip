@@ -281,7 +281,7 @@ private:
         return (params_.stabilize_noise && s.noise_final.planes[0].valid()) ? s.noise_final : s.noise_raw;
     }
 
-    void run_stage_a(int64_t field_idx, int parity, const GpuFrame& uploaded_frame);
+    void run_stage_a(int64_t field_idx, int parity);
     void run_stage_b(int64_t field_idx, int64_t max_valid_field);
     void run_stage_c1(int64_t field_idx, int64_t max_valid_field);
     void run_stage_c(int64_t field_idx, int64_t max_valid_field);
@@ -371,6 +371,8 @@ private:
     int64_t     out_seq_        = 0;   // Stage D outputs since the last reset() (D2H buffer parity)
 
     hipStream_t compute_stream_ = nullptr;
+    // Shared by uploads and downloads on purpose: on an RX 9070 XT a separate upload stream gained 1-2%
+    // at best and lost 22% when the same streams were created in another order.
     hipStream_t transfer_stream_ = nullptr;
 
     // Double-buffered raw I/O staging buffers in VRAM + pinned host output buffers
@@ -390,7 +392,6 @@ private:
     GpuFrame scratch_b_;
     GpuFrame scratch_c_;
     GpuFrame scratch_d_;
-    GpuFrame scratch_e_;
     kernels::MeWorkspace me_ws_;
     // TR0 frame-level scene-change SADs ([-1, +1, -2, +2], fixed point), device-only (no host sync)
     unsigned long long*  d_tr0_sad_ = nullptr;

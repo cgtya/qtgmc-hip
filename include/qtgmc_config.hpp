@@ -113,6 +113,12 @@ struct VideoFormat {
     int bytes_per_sample() const { return bit_depth() > 8 ? 2 : 1; }
     int max_val() const { return (1 << bit_depth()) - 1; }
 
+    // Kernels work on code * 255 / max_val. In that scale the integer mid code 1 << (bd - 1) (neutral
+    // chroma) is 128 only at 8 bits (127.625 at 10 bits), and one 8-bit step, 1 << (bd - 8) codes, is
+    // slightly below 1.
+    float neutral_level() const { return static_cast<float>(1 << (bit_depth() - 1)) * 255.0f / static_cast<float>(max_val()); }
+    float step_8bit() const { return static_cast<float>(1 << (bit_depth() - 8)) * 255.0f / static_cast<float>(max_val()); }
+
     int chroma_shift_x() const {
         switch (fmt) {
             case PixelFormat::YUV420P:
@@ -325,6 +331,7 @@ struct QTGMCParams {
     std::string summary() const;
 
 private:
+    void validate() const;
     void resolve_source_match(int preset_idx);
 
 public:

@@ -235,9 +235,9 @@ qtgmc-hip/
 │       ├── denoise.hip          # 3D-FFT Wiener, 3D-DFT, 3D NLMeans, grain/noise stabilization
 │       └── me_fusion.hip        # Multi-branch pixel fusion (mostdiff, median, adaptive)
 └── tests/
-    ├── run_tests.sh         # 36-check CLI regression test suite
+    ├── run_tests.sh         # 42-check CLI regression test suite
     └── vs/
-        ├── test_vs_plugin.py    # 76-check VapourSynth plugin suite (cross-platform entry point)
+        ├── test_vs_plugin.py    # 136-check VapourSynth plugin suite (cross-platform entry point)
         ├── run_vs_tests.sh      # Linux runner
         ├── run_vs_tests.ps1     # Windows PowerShell runner
         ├── ci_smoke.py          # Smoke test for GPU-less CI: load, arguments, UTF-8 paths, teardown
@@ -257,24 +257,24 @@ Representative GPU throughput measured with `--benchmark --preset Slower` on an 
 
 ## Testing
 
-Run the automated regression suite (36 checks total) against either build:
+Run the automated regression suite (42 checks total) against either build:
 
 ```bash
 tests/run_tests.sh                         # Default ROCm build (./build/qtgmc-hip)
 tests/run_tests.sh ./build-cuda/qtgmc-hip  # CUDA build
 ```
 
-- **Standalone and FFmpeg checks (17):** CLI validation, odd dimensions with `--border`, `RefineMotion` + QPEL, `ME Fusion`, GPU denoisers (`DenoiseMC`, `EZKeepGrain` + `StabilizeNoise`, 3D `NLMeans`), `[Config]` and `[Ring]` regressions, `SourceMatch` rejections and missing-weights fallback, and synthetic `TR0` scene-cut detection.
+- **Standalone and FFmpeg checks (23):** CLI validation, rejection of out-of-range, NaN and malformed values, frame sizes from 1x2 up, odd dimensions with `--border`, `RefineMotion` + QPEL, `ME Fusion`, GPU denoisers (`DenoiseMC`, `EZKeepGrain` + `StabilizeNoise`, 3D `NLMeans`), `[Config]` and `[Ring]` regressions, `SourceMatch` rejections and missing-weights fallback, synthetic `TR0` scene-cut detection, damaged Y4M and FFmpeg inputs, and default encoder selection by pixel format.
 - **Real-clip checks (19, run automatically when `../testvid_outputs` is present):** PSNR thresholds (including `SourceMatch` 1/2/3 pairwise-distinct outputs above `SM0`), `Lossless=1` bit-exact source scanlines, `NoiseProcess=1` + `Lossless`/`SourceMatch`, `RepYadif` vs `Yadif` luma-only repair, 1- and 3-frame short-clip matrices, metadata preservation, and 10-bit Y4M pipe round-trips.
 
-Run the VapourSynth plugin suite (76 checks; needs `python3` with `numpy` and the `vapoursynth` module, plus `vspipe`):
+Run the VapourSynth plugin suite (136 checks; needs `python3` with `numpy` and the `vapoursynth` module, plus `vspipe`):
 
 ```bash
 tests/vs/run_vs_tests.sh                                                  # ./build/libqtgmc_hip.so vs ./build/qtgmc-hip
 tests/vs/run_vs_tests.sh ./build-cuda/libqtgmc_hip.so ./build-cuda/qtgmc-hip  # CUDA build
 ```
 
-- **Coverage:** CLI-vs-VS bit-exact output, random seeks and concurrent async requests matching sequential output, 1- to 3-frame short clips with EOF flush, 8/10/12/16-bit 4:2:0/4:2:2/4:4:4 formats and non-trivial strides, frame properties (`_FieldBased`, `_Range`/`_ColorRange`, durations, color and SAR passthrough), multi-instance concurrency, lifecycle with VRAM and RSS stability over 20 core cycles, and `vspipe` exit codes and throughput.
+- **Coverage:** CLI-vs-VS bit-exact output, argument range and NaN rejection, `ShowNoise` neutral chroma at every bit depth, random seeks and concurrent async requests matching sequential output, 1- to 3-frame short clips with EOF flush, 8/10/12/16-bit 4:2:0/4:2:2/4:4:4 formats and non-trivial strides, frame properties (`_FieldBased`, `_Range`/`_ColorRange`, durations, color and SAR passthrough), multi-instance concurrency, lifecycle with VRAM and RSS stability over 20 core cycles, and `vspipe` exit codes and throughput.
 
 On Windows, run the plugin suite through the PowerShell runner (it finds `build\qtgmc_hip.dll` or `build\Release\qtgmc_hip.dll` and the matching `qtgmc-hip.exe`) or call the Python entry point directly:
 

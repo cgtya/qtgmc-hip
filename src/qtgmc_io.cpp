@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -86,6 +87,30 @@ AVPixelFormat pixel_format_to_av(PixelFormat fmt) {
     }
     return AV_PIX_FMT_YUV420P;
 }
+
+std::string av_error(int err) {
+    char buf[AV_ERROR_MAX_STRING_SIZE] = {0};
+    av_strerror(err, buf, sizeof(buf));
+    return buf;
+}
+
+// Unknown support (no list published) counts as supported: avcodec_open2 has the final say
+bool encoder_supports(const AVCodec* enc, AVPixelFormat pix) {
+    const AVPixelFormat* fmts = nullptr;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+    const void* list = nullptr;
+    int count = 0;
+    if (avcodec_get_supported_config(nullptr, enc, AV_CODEC_CONFIG_PIX_FORMAT, 0, &list, &count) < 0) return true;
+    fmts = static_cast<const AVPixelFormat*>(list);
+#else
+    fmts = enc->pix_fmts;
+#endif
+    if (!fmts) return true;
+    for (; *fmts != AV_PIX_FMT_NONE; ++fmts) {
+        if (*fmts == pix) return true;
+    }
+    return false;
+}
 #endif // QTGMC_HAVE_FFMPEG
 
 const char* y4m_colorspace_tag(PixelFormat fmt) {
@@ -125,10 +150,7 @@ public:
             }
 
             std::string hdr;
-            int c;
-            while ((c = std::fgetc(fp_)) != EOF && c != '\n') {
-                hdr.push_back(static_cast<char>(c));
-            }
+            (void)read_line(hdr);
             if (hdr.rfind("YUV4MPEG2", 0) != 0) {
                 throw std::runtime_error("Invalid Y4M header in " + path);
             }
@@ -209,26 +231,45 @@ public:
     bool read_frame(PinnedHostFrame& dst) override {
         // Read "FRAME...\n"
         std::string line;
-        int c;
-        while ((c = std::fgetc(fp_)) != EOF && c != '\n') {
-            line.push_back(static_cast<char>(c));
+        const bool complete = read_line(line);
+        if (!complete && line.empty()) {
+            if (std::ferror(fp_)) throw std::runtime_error("Y4M read error after frame " + std::to_string(frames_));
+            return false;   // clean end of stream
         }
-        if (c == EOF && line.empty()) return false;
-        if (line.rfind("FRAME", 0) != 0) return false;
+        if (line.rfind("FRAME", 0) != 0) {
+            throw std::runtime_error("Y4M input is corrupt: no FRAME marker after frame " + std::to_string(frames_));
+        }
 
         int bps = fmt_.bytes_per_sample();
         for (int p = 0; p < 3; ++p) {
             size_t row_bytes = static_cast<size_t>(dst.width[p]) * bps;
             for (int y = 0; y < dst.height[p]; ++y) {
                 if (std::fread(dst.ptr[p] + y * dst.stride[p], 1, row_bytes, fp_) != row_bytes) {
-                    return false;
+                    throw std::runtime_error("Y4M input is truncated inside frame " + std::to_string(frames_ + 1));
                 }
             }
         }
+        ++frames_;
         return true;
     }
 
 private:
+    // Reads up to '\n' (not stored); false when the stream ended first. Stream and frame headers are short,
+    // so the cap keeps non-Y4M input without newlines from being buffered whole.
+    bool read_line(std::string& out) {
+        constexpr size_t kMaxHeaderBytes = 4096;
+        int c;
+        while ((c = std::fgetc(fp_)) != EOF && c != '\n') {
+            if (out.size() >= kMaxHeaderBytes) {
+                throw std::runtime_error("Invalid Y4M input: header line longer than " +
+                                         std::to_string(kMaxHeaderBytes) + " bytes");
+            }
+            out.push_back(static_cast<char>(c));
+        }
+        return c == '\n';
+    }
+
+    int64_t frames_ = 0;   // complete frames read
     FILE* fp_ = nullptr;
     bool  owns_fp_ = false;
     VideoFormat fmt_;
@@ -442,17 +483,33 @@ private:
     bool decode_next_frame() {
         while (true) {
             int ret = avcodec_receive_frame(dec_ctx_, frame_);
-            if (ret == 0) return true;
-            if (ret == AVERROR_EOF) return false;
+            if (ret == 0) {
+                ++decoded_;
+                return true;
+            }
+            if (ret == AVERROR_EOF) {
+                if (decoded_ == 0 && corrupt_ > 0) {
+                    throw std::runtime_error("FFmpeg could not decode any video frame (corrupt input)");
+                }
+                return false;
+            }
+            if (ret == AVERROR_INVALIDDATA) {   // frame-threaded decoders report a damaged packet here
+                note_corrupt();
+                continue;
+            }
             if (ret != AVERROR(EAGAIN)) {
-                throw std::runtime_error("FFmpeg decode error");
+                throw std::runtime_error("FFmpeg decode error: " + av_error(ret));
             }
 
             if (eof_sent_) return false;
 
             while (true) {
-                int r = av_read_frame(fmt_ctx_, pkt_);
+                // A packet the decoder refused with EAGAIN is kept and sent again after the next receive
+                int r = pkt_held_ ? 0 : av_read_frame(fmt_ctx_, pkt_);
                 if (r < 0) {
+                    if (r != AVERROR_EOF) {
+                        std::cerr << "[Warning] FFmpeg: input ended early: " << av_error(r) << "\n";
+                    }
                     int sr = avcodec_send_packet(dec_ctx_, nullptr);
                     if (sr < 0 && sr != AVERROR_EOF) {
                         throw std::runtime_error("FFmpeg failed to flush decoder");
@@ -462,14 +519,24 @@ private:
                 }
                 if (pkt_->stream_index == stream_idx_) {
                     int sr = avcodec_send_packet(dec_ctx_, pkt_);
+                    pkt_held_ = (sr == AVERROR(EAGAIN));
+                    if (pkt_held_) break;
                     av_packet_unref(pkt_);
-                    if (sr < 0 && sr != AVERROR(EAGAIN)) {
-                        throw std::runtime_error("FFmpeg failed to send packet to decoder");
+                    if (sr == AVERROR_INVALIDDATA) {
+                        note_corrupt();   // skip the damaged packet like ffmpeg does
+                    } else if (sr < 0) {
+                        throw std::runtime_error("FFmpeg failed to send packet to decoder: " + av_error(sr));
                     }
                     break;
                 }
                 av_packet_unref(pkt_);
             }
+        }
+    }
+
+    void note_corrupt() {
+        if (corrupt_++ == 0) {
+            std::cerr << "[Warning] FFmpeg: skipping corrupt video data; the output may miss frames\n";
         }
     }
 
@@ -495,6 +562,9 @@ private:
     AVFrame*         frame_   = nullptr;
     int              stream_idx_ = -1;
     bool             eof_sent_   = false;
+    bool             pkt_held_   = false;   // pkt_ still has to be sent to the decoder
+    int64_t          decoded_    = 0;
+    int64_t          corrupt_    = 0;
     bool             has_pending_frame_ = false;
     int64_t          total_frames_ = -1;
     VideoFormat      fmt_;
@@ -512,16 +582,38 @@ public:
                 throw std::runtime_error("FFmpeg failed to allocate output context for: " + path);
             }
 
+            const AVPixelFormat pix = pixel_format_to_av(fmt_.fmt);
             const AVCodec* enc = nullptr;
             if (!codec_name.empty()) {
                 enc = avcodec_find_encoder_by_name(codec_name.c_str());
                 if (!enc) throw std::runtime_error("FFmpeg encoder not found: " + codec_name);
+                if (!encoder_supports(enc, pix)) {
+                    throw std::runtime_error("FFmpeg encoder " + codec_name + " does not support " +
+                                             av_get_pix_fmt_name(pix) + "; choose another --codec, e.g. ffv1");
+                }
             } else {
-                // Sensible default: libx264 -> ffv1 -> mpeg4
-                enc = avcodec_find_encoder_by_name("libx264");
-                if (!enc) enc = avcodec_find_encoder_by_name("ffv1");
-                if (!enc) enc = avcodec_find_encoder(fmt_ctx_->oformat->video_codec);
-                if (!enc) throw std::runtime_error("No suitable FFmpeg video encoder found");
+                // First default that takes the clip's pixel format (libx264 stops at 10 bits) and that
+                // the container can hold: libx264 -> ffv1 -> container default
+                const AVCodec* candidates[] = {
+                    avcodec_find_encoder_by_name("libx264"),
+                    avcodec_find_encoder_by_name("ffv1"),
+                    avcodec_find_encoder(fmt_ctx_->oformat->video_codec),
+                };
+                for (const AVCodec* c : candidates) {
+                    if (c && encoder_supports(c, pix) &&
+                        avformat_query_codec(fmt_ctx_->oformat, c->id, FF_COMPLIANCE_NORMAL) != 0) {
+                        enc = c;
+                        break;
+                    }
+                }
+                if (!enc) {
+                    throw std::runtime_error(std::string("No default FFmpeg encoder supports ") +
+                                             av_get_pix_fmt_name(pix) + " in this container; pass --codec "
+                                             "or write to .mkv");
+                }
+                if (std::strcmp(enc->name, "libx264") != 0) {
+                    std::cerr << "[Info] Default encoder for " << av_get_pix_fmt_name(pix) << ": " << enc->name << "\n";
+                }
             }
 
             stream_ = avformat_new_stream(fmt_ctx_, nullptr);
@@ -531,7 +623,7 @@ public:
             if (!enc_ctx_) throw std::runtime_error("Failed to allocate encoder context");
             enc_ctx_->width     = fmt_.width;
             enc_ctx_->height    = fmt_.height;
-            enc_ctx_->pix_fmt   = pixel_format_to_av(fmt_.fmt);
+            enc_ctx_->pix_fmt   = pix;
             enc_ctx_->time_base = AVRational{ fmt_.fps_den, fmt_.fps_num };
             enc_ctx_->framerate = AVRational{ fmt_.fps_num, fmt_.fps_den };
             if (fmt_.sar_num > 0 && fmt_.sar_den > 0) {

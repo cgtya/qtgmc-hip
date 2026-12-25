@@ -278,6 +278,19 @@ G1_MATRIX: list[tuple[dict, list[str]]] = [
     ({"Preset": "Slower", "FPSDivisor": 1},                    ["--preset", "Slower", "--fps-divisor", "1"]),
     ({"Preset": "Slower", "FPSDivisor": 2},                    ["--preset", "Slower", "--fps-divisor", "2"]),
     ({"Preset": "Fast", "FPSDivisor": 2},                      ["--preset", "Fast", "--fps-divisor", "2"]),
+    ({"Preset": "Slower", "SVThin": 0.7},                      ["--preset", "Slower", "--svthin", "0.7"]),
+    ({"Preset": "Slower", "Rep0": 14, "Rep2": 21},             ["--preset", "Slower", "--rep0", "14", "--rep2", "21"]),
+    ({"Preset": "Slower", "EZDenoise": 2.0, "ShowNoise": 8.0},
+     ["--preset", "Slower", "--ez-denoise", "2.0", "--show-noise", "8"]),
+    *(({"Preset": "Slower", "EdiMode": m}, ["--preset", "Slower", "--edi", m])
+      for m in ("BWDIF+NNEDI3", "BWDIF+EDI", "EDI", "BWDIF", "Yadif", "RepYadif", "Bob")),
+]
+
+# Plugin-only sharpness limiting modes (no CLI flag): distinct outputs, right length
+G1_VS_ONLY: list[dict] = [
+    {"Preset": "Slower", "SLMode": 1}, {"Preset": "Slower", "SLMode": 1, "SLRad": 2},
+    {"Preset": "Slower", "SLMode": 3}, {"Preset": "Slower", "SLMode": 3, "SLRad": 2},
+    {"Preset": "Slower", "SLMode": 4}, {"Preset": "Slower", "SLMode": 2, "SLRad": 3},
 ]
 
 
@@ -306,6 +319,12 @@ def g1_cli_vs(s: Suite) -> None:
     check(sorted(same) == sorted(["Preset=Slower SourceMatch=0", "Preset=Slower FPSDivisor=1"]),
           "G1 sanity: every non-default configuration changes the output",
           f"identical to Slower: {same}")
+    with fresh_core(s.plugin) as ctx:
+        src = s.src(ctx)
+        outs = [slower] + [seq_md5s(s.qtgmc(ctx, src, **kw)) for kw in G1_VS_ONLY]
+        distinct = len({tuple(o) for o in outs})
+        check(distinct == len(outs) and all(len(o) == 2 * src.num_frames for o in outs),
+              "G1 SLMode 1/2/3/4 x SLRad: complete, pairwise distinct outputs", f"{distinct}/{len(outs)} distinct")
 
 
 # ============================================================================
@@ -474,6 +493,14 @@ def g4_formats(s: Suite) -> None:
                 continue
             ok, detail = md5_cmp(got, ref)
             check(ok and fmt_ok, label, detail + ("" if fmt_ok else ", wrong output format/length"))
+
+    # ShowNoise without ChromaNoise paints neutral chroma: exactly the mid code at every bit depth
+    with fresh_core(s.plugin) as ctx:
+        for bits in (8, 10, 12, 16):
+            f = s.qtgmc(ctx, s.src(ctx, files[(bits, "420")]), Preset="Fast", ShowNoise=8.0).get_frame(3)
+            uv = np.concatenate([np.asarray(f[p]).ravel() for p in (1, 2)])
+            check(int(uv.min()) == int(uv.max()) == 1 << (bits - 1),
+                  f"G4 ShowNoise neutral chroma {bits}-bit", f"U/V {uv.min()}..{uv.max()}, mid code {1 << (bits - 1)}")
 
     # non-trivial strides: Crop (padded frames) and AddBorders (odd-ish width)
     stride_cases = [
@@ -1108,6 +1135,15 @@ def g9_validation(s: Suite) -> None:
         for kw, needle in k4:
             _expect_error(ctx, f"G9 K4 {kwstr({k: ('clip' if k == 'EdiExt' else v) for k, v in kw.items()})}"
                                " -> vs.Error", needle, lambda kw=kw: s.qtgmc(ctx, tff, **kw))
+        # Values that used to be clamped or replaced by the preset default without notice
+        for name, val in [("TR0", 3), ("TR2", 4), ("TR1", -2), ("Rep0", 8), ("Rep1", 80), ("NNSize", 7), ("EdiQual", 0),
+                          ("SMode", 3), ("SLMode", 5), ("SLRad", 4), ("Sbb", -2), ("SrchClipPP", 4),
+                          ("SourceMatch", 4), ("SourceMatch", -1), ("Lossless", 3), ("NoiseProcess", 3), ("NoiseTR", 3),
+                          *((n, float("nan")) for n in ("Sharpness", "SVThin", "SOvs", "Str", "Amp", "ThSAD1", "ThSCD1",
+                                                        "Lambda", "Sigma", "EZDenoise", "ShowNoise", "MatchEnhance")),
+                          ("Sigma", float("inf")), ("GrainRestore", -0.5)]:
+            _expect_error(ctx, f"G9 {name}={val} -> vs.Error", name, lambda name=name, val=val:
+                          s.qtgmc(ctx, tff, **{name: val}))
         missing = os.path.join(s.work, "does_not_exist", "nnedi3_weights.bin")
         _expect_error(ctx, "G9 WeightsPath=<missing file> -> vs.Error", "does not exist",
                       lambda: s.qtgmc(ctx, tff, WeightsPath=missing))

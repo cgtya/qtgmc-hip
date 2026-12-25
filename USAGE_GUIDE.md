@@ -55,7 +55,7 @@ With no extra flags, `qtgmc-hip` runs `--preset Slower`, auto-detects field orde
 - Field order: `--order auto` reads decoded FFmpeg frame flags first, then falls back to container display-order metadata treating `BB` and `TB` as BFF and everything else as TFF. For Y4M inputs, `Ib` selects BFF and `It` or any other tag selects TFF. Override wrong tags with `--order tff` or `--order bff`.
 - Frame rate: `--fps-divisor 1` outputs double-rate progressive video such as 50p or 59.94p. `--fps-divisor 2` keeps every second frame for same-rate 25p or 29.97p output.
 - Formats and color metadata: supports FFmpeg containers and raw `.y4m` files or `-` pipes in `yuv420p`, `yuv422p`, and `yuv444p` at 8-bit, 10-bit, 12-bit, and 16-bit, processed internally in 32-bit float on a 0 to 255 scale. FFmpeg outputs preserve color primaries, transfer curve, matrix, chroma location, color range, and SAR. Y4M outputs always write `Ip`; Y4M inputs carry no color-range tag and are treated as limited TV range.
-- Default encoder: without `--codec`, FFmpeg output tries `libx264`, then `ffv1`, then the container default. Encoders whose names contain `264` or `265` receive `--crf` and encoder preset `fast`.
+- Default encoder: without `--codec`, FFmpeg output uses the first of `libx264`, `ffv1`, and the container default that supports both the pixel format and the container. 12-bit and 16-bit clips therefore use `ffv1`, and an `[Info]` line names any encoder other than `libx264`. Encoders whose names contain `264` or `265` receive `--crf` and encoder preset `fast`.
 - `nnedi3_weights.bin` lookup: expects the exact 13,574,928-byte `znedi3` weight file. Without `--nnedi3-weights`, `qtgmc-hip` first checks the `QTGMC_WEIGHTS_PATH` environment variable as a file or directory, then searches next to the binary `<exe_dir>/nnedi3_weights.bin`, `<exe_dir>/../nnedi3_weights.bin`, `<exe_dir>/../znedi3/nnedi3_weights.bin`, and `<exe_dir>/../../znedi3/nnedi3_weights.bin`; then working directory paths `nnedi3_weights.bin`, `znedi3/nnedi3_weights.bin`, and `../znedi3/nnedi3_weights.bin`; then the system directories. On Linux these are `/usr/share/qtgmc-hip`, `/usr/local/share/qtgmc-hip`, `/usr/lib/vapoursynth`, and `/usr/lib/x86_64-linux-gnu/vapoursynth`. On Windows they are `%APPDATA%\VapourSynth\plugins64`, `%APPDATA%\VapourSynth\plugins64\qtgmc_hip`, and `%ProgramFiles%\VapourSynth\plugins`. The Windows `cmake --install` package already places `cli\nnedi3_weights.bin` next to `qtgmc-hip.exe`. If missing and `--edi` is not set, presets `Placebo` through `SuperFast` fall back to built-in `EDI`.
 
 ---
@@ -95,7 +95,7 @@ Preset guidance:
 | :--- | :--- | :--- |
 | `-i`, `--input` | Path or `-` | Input video in any FFmpeg container, `.y4m`, or `-` for Y4M stdin. Required unless `--benchmark` is set. |
 | `-o`, `--output` | Path or `-` | Output video container, `.y4m`, or `-` for Y4M stdout. Required unless `--benchmark` is set. |
-| `--codec` | FFmpeg encoder, default `libx264` | Selects output encoder for non-Y4M files, such as `libx264`, `libx265`, or `ffv1`. |
+| `--codec` | FFmpeg encoder, default `libx264` | Selects output encoder for non-Y4M files, such as `libx264`, `libx265`, or `ffv1`. An encoder that does not support the pixel format is rejected with `[Error]`. |
 | `--crf` | Integer, default `16` | Constant Rate Factor applied to `264` and `265` encoders. Lower values raise quality and bitrate. |
 | `--order` | `auto`, `tff`, `bff`, default `auto` | Sets input field order. `auto` inspects frame flags or container/Y4M metadata and defaults to TFF. |
 | `--fps-divisor` | Integer `>= 1`, default `1` | Divides double-rate progressive output fps: `1` gives 50p/59.94p, `2` gives 25p/29.97p. |
@@ -120,8 +120,8 @@ Preset guidance:
 | `--tr0` | `0` to `2`, preset default | Temporal binomial radius for pre-filtering the bobbed motion-search clip. |
 | `--tr1` | `0` to `2`, preset default | Temporal radius of main motion-compensated binomial smoothing; also sets `MatchTR1` in SourceMatch. |
 | `--tr2` | `0` to `3`, preset default | Temporal radius of the final MDegrain stage. Rises from `0` to `1` under `--source-match >= 1` unless `--tr2 0` is passed explicitly. |
-| `--rep0` | `0` to `7`, preset default | Shimmer repair strength after `TR0` to stop moving objects from ghosting in the search clip. Clamped to `0` when `TR0=0`. |
-| `--rep2` | `0` to `7`, preset default | Shimmer repair strength after `TR2` to bound final MDegrain changes in moving areas. |
+| `--rep0` | `0` to `7`, or `10` to `79` as `ED * 10 + OD`, preset default | Shimmer repair strength after `TR0` to stop moving objects from ghosting in the search clip. Clamped to `0` when `TR0=0`. |
+| `--rep2` | `0` to `7`, or `10` to `79` as `ED * 10 + OD`, preset default | Shimmer repair strength after `TR2` to bound final MDegrain changes in moving areas. |
 | `--sharpness` | Float, default `1.0`, or `0.2` with SourceMatch | Resharpening strength. `0.0` disables resharpening and back-blending. |
 | `--svthin` | Float, default `0.0` | Thins 1-pixel vertically thickened horizontal lines. Typical range `0.5` to `1.0`. |
 | `--border` | Flag, off by default | Pads 4 rows at top and bottom during processing to prevent top/bottom scanline flicker without changing output dimensions. |
@@ -177,7 +177,7 @@ Preset guidance:
 | `--device` | Integer GPU index, default `0` | Selects the HIP or CUDA GPU device index. |
 | `--profile` | Flag, off by default | Prints per-stage GPU timings in milliseconds and percentages on exit. |
 | `--benchmark` | Flag, off by default | Runs a synthetic in-memory GPU benchmark with zero disk I/O and prints `[Ring]` sizes and throughput. |
-| `--bench-size` | `WxH`, default `1920x1080` | Resolution used for `--benchmark`. |
+| `--bench-size` | `WxH`, minimum `1x2`, default `1920x1080` | Resolution used for `--benchmark`. |
 | `--bench-frames` | Integer, default `120` | Number of synthetic interlaced input frames processed by `--benchmark`. |
 | `-h`, `--help` | Flag | Prints CLI usage and exits. |
 
@@ -490,6 +490,8 @@ Measured with `--benchmark --preset Slower` on an AMD Radeon RX 9070 XT. Referen
 - Missing `nnedi3_weights.bin`: omitted `--edi` silently falls back to `EDI`; `--edi EDI --source-match 2` falls back default `MatchEdi2` to `EDI` with a `[Warning]`; explicit `NNEDI3` requests exit with `[Error]` until weights are placed in a searched path or passed via `--nnedi3-weights`.
 - Back-and-forth jerky motion: field order is inverted. Check `[Input]` and rerun with `--order bff` or `--order tff`.
 - Rejected flag combinations: `--source-match >= 1` rejects `--preset Draft`, `--match-preset` slower than `--preset`, and `--me-fusion`. Use `--preset UltraFast` or better for SourceMatch, or pair `--me-fusion` with `--lossless 1`.
+- Rejected values: out-of-range numbers, `nan`, `inf`, and malformed values such as `2abc` exit with `[Error]` instead of being clamped. The VapourSynth plugin raises an error naming the matching argument.
+- Damaged input: corrupt FFmpeg packets are skipped with a `[Warning]`, so the output may miss frames. A truncated or corrupt Y4M stream writes every complete frame before the damage, then exits with `[Error]`.
 - Y4M range and tags: verify `It`/`Ib` or pass `--order` explicitly; for full-range PC Y4M streams, pass `--luma-str 1.0` to disable TV-range luma rebuild.
 - Verifying resolved settings: inspect `[Config]` at startup. Under SourceMatch, `EdiMode` reflects the swapped `MatchPreset` while `SM: MatchEdi` holds your base `--edi` settings; active noise processing prints `Noise=` with `Stab=1` when stabilization is active.
 - Dimmed 1-pixel highlights or tiny text: add `--lossless 1`, or use `--preset Fast --edi BWDIF+NNEDI3`.

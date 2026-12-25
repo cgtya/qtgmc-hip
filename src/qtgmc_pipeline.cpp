@@ -6,6 +6,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <utility>
 
 namespace qtgmc {
 
@@ -158,6 +159,12 @@ QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, 
     // Probe before the first device-bound call (DeviceGuard: hipGetDevice / hipSetDevice), so a
     // machine without a GPU or GPU driver gets a clean exception instead of an unprobed runtime call
     require_gpu_device(device_id_);
+    if (fmt_.width < 1 || fmt_.height < 2) {
+        throw std::invalid_argument("QTGMC: frame size " + std::to_string(fmt_.width) + "x" +
+                                    std::to_string(fmt_.height) +
+                                    " is not supported (an interlaced frame needs a width >= 1 and two "
+                                    "fields, height >= 2)");
+    }
     DeviceGuard device_guard(device_id_);
     try {
     // Discover the weights before resolve(): a preset-default MatchEdi2=NNEDI3 only falls back to
@@ -233,7 +240,6 @@ QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, 
     scratch_b_.alloc(proc_fmt_);
     scratch_c_.alloc(proc_fmt_);
     scratch_d_.alloc(proc_fmt_);
-    scratch_e_.alloc(proc_fmt_);
 
     const bool use_fusion  = (params_.me_fusion != MeFusionPreset::Off);
     const bool need_nopp   = (params_.me_fusion == MeFusionPreset::Medium ||
@@ -453,7 +459,6 @@ void QtgmcPipeline::destroy() noexcept {
     scratch_b_.free();
     scratch_c_.free();
     scratch_d_.free();
-    scratch_e_.free();
     sm_m1_.destroy();
     sm_m2_.destroy();
     sm_m3_.destroy();
@@ -521,19 +526,22 @@ void QtgmcPipeline::push_interlaced_frame(const HostFrameView& view,
         }
         HIP_CHECK(hipEventRecord(ev_h2d_done_[buf], transfer_stream_));
         HIP_CHECK(hipStreamWaitEvent(compute_stream_, ev_h2d_done_[buf], 0));
-        kernels::launch_unpack_to_float(d_raw_in_[buf], scratch_e_, fmt_, compute_stream_, border_pad_y_);
+        // Straight into the source ring: both fields of the frame share this entry
+        kernels::launch_unpack_to_float(d_raw_in_[buf], src_frame_of(next_field_in_), fmt_, compute_stream_,
+                                        border_pad_y_);
         HIP_CHECK(hipEventRecord(ev_unpack_done_[buf], compute_stream_));
+        // The caller may reuse its frame memory on return
         HIP_CHECK(hipEventSynchronize(ev_h2d_done_[buf]));
     }
 
     const int first_parity  = (fmt_.order == FieldOrder::BFF) ? 1 : 0;
     const int second_parity = first_parity ^ 1;
 
-    run_stage_a(next_field_in_, first_parity, scratch_e_);
+    run_stage_a(next_field_in_, first_parity);
     next_field_in_++;
     advance_pipeline(next_field_in_ - 1, false, &on_output);
 
-    run_stage_a(next_field_in_, second_parity, scratch_e_);
+    run_stage_a(next_field_in_, second_parity);
     next_field_in_++;
     advance_pipeline(next_field_in_ - 1, false, &on_output);
 }
@@ -763,9 +771,9 @@ void QtgmcPipeline::advance_pipeline_sm(int64_t max_valid_field, bool flushing,
 }
 
 // ============================================================================
-// Stage A: Store raw field + compute Bob + spatial EDI (when single-field)
+// Stage A: Compute Bob + spatial EDI (when single-field)
 // ============================================================================
-void QtgmcPipeline::run_stage_a(int64_t field_idx, int parity, const GpuFrame& uploaded_frame) {
+void QtgmcPipeline::run_stage_a(int64_t field_idx, int parity) {
     FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
     slot.field_idx      = field_idx;
     slot.parity         = parity;
@@ -777,13 +785,9 @@ void QtgmcPipeline::run_stage_a(int64_t field_idx, int parity, const GpuFrame& u
 
     GpuTimer t(compute_stream_, profiling_, stats_.ms_spatial_edi);
 
-    GpuFrame& src_interlaced = src_frame_of(field_idx);
-    const bool first_field_of_frame = ((field_idx & 1) == 0);
+    const GpuFrame& src_interlaced = src_frame_of(field_idx);
 
     for (int p = 0; p < 3; ++p) {
-        if (first_field_of_frame) {
-            kernels::launch_copy_plane(uploaded_frame.planes[p], src_interlaced.planes[p], compute_stream_);
-        }
         kernels::launch_bob_catmull_rom(src_interlaced.planes[p], slot.bobbed.planes[p],
                                         parity, compute_stream_);
 
@@ -959,7 +963,7 @@ void QtgmcPipeline::run_stage_b(int64_t field_idx, int64_t max_valid_field) {
                                       next2_src.planes[p],
                                       scratch_a_.planes[p], slot.parity, compute_stream_,
                                       &slot.edi.planes[p]);
-                kernels::launch_copy_plane(scratch_a_.planes[p], slot.edi.planes[p], compute_stream_);
+                std::swap(scratch_a_.planes[p], slot.edi.planes[p]);   // same geometry (proc_fmt_)
             } else {
                 // Yadif / RepYadif. RepYadif = Repair(Yadifmod2(mode=3), sh_Bob, 2, 0) (QTGMC.avsi:1069):
                 // Repair mode 2 on luma only, chroma mode 0 = untouched Yadif chroma.
@@ -1011,15 +1015,14 @@ void QtgmcPipeline::run_stage_b(int64_t field_idx, int64_t max_valid_field) {
                                                      d_tr0_sad_, luma_pixels, kTr0SceneThresh,
                                                      compute_stream_);
 
+            const GpuPlane* repair0 = &scratch_a_.planes[p];
             bool do_rep0 = (params_.rep0 > 0) && (p == 0 || (params_.rep_chroma && params_.chroma_motion));
             if (do_rep0) {
-                float dz = 255.0f / static_cast<float>(fmt_.max_val());
                 kernels::launch_keep_only_bob_shimmer_fixes(scratch_a_.planes[p], slot.bobbed.planes[p],
                                                             scratch_b_.planes[p],
                                                             scratch_c_.planes[p], scratch_d_.planes[p],
-                                                            params_.rep0, compute_stream_, dz);
-            } else {
-                kernels::launch_copy_plane(scratch_a_.planes[p], scratch_b_.planes[p], compute_stream_);
+                                                            params_.rep0, compute_stream_, fmt_.step_8bit());
+                repair0 = &scratch_b_.planes[p];
             }
 
             // DitherLumaRebuild(chroma=ChromaMotion): TV->PC chroma expansion on searched chroma planes
@@ -1028,16 +1031,18 @@ void QtgmcPipeline::run_stage_b(int64_t field_idx, int64_t max_valid_field) {
 
             // Save SrchClipPP=0 (repair0 + optional DitherLumaRebuild) for M_QTGMC NoPP branches
             if (need_nopp) {
-                kernels::launch_srch_clip_pp(scratch_b_.planes[p], slot.bobbed.planes[p],
+                kernels::launch_srch_clip_pp(*repair0, slot.bobbed.planes[p],
                                              slot.srch_nopp.planes[p], scratch_c_.planes[p],
                                              0, params_.luma_str, params_.luma_amp, (p == 0),
-                                             compute_stream_, tv_range_, chroma_expand);
+                                             compute_stream_, tv_range_, chroma_expand,
+                                             fmt_.neutral_level());
             }
 
-            kernels::launch_srch_clip_pp(scratch_b_.planes[p], slot.bobbed.planes[p],
+            kernels::launch_srch_clip_pp(*repair0, slot.bobbed.planes[p],
                                          slot.srch_clip.planes[p], scratch_c_.planes[p],
                                          params_.srch_clip_pp, params_.luma_str, params_.luma_amp,
-                                         (p == 0), compute_stream_, tv_range_, chroma_expand);
+                                         (p == 0), compute_stream_, tv_range_, chroma_expand,
+                                         fmt_.neutral_level());
         }
 
         kernels::launch_build_pyramid(slot.srch_clip.planes[0], slot.pyramid, compute_stream_);
@@ -1106,25 +1111,25 @@ void QtgmcPipeline::run_c_tr1_core(int64_t field_idx, int64_t total_fields,
                                             compute_stream_);
         }
 
-        // TR1 motion-compensated binomial smooth -> scratch_a_
+        // TR1 motion-compensated binomial smooth, then Rep1 -> repair1_out. A disabled step hands its
+        // input to the next one instead of copying it.
+        const bool do_rep1 = params_.rep1 > 0 && (p == 0 || params_.rep_chroma);
+        const GpuPlane* tr1 = &curr_edi.planes[p];
         if (params_.tr1 > 0) {
+            GpuPlane& tr1_dst = do_rep1 ? scratch_a_.planes[p] : repair1_out.planes[p];
             kernels::launch_mdegrain(curr_edi.planes[p],
                                      b_refs, b_mvs, f_refs, f_mvs,
                                      params_.tr1, params_.eff_th_sad1(), params_.th_scd2,
-                                     true, csx, csy, scratch_a_.planes[p], compute_stream_);
-        } else {
-            kernels::launch_copy_plane(curr_edi.planes[p], scratch_a_.planes[p], compute_stream_);
+                                     true, csx, csy, tr1_dst, compute_stream_);
+            tr1 = &tr1_dst;
         }
-
-        // Rep1 -> repair1_out
-        if (params_.rep1 > 0 && (p == 0 || params_.rep_chroma)) {
-            float dz = 255.0f / static_cast<float>(fmt_.max_val());
-            kernels::launch_keep_only_bob_shimmer_fixes(scratch_a_.planes[p], curr_edi.planes[p],
+        if (do_rep1) {
+            kernels::launch_keep_only_bob_shimmer_fixes(*tr1, curr_edi.planes[p],
                                                         repair1_out.planes[p],
                                                         scratch_c_.planes[p], scratch_d_.planes[p],
-                                                        params_.rep1, compute_stream_, dz);
-        } else {
-            kernels::launch_copy_plane(scratch_a_.planes[p], repair1_out.planes[p], compute_stream_);
+                                                        params_.rep1, compute_stream_, fmt_.step_8bit());
+        } else if (tr1 != &repair1_out.planes[p]) {
+            kernels::launch_copy_plane(*tr1, repair1_out.planes[p], compute_stream_);
         }
     }
 }
@@ -1132,6 +1137,8 @@ void QtgmcPipeline::run_c_tr1_core(int64_t field_idx, int64_t total_fields,
 // ============================================================================
 // Helper: Stage C post chain (Lossless=2 + Resharpen + SVThin + BackBlend + SL1)
 //         match_in -> dst_pre_tr2
+//         match_in may be scratch_b_ but not scratch_a_ / _c_ / _d_; disabled steps are skipped, not
+//         copied, and dst_pre_tr2 is written by the last step only.
 // ============================================================================
 void QtgmcPipeline::run_c_post_chain(int64_t field_idx, const GpuFrame& match_in,
                                      GpuFrame& dst_pre_tr2, bool slot_minmax) {
@@ -1148,62 +1155,75 @@ void QtgmcPipeline::run_c_post_chain(int64_t field_idx, const GpuFrame& match_in
     const GpuFrame& src_ref  = (params_.noise_process == 1) ? curr_edi : src_frame_of(field_idx);
 
     for (int p = 0; p < 3; ++p) {
-        // The chain reads its input ("lossed1") from scratch_b_
-        if (&match_in != &scratch_b_) {
-            kernels::launch_copy_plane(match_in.planes[p], scratch_b_.planes[p], compute_stream_);
-        }
+        const bool do_ll2     = (params_.lossless == 2);
+        const bool do_sharp   = (params_.smode > 0 && params_.sharp_adj != 0.0f);
+        const bool do_svthin  = (p == 0 && params_.sv_thin > 0.0f);
+        const bool do_bblend1 = (p == 0 && (params_.sbb == 1 || params_.sbb == 3));
+        const bool do_sl      = (params_.slmode == 1 || params_.slmode == 2);
+        const bool do_bblend2 = (p == 0 && params_.sbb >= 2);
+        int steps_left = int{do_sharp} + int{do_svthin} + int{do_bblend1} + int{do_sl} + int{do_bblend2};
 
-        // Optional Lossless == 2
-        if (params_.lossless == 2) {
-            kernels::launch_make_lossless(scratch_b_.planes[p], src_ref.planes[p],
+        // "lossed1" stays readable for SVThin and both BackBlends; the other steps ping-pong
+        // between the two free scratch planes
+        const GpuPlane* lossed1 = &match_in.planes[p];
+        if (do_ll2) {
+            kernels::launch_make_lossless(*lossed1, src_ref.planes[p],
                                           scratch_c_.planes[p], scratch_d_.planes[p],
                                           slot.parity, compute_stream_);
-            kernels::launch_copy_plane(scratch_c_.planes[p], scratch_b_.planes[p], compute_stream_);
+            lossed1 = &scratch_c_.planes[p];
         }
+        GpuPlane* work[2] = { &scratch_a_.planes[p], do_ll2 ? &scratch_b_.planes[p] : &scratch_c_.planes[p] };
+        const GpuPlane* cur = lossed1;
+        auto next_dst = [&]() -> GpuPlane& {
+            if (--steps_left == 0) return dst_pre_tr2.planes[p];
+            std::swap(work[0], work[1]);
+            return *work[1];
+        };
 
-        // Resharpen -> scratch_a_
-        if (params_.smode > 0 && params_.sharp_adj != 0.0f) {
-            kernels::launch_resharpen(scratch_b_.planes[p], scratch_a_.planes[p],
-                                      params_.smode, params_.sharp_adj, params_.precise,
+        if (do_sharp) {
+            GpuPlane& out = next_dst();
+            kernels::launch_resharpen(*cur, out, params_.smode, params_.sharp_adj, params_.precise,
                                       compute_stream_);
-        } else {
-            kernels::launch_copy_plane(scratch_b_.planes[p], scratch_a_.planes[p], compute_stream_);
+            cur = &out;
         }
 
         // Optional SVThin (QTGMC vertical thinning on luma, qtgmc.py lines 1022-1037)
-        if (p == 0 && params_.sv_thin > 0.0f) {
-            kernels::launch_svthin(scratch_b_.planes[0], scratch_a_.planes[0],
-                                   scratch_c_.planes[0], scratch_d_.planes[0],
+        if (do_svthin) {
+            GpuPlane& out = next_dst();
+            kernels::launch_svthin(*lossed1, *cur, out, scratch_d_.planes[p],
                                    params_.sv_thin, compute_stream_);
-            kernels::launch_copy_plane(scratch_c_.planes[0], scratch_a_.planes[0], compute_stream_);
+            cur = &out;
         }
 
-        // BackBlend 1 (Sbb == 1 or 3, luma only) -> scratch_c_
-        if (p == 0 && (params_.sbb == 1 || params_.sbb == 3)) {
-            kernels::launch_backblend(scratch_a_.planes[p], scratch_b_.planes[p],
-                                      scratch_c_.planes[p], scratch_d_.planes[p], compute_stream_);
-        } else {
-            kernels::launch_copy_plane(scratch_a_.planes[p], scratch_c_.planes[p], compute_stream_);
+        // BackBlend 1 (Sbb == 1 or 3, luma only)
+        if (do_bblend1) {
+            GpuPlane& out = next_dst();
+            kernels::launch_backblend(*cur, *lossed1, out, scratch_d_.planes[p], compute_stream_);
+            cur = &out;
         }
 
-        // Sharpness Limiting 1 (SLMode 1 spatial, 2 temporal) -> scratch_a_
-        if (params_.slmode == 1) {
-            kernels::launch_sharp_limit_spatial(scratch_c_.planes[p], curr_edi.planes[p],
-                                                scratch_a_.planes[p], params_.slrad, compute_stream_);
-        } else if (params_.slmode == 2) {
-            kernels::launch_sharp_limit_temporal(scratch_c_.planes[p],
-                                                 tmin_src.planes[p], tmax_src.planes[p],
-                                                 scratch_a_.planes[p], params_.sovs, compute_stream_);
-        } else {
-            kernels::launch_copy_plane(scratch_c_.planes[p], scratch_a_.planes[p], compute_stream_);
+        // Sharpness Limiting 1 (SLMode 1 spatial, 2 temporal)
+        if (do_sl) {
+            GpuPlane& out = next_dst();
+            if (params_.slmode == 1) {
+                kernels::launch_sharp_limit_spatial(*cur, curr_edi.planes[p], out, params_.slrad,
+                                                    compute_stream_);
+            } else {
+                kernels::launch_sharp_limit_temporal(*cur, tmin_src.planes[p], tmax_src.planes[p],
+                                                     out, params_.sovs, compute_stream_);
+            }
+            cur = &out;
         }
 
-        // BackBlend 2 (Sbb == 2 or 3, luma only) -> dst_pre_tr2
-        if (p == 0 && params_.sbb >= 2) {
-            kernels::launch_backblend(scratch_a_.planes[p], scratch_b_.planes[p],
-                                      dst_pre_tr2.planes[p], scratch_d_.planes[p], compute_stream_);
-        } else {
-            kernels::launch_copy_plane(scratch_a_.planes[p], dst_pre_tr2.planes[p], compute_stream_);
+        // BackBlend 2 (Sbb == 2 or 3, luma only)
+        if (do_bblend2) {
+            GpuPlane& out = next_dst();
+            kernels::launch_backblend(*cur, *lossed1, out, scratch_d_.planes[p], compute_stream_);
+            cur = &out;
+        }
+
+        if (cur != &dst_pre_tr2.planes[p]) {
+            kernels::launch_copy_plane(*cur, dst_pre_tr2.planes[p], compute_stream_);
         }
     }
 }
@@ -1718,27 +1738,33 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
     require_edi_clean(slot);
     const GpuFrame& src_ref    = (params_.noise_process == 1) ? curr_edi : src_frame_of(field_idx);
 
+    // Planes handed to the packer: views of whichever buffer holds the last step's output. A disabled
+    // step passes its input on instead of copying it, so with everything off this is pre_tr2 itself.
+    GpuFrame final_view;
     {
         GpuTimer t(compute_stream_, profiling_, stats_.ms_tr2_final);
 
         if (params_.show_noise > 0.0f) {
             const GpuFrame& n_src = active_noise_for(slot);
-            const int max_planes  = params_.chroma_noise ? 3 : 1;
             for (int p = 0; p < 3; ++p) {
-                if (p < max_planes) {
-                    kernels::launch_show_noise(n_src.planes[p], params_.show_noise,
-                                               scratch_b_.planes[p], compute_stream_);
-                } else {
-                    kernels::launch_show_noise(n_src.planes[p], 0.0f,
-                                               scratch_b_.planes[p], compute_stream_);
-                }
+                const float amp = (p == 0 || params_.chroma_noise) ? params_.show_noise : 0.0f;
+                kernels::launch_show_noise(n_src.planes[p], amp, fmt_.neutral_level(),
+                                           scratch_b_.planes[p], compute_stream_);
+                final_view.planes[p] = scratch_b_.planes[p];
             }
         } else {
             for (int p = 0; p < 3; ++p) {
                 float csx = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_x()));
                 float csy = (p == 0) ? 1.0f : (1.0f / static_cast<float>(1 << fmt_.chroma_shift_y()));
 
-                // 1. Final TR2 MDegrain (1..3) on pre_tr2 neighbors -> scratch_a_
+                GpuPlane* work[2] = { &scratch_a_.planes[p], &scratch_b_.planes[p] };
+                const GpuPlane* cur = &slot.pre_tr2.planes[p];
+                auto next_dst = [&]() -> GpuPlane& {
+                    std::swap(work[0], work[1]);
+                    return *work[1];
+                };
+
+                // 1. Final TR2 MDegrain (1..3) on pre_tr2 neighbors
                 if (params_.tr2 > 0) {
                     const GpuPlane* b_refs[MAX_MV_RADIUS];
                     const GpuPlane* f_refs[MAX_MV_RADIUS];
@@ -1752,54 +1778,53 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
                         b_mvs[r]  = &slot.b_vec[r];
                         f_mvs[r]  = &slot.f_vec[r];
                     }
-                    kernels::launch_mdegrain(slot.pre_tr2.planes[p],
-                                             b_refs, b_mvs, f_refs, f_mvs,
+                    GpuPlane& out = next_dst();
+                    kernels::launch_mdegrain(*cur, b_refs, b_mvs, f_refs, f_mvs,
                                              params_.tr2, params_.eff_th_sad2(), params_.th_scd2,
-                                             false, csx, csy, scratch_a_.planes[p], compute_stream_);
-                } else {
-                    kernels::launch_copy_plane(slot.pre_tr2.planes[p], scratch_a_.planes[p], compute_stream_);
+                                             false, csx, csy, out, compute_stream_);
+                    cur = &out;
                 }
 
-                // 2. Rep2: KeepOnlyBobShimmerFixes vs edi -> scratch_b_
+                // 2. Rep2: KeepOnlyBobShimmerFixes vs edi
                 if (params_.rep2 > 0 && (p == 0 || params_.rep_chroma)) {
-                    float dz = 255.0f / static_cast<float>(fmt_.max_val());
-                    kernels::launch_keep_only_bob_shimmer_fixes(scratch_a_.planes[p], curr_edi.planes[p],
-                                                                scratch_b_.planes[p],
+                    GpuPlane& out = next_dst();
+                    kernels::launch_keep_only_bob_shimmer_fixes(*cur, curr_edi.planes[p], out,
                                                                 scratch_c_.planes[p], scratch_d_.planes[p],
-                                                                params_.rep2, compute_stream_, dz);
-                } else {
-                    kernels::launch_copy_plane(scratch_a_.planes[p], scratch_b_.planes[p], compute_stream_);
+                                                                params_.rep2, compute_stream_, fmt_.step_8bit());
+                    cur = &out;
                 }
 
-                // 3. Sharpness Limiting 2 (SLMode 3 spatial, 4 temporal) -> scratch_a_
+                // 3. Sharpness Limiting 2 (SLMode 3 spatial, 4 temporal)
                 if (params_.slmode == 3) {
-                    kernels::launch_sharp_limit_spatial(scratch_b_.planes[p], curr_edi.planes[p],
-                                                        scratch_a_.planes[p], params_.slrad, compute_stream_);
+                    GpuPlane& out = next_dst();
+                    kernels::launch_sharp_limit_spatial(*cur, curr_edi.planes[p], out, params_.slrad,
+                                                        compute_stream_);
+                    cur = &out;
                 } else if (params_.slmode == 4) {
-                    kernels::launch_sharp_limit_temporal(scratch_b_.planes[p],
-                                                         slot.t_min.planes[p], slot.t_max.planes[p],
-                                                         scratch_a_.planes[p], params_.sovs, compute_stream_);
-                } else {
-                    kernels::launch_copy_plane(scratch_b_.planes[p], scratch_a_.planes[p], compute_stream_);
+                    GpuPlane& out = next_dst();
+                    kernels::launch_sharp_limit_temporal(*cur, slot.t_min.planes[p], slot.t_max.planes[p],
+                                                         out, params_.sovs, compute_stream_);
+                    cur = &out;
                 }
 
-                // 4. Optional Lossless == 1 -> scratch_b_
+                // 4. Optional Lossless == 1
                 if (params_.lossless == 1) {
-                    kernels::launch_make_lossless(scratch_a_.planes[p], src_ref.planes[p],
-                                                  scratch_b_.planes[p], scratch_d_.planes[p],
+                    GpuPlane& out = next_dst();
+                    kernels::launch_make_lossless(*cur, src_ref.planes[p], out, scratch_d_.planes[p],
                                                   slot.parity, compute_stream_);
-                } else {
-                    kernels::launch_copy_plane(scratch_a_.planes[p], scratch_b_.planes[p], compute_stream_);
+                    cur = &out;
                 }
 
-                // 5. Optional NoiseRestore (after TR2, QTGMC.avsi line 972)
+                // 5. Optional NoiseRestore (after TR2, QTGMC.avsi line 972). Never in place: cur may be
+                //    pre_tr2, which later fields still read as a TR2 neighbor.
                 if (params_.noise_process > 0 && params_.noise_restore > 0.0f &&
                     (p == 0 || params_.chroma_noise)) {
-                    const GpuFrame& n_src = active_noise_for(slot);
-                    kernels::launch_restore_noise(scratch_b_.planes[p], n_src.planes[p],
-                                                  params_.noise_restore, scratch_b_.planes[p],
-                                                  compute_stream_);
+                    GpuPlane& out = next_dst();
+                    kernels::launch_restore_noise(*cur, active_noise_for(slot).planes[p],
+                                                  params_.noise_restore, out, compute_stream_);
+                    cur = &out;
                 }
+                final_view.planes[p] = *cur;
             }
         }
     }
@@ -1814,7 +1839,7 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
     }
     {
         GpuTimer t(compute_stream_, profiling_, stats_.ms_pack_d2h);
-        kernels::launch_pack_from_float(scratch_b_, d_raw_out_[out_buf], fmt_, compute_stream_, border_pad_y_);
+        kernels::launch_pack_from_float(final_view, d_raw_out_[out_buf], fmt_, compute_stream_, border_pad_y_);
         if (on_output && *on_output) {
             HIP_CHECK(hipEventRecord(ev_pack_done_[out_buf], compute_stream_));
             HIP_CHECK(hipStreamWaitEvent(transfer_stream_, ev_pack_done_[out_buf], 0));
@@ -1830,6 +1855,7 @@ void QtgmcPipeline::run_stage_d(int64_t field_idx, int64_t max_valid_field,
             d2h_field_idx_[out_buf] = field_idx;
         }
     }
+    QTGMC_CHECK_KERNEL();
 
     stats_.frames_output++;
     out_seq_++;

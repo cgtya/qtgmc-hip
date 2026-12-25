@@ -596,6 +596,9 @@ __device__ __constant__ uint32_t k_subpel_lds_elem_sz =
 #endif
 
 static size_t query_subpel_lds_elem_sz() {
+#if defined(QTGMC_BACKEND_CUDA)
+    return sizeof(float);   // the FP16 tile is RDNA 4 only: no synchronous symbol read needed
+#else
     static thread_local int    cached_dev = -1;
     static thread_local size_t cached_sz  = sizeof(float);
     int cur_dev = 0;
@@ -606,11 +609,15 @@ static size_t query_subpel_lds_elem_sz() {
             (dev_sz == sizeof(__half) || dev_sz == sizeof(float))) {
             cached_sz = static_cast<size_t>(dev_sz);
         } else {
+            // Falls back to the larger tile; drop the error so that the next QTGMC_CHECK_KERNEL() does
+            // not report it as a failed kernel launch
+            (void)hipGetLastError();
             cached_sz = sizeof(float);
         }
         cached_dev = cur_dev;
     }
     return cached_sz;
+#endif
 }
 
 __global__ QTGMC_LAUNCH_BOUNDS_ME

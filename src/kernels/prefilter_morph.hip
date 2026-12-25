@@ -311,7 +311,7 @@ void shimmer_dilate_restore_kernel(const float* __restrict__ input,  int si,
     float in_v = input[y * si + x];
     float diff = ref[y * sr + x] - in_v;
 
-    // Exact QTGMC restore LUT (bit-depth scaled deadzone = 255 / max_val):
+    // Exact QTGMC restore LUT (deadzone = one 8-bit step, scale_value(129, 8, bits) - neutral):
     float restore = diff;
     if (diff >= deadzone) {
         restore = fmaxf(0.0f, c1);
@@ -350,16 +350,17 @@ __device__ __forceinline__ float apply_dither_luma_rebuild(float x, float s0, fl
     return fminf(fmaxf(y * scale, 0.0f), 255.0f);
 }
 
-// havsfunc DitherLumaRebuild chroma expression (chroma && integer && tv_range): (x - 128) * 128/112 + 128
-__device__ __forceinline__ float apply_chroma_tv_to_pc(float x) {
-    return fminf(fmaxf((x - 128.0f) * (128.0f / 112.0f) + 128.0f, 0.0f), 255.0f);
+// havsfunc DitherLumaRebuild chroma expression (chroma && integer && tv_range), around the neutral
+// chroma level of the clip's bit depth: (x - neutral) * 128/112 + neutral
+__device__ __forceinline__ float apply_chroma_tv_to_pc(float x, float neutral) {
+    return fminf(fmaxf((x - neutral) * (128.0f / 112.0f) + neutral, 0.0f), 255.0f);
 }
 
 // rebuild_mode: 1 = luma rebuild curve, 2 = chroma TV->PC expansion
 __device__ __forceinline__ float apply_srch_rebuild(float x, int rebuild_mode, float s0, float c,
-                                                    bool tv_range) {
+                                                    bool tv_range, float neutral) {
     if (rebuild_mode == 1) return apply_dither_luma_rebuild(x, s0, c, tv_range);
-    if (rebuild_mode == 2) return apply_chroma_tv_to_pc(x);
+    if (rebuild_mode == 2) return apply_chroma_tv_to_pc(x, neutral);
     return x;
 }
 
@@ -367,12 +368,12 @@ __global__ QTGMC_LAUNCH_BOUNDS_2D
 void luma_rebuild_only_kernel(const float* __restrict__ src, int ss,
                               float* __restrict__ dst, int sd,
                               int w, int h, float s0, float c,
-                              int rebuild_mode, bool tv_range) {
+                              int rebuild_mode, bool tv_range, float neutral) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
-    dst[y * sd + x] = fminf(fmaxf(apply_srch_rebuild(src[y * ss + x], rebuild_mode, s0, c, tv_range),
-                                  0.0f), 255.0f);
+    dst[y * sd + x] = fminf(fmaxf(apply_srch_rebuild(src[y * ss + x], rebuild_mode, s0, c, tv_range,
+                                                     neutral), 0.0f), 255.0f);
 }
 
 __global__ QTGMC_LAUNCH_BOUNDS_2D
@@ -403,7 +404,7 @@ void srch_pp_blur_v_blend_kernel(const float* __restrict__ tmp,     int st,
                                  float* __restrict__ dst,           int sd,
                                  int w, int h, int pp_mode,
                                  float luma_str, float luma_amp,
-                                 int rebuild_mode, bool tv_range) {
+                                 int rebuild_mode, bool tv_range, float neutral) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
@@ -435,7 +436,7 @@ void srch_pp_blur_v_blend_kernel(const float* __restrict__ tmp,     int st,
         }
     }
     if (rebuild_mode != 0) {
-        out = apply_srch_rebuild(out, rebuild_mode, luma_str, luma_amp, tv_range);
+        out = apply_srch_rebuild(out, rebuild_mode, luma_str, luma_amp, tv_range, neutral);
     }
     dst[y * sd + x] = fminf(fmaxf(out, 0.0f), 255.0f);
 }
@@ -641,7 +642,8 @@ void launch_keep_only_bob_shimmer_fixes(const GpuPlane& input, const GpuPlane& r
 void launch_srch_clip_pp(const GpuPlane& repair0, const GpuPlane& bobbed,
                          GpuPlane& dst, GpuPlane& tmp, int pp_mode,
                          float luma_str, float luma_amp, bool apply_luma_rebuild,
-                         hipStream_t stream, bool tv_range, bool apply_chroma_expand) {
+                         hipStream_t stream, bool tv_range, bool apply_chroma_expand,
+                         float neutral) {
     dim3 block(32, 8);
     dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
 
@@ -658,7 +660,7 @@ void launch_srch_clip_pp(const GpuPlane& repair0, const GpuPlane& bobbed,
             hipLaunchKernelGGL(luma_rebuild_only_kernel, grid, block, 0, stream,
                                repair0.ptr, repair0.stride, dst.ptr, dst.stride,
                                dst.width, dst.height, luma_str, luma_amp,
-                               rebuild_mode, tv_range);
+                               rebuild_mode, tv_range, neutral);
         } else {
             launch_copy_plane(repair0, dst, stream);
         }
@@ -671,7 +673,7 @@ void launch_srch_clip_pp(const GpuPlane& repair0, const GpuPlane& bobbed,
                        tmp.ptr, tmp.stride, repair0.ptr, repair0.stride,
                        bobbed.ptr, bobbed.stride, dst.ptr, dst.stride,
                        dst.width, dst.height, pp_mode,
-                       luma_str, luma_amp, rebuild_mode, tv_range);
+                       luma_str, luma_amp, rebuild_mode, tv_range, neutral);
 }
 
 void launch_build_pyramid(const GpuPlane& base, GpuPyramid& pyr, hipStream_t stream) {
