@@ -113,9 +113,19 @@ bool encoder_supports(const AVCodec* enc, AVPixelFormat pix) {
 }
 #endif // QTGMC_HAVE_FFMPEG
 
-const char* y4m_colorspace_tag(PixelFormat fmt) {
+// Values of AVChromaLocation / AVColorRange used by the Y4M tags (the Y4M-only build has no FFmpeg headers)
+constexpr int kChromaLeft    = 1;   // AVCHROMA_LOC_LEFT:    C420mpeg2
+constexpr int kChromaCenter  = 2;   // AVCHROMA_LOC_CENTER:  C420jpeg
+constexpr int kChromaTopLeft = 3;   // AVCHROMA_LOC_TOPLEFT: C420paldv
+constexpr int kRangeLimited  = 1;   // AVCOL_RANGE_MPEG
+constexpr int kRangeFull     = 2;   // AVCOL_RANGE_JPEG
+
+const char* y4m_colorspace_tag(PixelFormat fmt, int chroma_location) {
     switch (fmt) {
-        case PixelFormat::YUV420P:   return "420mpeg2";
+        case PixelFormat::YUV420P:
+            if (chroma_location == kChromaCenter)  return "420jpeg";
+            if (chroma_location == kChromaTopLeft) return "420paldv";
+            return "420mpeg2";
         case PixelFormat::YUV422P:   return "422";
         case PixelFormat::YUV444P:   return "444";
         case PixelFormat::YUV420P10: return "420p10";
@@ -204,11 +214,18 @@ public:
                     else if (val == "422")                          fmt_.fmt = PixelFormat::YUV422P;
                     else if (val == "444")                          fmt_.fmt = PixelFormat::YUV444P;
                     else if (val == "420" || val == "420jpeg" ||
-                             val == "420mpeg2" || val == "420paldv") fmt_.fmt = PixelFormat::YUV420P;
-                    else {
+                             val == "420mpeg2" || val == "420paldv") {
+                        fmt_.fmt = PixelFormat::YUV420P;
+                        if (val == "420jpeg")       fmt_.chroma_location = kChromaCenter;
+                        else if (val == "420paldv") fmt_.chroma_location = kChromaTopLeft;
+                        else if (val == "420mpeg2") fmt_.chroma_location = kChromaLeft;
+                    } else {
                         throw std::runtime_error("Unsupported Y4M colorspace: C" + val +
                                                  " (supported: 420/422/444 8/10/12/16-bit)");
                     }
+                } else if (tag == 'X') {
+                    if (val == "COLORRANGE=FULL")         fmt_.color_range = kRangeFull;
+                    else if (val == "COLORRANGE=LIMITED") fmt_.color_range = kRangeLimited;
                 }
             }
             if (override_order != FieldOrder::Auto) fmt_.order = override_order;
@@ -232,10 +249,8 @@ public:
         // Read "FRAME...\n"
         std::string line;
         const bool complete = read_line(line);
-        if (!complete && line.empty()) {
-            if (std::ferror(fp_)) throw std::runtime_error("Y4M read error after frame " + std::to_string(frames_));
-            return false;   // clean end of stream
-        }
+        if (!complete && std::ferror(fp_)) throw_read_error();
+        if (!complete && line.empty()) return false;   // clean end of stream
         if (line.rfind("FRAME", 0) != 0) {
             throw std::runtime_error("Y4M input is corrupt: no FRAME marker after frame " + std::to_string(frames_));
         }
@@ -245,6 +260,7 @@ public:
             size_t row_bytes = static_cast<size_t>(dst.width[p]) * bps;
             for (int y = 0; y < dst.height[p]; ++y) {
                 if (std::fread(dst.ptr[p] + y * dst.stride[p], 1, row_bytes, fp_) != row_bytes) {
+                    if (std::ferror(fp_)) throw_read_error();
                     throw std::runtime_error("Y4M input is truncated inside frame " + std::to_string(frames_ + 1));
                 }
             }
@@ -254,6 +270,10 @@ public:
     }
 
 private:
+    [[noreturn]] void throw_read_error() const {
+        throw std::runtime_error("Y4M read error after frame " + std::to_string(frames_));
+    }
+
     // Reads up to '\n' (not stored); false when the stream ended first. Stream and frame headers are short,
     // so the cap keeps non-Y4M input without newlines from being buffered whole.
     bool read_line(std::string& out) {
@@ -294,15 +314,20 @@ public:
 
         int sar_n = (fmt_.sar_num > 0 && fmt_.sar_den > 0) ? fmt_.sar_num : 1;
         int sar_d = (fmt_.sar_num > 0 && fmt_.sar_den > 0) ? fmt_.sar_den : 1;
-        if (std::fprintf(fp_, "YUV4MPEG2 W%d H%d F%d:%d Ip A%d:%d C%s\n",
-                         fmt_.width, fmt_.height, fmt_.fps_num, fmt_.fps_den,
-                         sar_n, sar_d, y4m_colorspace_tag(fmt_.fmt)) < 0) {
+        const char* range = fmt_.color_range == kRangeFull      ? " XCOLORRANGE=FULL"
+                            : fmt_.color_range == kRangeLimited ? " XCOLORRANGE=LIMITED"
+                                                                : "";
+        if (std::fprintf(fp_, "YUV4MPEG2 W%d H%d F%d:%d Ip A%d:%d C%s%s\n",
+                         fmt_.width, fmt_.height, fmt_.fps_num, fmt_.fps_den, sar_n, sar_d,
+                         y4m_colorspace_tag(fmt_.fmt, fmt_.chroma_location), range) < 0) {
             if (owns_fp_ && fp_) { std::fclose(fp_); fp_ = nullptr; }
             throw std::runtime_error("Failed to write Y4M header");
         }
     }
 
-    ~Y4mWriter() override { finish(); }
+    ~Y4mWriter() override {
+        try { finish(); } catch (...) {}
+    }
 
     void write_frame(const PinnedHostFrame& src) override {
         if (std::fwrite("FRAME\n", 1, 6, fp_) != 6) {
@@ -320,11 +345,14 @@ public:
     }
 
     void finish() override {
-        if (fp_) {
-            std::fflush(fp_);
-            if (owns_fp_) std::fclose(fp_);
-            fp_ = nullptr;
-        }
+        if (!fp_) return;
+        FILE* f = fp_;
+        fp_ = nullptr;
+        // Buffered frame data may only fail to reach the disk here
+        bool ok = !std::ferror(f);
+        ok = std::fflush(f) == 0 && ok;
+        if (owns_fp_) ok = std::fclose(f) == 0 && ok;
+        if (!ok) throw std::runtime_error("Failed to finish Y4M output (broken pipe or disk full)");
     }
 
 private:
@@ -512,7 +540,7 @@ private:
                     }
                     int sr = avcodec_send_packet(dec_ctx_, nullptr);
                     if (sr < 0 && sr != AVERROR_EOF) {
-                        throw std::runtime_error("FFmpeg failed to flush decoder");
+                        throw std::runtime_error("FFmpeg failed to flush decoder: " + av_error(sr));
                     }
                     eof_sent_ = true;
                     break;
@@ -593,10 +621,11 @@ public:
                 }
             } else {
                 // First default that takes the clip's pixel format (libx264 stops at 10 bits) and that
-                // the container can hold: libx264 -> ffv1 -> container default
+                // the container can hold: libx264 -> ffv1 -> libx265 -> container default
                 const AVCodec* candidates[] = {
                     avcodec_find_encoder_by_name("libx264"),
                     avcodec_find_encoder_by_name("ffv1"),
+                    avcodec_find_encoder_by_name("libx265"),
                     avcodec_find_encoder(fmt_ctx_->oformat->video_codec),
                 };
                 for (const AVCodec* c : candidates) {
@@ -649,8 +678,10 @@ public:
                 av_opt_set(enc_ctx_->priv_data, "preset", "fast", 0);
             }
 
-            if (avcodec_open2(enc_ctx_, enc, nullptr) < 0) {
-                throw std::runtime_error(std::string("Failed to open encoder: ") + enc->name);
+            const int open_rc = avcodec_open2(enc_ctx_, enc, nullptr);
+            if (open_rc < 0) {
+                throw std::runtime_error(std::string("Failed to open encoder ") + enc->name + " for " +
+                                         av_get_pix_fmt_name(pix) + ": " + av_error(open_rc));
             }
 
             if (avcodec_parameters_from_context(stream_->codecpar, enc_ctx_) < 0) {
@@ -725,8 +756,11 @@ public:
             throw std::runtime_error("Error flushing FFmpeg encoder");
         }
         drain_packets();
-        if (av_write_trailer(fmt_ctx_) < 0) {
-            throw std::runtime_error("Error writing FFmpeg output trailer");
+        const int tr = av_write_trailer(fmt_ctx_);
+        if (tr < 0) throw std::runtime_error("Error writing FFmpeg output trailer: " + av_error(tr));
+        if (!(fmt_ctx_->oformat->flags & AVFMT_NOFILE)) {
+            const int cr = avio_closep(&fmt_ctx_->pb);
+            if (cr < 0) throw std::runtime_error("Error closing FFmpeg output: " + av_error(cr));
         }
     }
 

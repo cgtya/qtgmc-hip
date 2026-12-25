@@ -1,14 +1,18 @@
 #include "qtgmc_gpu_api.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "qtgmc_arch.hpp"
@@ -97,12 +101,16 @@ static void print_usage(const char* prog) {
         "  -h, --help                Show this help message\n";
 }
 
-// The whole value must be a number: std::stoi / std::stof alone accept "2abc" and report "stoi" on "abc"
+static bool starts_with_space(const std::string& v) {
+    return !v.empty() && std::isspace(static_cast<unsigned char>(v[0]));
+}
+
+// The whole value must be a number: std::stoi / std::stof alone accept "2abc" and " 2", and report "stoi" on "abc"
 static int parse_int(const std::string& opt, const std::string& v) {
     size_t used = 0;
     int out = 0;
     try { out = std::stoi(v, &used); } catch (const std::exception&) { used = 0; }
-    if (used == 0 || used != v.size()) {
+    if (used == 0 || used != v.size() || starts_with_space(v)) {
         throw std::invalid_argument(opt + " expects an integer, got '" + v + "'");
     }
     return out;
@@ -112,7 +120,7 @@ static float parse_float(const std::string& opt, const std::string& v) {
     size_t used = 0;
     float out = 0.0f;
     try { out = std::stof(v, &used); } catch (const std::exception&) { used = 0; }
-    if (used == 0 || used != v.size() || !std::isfinite(out)) {
+    if (used == 0 || used != v.size() || starts_with_space(v) || !std::isfinite(out)) {
         throw std::invalid_argument(opt + " expects a finite number, got '" + v + "'");
     }
     return out;
@@ -214,10 +222,13 @@ static int qtgmc_main(int argc, char** argv) {
             } else if (arg == "--crf") {
                 crf = int_val(i);
             } else if (arg == "--order") {
-                std::string o = need_val(i);
-                if (o == "tff" || o == "TFF")      params.field_order = FieldOrder::TFF;
-                else if (o == "bff" || o == "BFF") params.field_order = FieldOrder::BFF;
-                else if (o == "auto" || o == "AUTO") params.field_order = FieldOrder::Auto;
+                const std::string o = need_val(i);
+                std::string lo = o;
+                std::transform(lo.begin(), lo.end(), lo.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (lo == "tff")       params.field_order = FieldOrder::TFF;
+                else if (lo == "bff")  params.field_order = FieldOrder::BFF;
+                else if (lo == "auto") params.field_order = FieldOrder::Auto;
                 else throw std::invalid_argument("--order must be auto, tff, or bff (got '" + o + "')");
             } else if (arg == "--fps-divisor") {
                 params.fps_divisor = int_val(i);
@@ -400,6 +411,14 @@ static int qtgmc_main(int argc, char** argv) {
             print_usage(argv[0]);
             return 1;
         }
+        if (input_path != "-" && output_path != "-") {
+            std::error_code ec;   // set when a path does not exist yet: not the same file
+            if (input_path == output_path ||
+                std::filesystem::equivalent(utf8_to_path(input_path), utf8_to_path(output_path), ec)) {
+                throw std::invalid_argument("Input and output are the same file, which would destroy the source: " +
+                                            output_path);
+            }
+        }
 
         auto reader = VideoReader::open(input_path, params.field_order);
         VideoFormat in_fmt  = reader->format();
@@ -418,16 +437,17 @@ static int qtgmc_main(int argc, char** argv) {
                   << " fps (" << in_fmt.bit_depth() << "-bit, "
                   << (in_fmt.order == FieldOrder::BFF ? "BFF" : "TFF") << ")\n";
 
-        // Pipeline first: a rejected size or setting must not leave an empty output file behind
+        // Pipeline and staging first: a rejected setting or failed allocation must not truncate the output file
         QtgmcPipeline pipe(in_fmt, params, profile, device_id);
         print_config(pipe);
-        auto writer = VideoWriter::open(output_path, out_fmt, codec_name, crf);
 
         struct ScopedPinnedFrame {
             PinnedHostFrame frame;
             ~ScopedPinnedFrame() { frame.free(); }
         } host_in;
         host_in.frame.alloc(in_fmt);
+
+        auto writer = VideoWriter::open(output_path, out_fmt, codec_name, crf);
 
         auto t0 = std::chrono::steady_clock::now();
         int64_t in_frames  = 0;
