@@ -370,7 +370,7 @@ void denoise_nlmeans_kernel(FrameStack5 stack, int num_frames,
         }
     }
 
-    const float h_param = fmaxf(sigma * 2.4f, 0.25f);
+    const float h_param = fmaxf(sigma * 2.4f, 1.0e-3f);
     const float inv_h2  = -1.0f / (9.0f * h_param * h_param);
 
     float w_sum = 0.0f;
@@ -456,12 +456,13 @@ void restore_noise_kernel(const float* base,  int sb,
 
 __global__ QTGMC_LAUNCH_BOUNDS_2D
 void show_noise_kernel(const float* __restrict__ noise, int sn,
-                       float show_scale, float* __restrict__ dst, int sd, int w, int h) {
+                       float show_scale, float neutral,
+                       float* __restrict__ dst, int sd, int w, int h) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
-    float v = fmaf(show_scale, noise[y * sn + x], 128.0f);
+    float v = fmaf(show_scale, noise[y * sn + x], neutral);
     dst[y * sd + x] = fminf(fmaxf(v, 0.0f), 255.0f);
 }
 
@@ -527,6 +528,10 @@ void launch_denoise_fft3d(const GpuPlane* const* frames, int num_frames,
 void launch_denoise_nlmeans(const GpuPlane* const* frames, int num_frames,
                             float sigma, GpuPlane& dst, hipStream_t stream) {
     if (num_frames <= 0) return;
+    if (sigma <= 0.0f) {   // no denoising requested
+        launch_copy_plane(*frames[0], dst, stream);
+        return;
+    }
     int n = (num_frames > 5) ? 5 : num_frames;
     FrameStack5 stack{};
     for (int i = 0; i < n; ++i) {
@@ -558,12 +563,13 @@ void launch_restore_noise(const GpuPlane& base, const GpuPlane& noise,
                        scale, dst.ptr, dst.stride, dst.width, dst.height);
 }
 
-void launch_show_noise(const GpuPlane& noise, float show_scale,
+void launch_show_noise(const GpuPlane& noise, float show_scale, float neutral,
                        GpuPlane& dst, hipStream_t stream) {
     dim3 block(32, 8);
     dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
     hipLaunchKernelGGL(show_noise_kernel, grid, block, 0, stream,
-                       noise.ptr, noise.stride, show_scale, dst.ptr, dst.stride, dst.width, dst.height);
+                       noise.ptr, noise.stride, show_scale, neutral,
+                       dst.ptr, dst.stride, dst.width, dst.height);
 }
 
 } // namespace kernels

@@ -185,8 +185,10 @@ function(qtgmc_apply_host_flags tgt)
         target_compile_options(${tgt} PRIVATE
             "$<$<COMPILE_LANGUAGE:CXX>:/W3;/utf-8;/permissive-;/Zc:__cplusplus;/Zc:preprocessor;/EHsc>")
     else()
-        # -O3 also for RelWithDebInfo (-O2 -g), as before
-        target_compile_options(${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-O3;-Wall;-Wextra>")
+        # -O3 also for RelWithDebInfo (-O2 -g); Debug keeps the compiler default (-O0)
+        target_compile_options(${tgt} PRIVATE
+            "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>"
+            "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-O3>")
     endif()
 endfunction()
 
@@ -288,8 +290,11 @@ qtgmc_apply_host_flags(qtgmc_core)
 if(QTGMC_ACTIVE_BACKEND STREQUAL "ROCM")
     # hip::host -> hip::amdhip64 carries <rocm>/include (no hard-coded /opt/rocm/include)
     target_link_libraries(qtgmc_core PUBLIC hip::host)
+    # -ffast-math implies -ffinite-math-only, under which clang deletes the isfinite() guards of the
+    # motion-vector samplers. nvcc's --use_fast_math only selects FTZ, approximate div/sqrt and FMA
+    # and keeps them. Kernels stay at -O3 in Debug builds too.
     target_compile_options(qtgmc_core PRIVATE
-        "$<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-munsafe-fp-atomics>"
+        "$<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-munsafe-fp-atomics>"
     )
 else()
     target_compile_definitions(qtgmc_core PUBLIC QTGMC_BACKEND_CUDA=1)

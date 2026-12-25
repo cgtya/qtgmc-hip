@@ -158,11 +158,82 @@ const char* pixel_format_name(PixelFormat f) {
     return "unknown";
 }
 
+namespace {
+
+// -1 is the "use the preset default" value of every option that has one
+void check_int(const char* opt, int v, int lo, int hi, bool has_auto = true) {
+    if ((v >= lo && v <= hi) || (has_auto && v == -1)) return;
+    throw std::invalid_argument(std::string("QTGMC: ") + opt + " must be " + std::to_string(lo) + ".." +
+                                std::to_string(hi) + " (got " + std::to_string(v) + ")");
+}
+
+void check_float(const char* opt, float v, bool non_negative, bool has_auto = false) {
+    if (std::isfinite(v) && (!non_negative || v >= 0.0f || (has_auto && v == -1.0f))) return;
+    std::ostringstream os;
+    os << "QTGMC: " << opt << " must be " << (non_negative ? "a finite number >= 0" : "finite")
+       << " (got " << v << ")";
+    throw std::invalid_argument(os.str());
+}
+
+void check_rep(const char* opt, int v) {
+    // ED = 0..7, or ED * 10 + OD (QTGMC: every OD above 2 selects the same strongest over-dilation)
+    if (v >= -1 && (v <= 7 || (v >= 10 && v <= 79))) return;
+    throw std::invalid_argument(std::string("QTGMC: ") + opt + " must be 0..7, or 10..79 for ED * 10 + OD (got " +
+                                std::to_string(v) + ")");
+}
+
+} // namespace
+
+// Rejects values that would otherwise be clamped or replaced by a default without notice. Runs at the
+// start of every resolve(), so it must also accept already resolved values.
+void QTGMCParams::validate() const {
+    check_int("--tr0", tr0, 0, 2);
+    check_int("--tr1", tr1, 0, 2);
+    check_int("--tr2", tr2, 0, 3);
+    check_rep("--rep0", rep0);
+    check_rep("Rep1", rep1);
+    check_rep("--rep2", rep2);
+    check_int("--nsize", nn_size, 0, 6);
+    check_int("--nns", n_neurons, 0, 4);
+    check_int("--qual", edi_qual, 1, 2, false);
+    check_int("--pscrn", nn_pscrn, 0, 4, false);
+    check_int("--etype", nn_etype, 0, 1, false);
+    check_int("SMode", smode, 0, 2);
+    check_int("SLMode", slmode, 0, 4);
+    check_int("SLRad", slrad, 0, 3);
+    check_int("Sbb", sbb, 0, 3);
+    check_int("SrchClipPP", srch_clip_pp, 0, 3);
+    check_int("ThSCD2", th_scd2, 0, 255, false);
+    check_int("--source-match", source_match, 0, 3, false);
+    check_int("--lossless", lossless, 0, 2, false);
+    check_int("--noise-process", noise_process, 0, 2);
+    check_int("--noise-tr", noise_tr, 0, 2);
+    if (overlap < -1 || search_param < -1) {
+        throw std::invalid_argument("QTGMC: Overlap and SearchParam must be >= 0");
+    }
+
+    check_float("--sharpness", sharpness, true, true);
+    check_float("SOvs", sovs, false);
+    check_float("--svthin", sv_thin, true);
+    check_float("Lambda", lambda, true, true);
+    check_float("ThSAD1", th_sad1, true);
+    check_float("ThSAD2", th_sad2, true);
+    check_float("ThSCD1", th_scd1, true);
+    check_float("--match-enhance", match_enhance, true);
+    check_float("--ez-denoise", ez_denoise, true);
+    check_float("--ez-keep-grain", ez_keep_grain, true);
+    check_float("--sigma", sigma, true, true);
+    check_float("--grain-restore", grain_restore, true, true);
+    check_float("--noise-restore", noise_restore, true, true);
+    check_float("--show-noise", show_noise, true);
+}
+
 void QTGMCParams::resolve() {
     const int p = static_cast<int>(preset);
     if (p < 0 || p > 10) {
         throw std::invalid_argument("Invalid preset enum value");
     }
+    validate();
 
     if (ez_denoise > 0.0f && ez_keep_grain > 0.0f) {
         throw std::invalid_argument("QTGMC: --ez-denoise and --ez-keep-grain cannot be used together");
@@ -227,16 +298,12 @@ void QTGMCParams::resolve() {
     if (tr2 < 0) tr2 = T_TR2[p];
     if (!tr2_user && source_match > 0 && tr2 == 0) tr2 = 1;
 
-    tr0 = std::clamp(tr0, 0, 2);
-    tr1 = std::clamp(tr1, 0, 2);
-    tr2 = std::clamp(tr2, 0, 3);
-
     if (rep0 < 0) rep0 = (tr0 < 1) ? 0 : T_Rep0[p];
     if (rep1 < 0) rep1 = T_Rep1[p];
     if (rep2 < 0) rep2 = T_Rep2[p];
     auto clamp_rep = [](int r) -> int {
         if (r <= 0) return 0;
-        if (r < 10) return std::min(r, 7);
+        if (r < 10) return r;
         int ed = std::clamp(r / 10, 0, 7);
         int od = std::clamp(r % 10, 0, 3);
         return ed * 10 + od;
@@ -278,7 +345,6 @@ void QTGMCParams::resolve() {
     if (smode == 0) sbb = 0;
 
     if (srch_clip_pp < 0) srch_clip_pp = T_PP[p];
-    srch_clip_pp = std::clamp(srch_clip_pp, 0, 3);
     if (subpel < 0)       subpel       = T_SPel[p];
     if (subpel != 1 && subpel != 2 && subpel != 4) {
         throw std::invalid_argument("QTGMC: --subpel must be 1, 2, or 4");
@@ -299,8 +365,6 @@ void QTGMCParams::resolve() {
     if (!std::isfinite(luma_str)) {
         throw std::invalid_argument("QTGMC: --luma-str must be finite");
     }
-    source_match = std::clamp(source_match, 0, 3);
-    lossless     = std::clamp(lossless, 0, 2);
 
     // D3=(c): ME Fusion + SourceMatch did not pass the D3 quality gate (Fusion+SM1 >= SM1 - 0.05 dB),
     // so the combination is rejected instead of silently running a lower-quality path
@@ -338,7 +402,6 @@ void QTGMCParams::resolve() {
         noise_process = 2;
         noise_restore = 1.0f;
     }
-    noise_process = std::clamp(noise_process, 0, 2);
 
     if (grain_restore < 0.0f) {
         if (ez_denoise > 0.0f)         grain_restore = 0.0f;
@@ -362,7 +425,6 @@ void QTGMCParams::resolve() {
         noise_restore   = 0.0f;
         stabilize_noise = false;
     } else {
-        noise_tr = std::clamp(noise_tr, 0, 2);
         if (grain_restore + noise_restore <= 0.0f) {
             stabilize_noise = false;
         }

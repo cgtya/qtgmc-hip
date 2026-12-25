@@ -350,7 +350,8 @@ __global__ void svthin_h_kernel(const float* __restrict__ lossed1, int sl,
         float c = ld_c(lossed1, sl, w, h, xx, y);
         float u = ld_c(lossed1, sl, w, h, xx, y - 1);
         float d = ld_c(lossed1, sl, w, h, xx, y + 1);
-        return (med3(u, c, d) - c) * scale;
+        // vertMedD is a clip centered at range_half in the reference, so it saturates like one
+        return fminf(fmaxf((med3(u, c, d) - c) * scale, -128.0f), 127.0f);
     };
 
     // Horizontal [1, 2, 1] / 4 blur of vertical median difference

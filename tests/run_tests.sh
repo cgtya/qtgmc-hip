@@ -37,6 +37,51 @@ for bad in "--block-size 7" "--block-size 64" "--subpel 3" "--luma-amp 0" "--lum
 done
 pass "CLI/config argument validation"
 
+# Values that used to be clamped, replaced by a default, or half-parsed: [Error] naming the option, rc != 0
+while read -r opt val; do
+    if err="$("$BIN" --benchmark --bench-frames 2 --bench-size 160x96 "$opt" "$val" 2>&1 >/dev/null)"; then
+        fail "Expected failure for: $opt $val"
+    fi
+    grep -q -- "^\[Error\].*$opt" <<<"$err" || fail "$opt $val: no [Error] naming the option: $err"
+done <<'EOF'
+--tr0 3
+--tr1 -2
+--tr2 4
+--tr2 2abc
+--rep0 8
+--rep2 80
+--nsize 7
+--nns -2
+--qual 3
+--pscrn 5
+--etype 2
+--source-match 4
+--lossless 3
+--noise-process 3
+--noise-tr 3
+--sharpness nan
+--svthin inf
+--svthin -1
+--sigma nan
+--ez-denoise nan
+--show-noise nan
+--match-enhance nan
+--luma-str nan
+--crf abc
+--order foo
+--bench-size 0x0
+--bench-size -64x96
+--bench-size 64x1
+--bench-size 64xabc
+--bench-frames 0
+EOF
+pass "Out-of-range, NaN/Inf and malformed option values are rejected"
+
+for size in 1x2 2x2 16x2 17x5 31x33; do
+    "$BIN" --benchmark --bench-frames 3 --bench-size "$size" --preset Slower >/dev/null 2>&1 || fail "tiny size $size"
+done
+pass "Tiny frame sizes (1x2 .. 31x33)"
+
 # 2. Synthetic benchmarks across presets, odd dimensions, border, fusion, denoisers
 "$BIN" --benchmark --bench-frames 4 --bench-size 641x361 --border --preset Fast >/dev/null 2>&1
 pass "Odd dimensions (641x361) + --border"
@@ -61,6 +106,9 @@ pass "EZKeepGrain + StabilizeNoise (NoiseProcess=2, Stab=1)"
 
 "$BIN" --benchmark --bench-frames 4 --bench-size 320x180 --preset Fast --ez-denoise 2.0 --denoiser nlmeans --noise-tr 1 >/dev/null 2>&1
 pass "3D NLMeans denoiser"
+
+"$BIN" --benchmark --bench-frames 4 --bench-size 320x180 --preset Placebo --rep0 14 --rep2 21 --svthin 0.7 >/dev/null 2>&1
+pass "Placebo (SLRad=3, Sbb=3) + Rep0=14 + Rep2=21 + SVThin"
 
 # 3. Effective [Config] regressions (preset defaults & explicit overrides)
 # H3: RepYadif is a distinct EDI mode (UltraFast default); Yadif stays plain Yadif
@@ -112,6 +160,7 @@ run_bench --edi NNEDI3 --nnedi3-weights /nonexistent --source-match 2
 # T2: main EDI needs no weights -> MatchEdi2 NNEDI3 falls back to EDI with a [Warning], run succeeds
 run_bench --edi EDI --nnedi3-weights /nonexistent --source-match 2 --preset Slower
 [[ "$BENCH_RC" -eq 0 ]] || fail "T2 EDI + SM2 w/o weights: rc=$BENCH_RC :: $BENCH_ERR"
+grep -q '^\[Config\].*MatchEdi2=EDI' <<<"$BENCH_ERR" || fail "T2: [Config] must show the MatchEdi2 in use: $BENCH_ERR"
 grep -q '^\[Warning\].*MatchEdi2 falls back from NNEDI3 to EDI' <<<"$BENCH_ERR" \
     || fail "T2 EDI + SM2 w/o weights: missing MatchEdi2 -> EDI [Warning]: $BENCH_ERR"
 pass "Missing NNEDI3 weights: main NNEDI3 -> [Error] only; T2 --edi EDI -> MatchEdi2 EDI fallback [Warning], rc=0"
@@ -158,6 +207,48 @@ if command -v ffmpeg >/dev/null; then
         ge "$post" 41.5  || fail "D-4 $p: first post-cut frames PSNR ${post} < 41.5 dB"
         pass "D-4 TR0 scene cut ($p): stable=${stable} pre-cut=${pre} (drop ${drop} <= 1.1 dB) post-cut=${post} >= 41.5 dB"
     done
+fi
+
+# 4b. Damaged input and encoder selection
+if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then
+    GOOD="$TMPDIR/good.y4m"; BAD="$TMPDIR/bad.y4m"; BAD_OUT="$TMPDIR/bad_out.y4m"
+    ffmpeg -v error -y -f lavfi -i "testsrc2=s=160x96:r=25,format=yuv420p" -frames:v 6 -f yuv4mpegpipe "$GOOD"
+    count_frames() { ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$1"; }
+    # expect_input_error <label> <input> <message>: rc != 0 and an [Error] with the message
+    expect_input_error() {
+        local err
+        if err="$("$BIN" -i "$2" -o "$BAD_OUT" --preset Fast 2>&1 >/dev/null)"; then fail "$1: rc=0"; fi
+        grep -q "^\[Error\].*$3" <<<"$err" || fail "$1: expected '$3' in: $err"
+    }
+    head -c "$(( $(stat -c %s "$GOOD") - 5000 ))" "$GOOD" > "$BAD"
+    expect_input_error "Truncated Y4M" "$BAD" "truncated inside frame 6"
+    [[ "$(count_frames "$BAD_OUT")" == 10 ]] || fail "Truncated Y4M: the 5 complete frames were not delivered"
+    { cat "$GOOD"; echo "GARBAGE"; } > "$BAD"
+    expect_input_error "Corrupt Y4M frame marker" "$BAD" "no FRAME marker after frame 6"
+    head -c 100000 /dev/zero > "$BAD"
+    expect_input_error "Oversized Y4M header" "$BAD" "header line longer"
+    pass "Damaged Y4M: truncated frame, bad marker and oversized header -> [Error], complete frames kept"
+
+    if "$BIN" -i "$GOOD" -o "$TMPDIR/enc8.mkv" --preset Draft >/dev/null 2>&1; then
+        ffmpeg -v error -y -f lavfi -i "testsrc2=s=160x96:r=25,format=yuv420p12le" -frames:v 3 -strict -1 -f yuv4mpegpipe "$BAD"
+        "$BIN" -i "$BAD" -o "$TMPDIR/enc12.mkv" --preset Draft >/dev/null 2>&1 || fail "12-bit input: default encoder failed"
+        got="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,pix_fmt -of csv=p=0 "$TMPDIR/enc12.mkv")"
+        [[ "$got" == "ffv1,yuv420p12le" ]] || fail "12-bit default encoder: expected ffv1,yuv420p12le, got $got"
+        if err="$("$BIN" -i "$BAD" -o "$TMPDIR/enc12b.mkv" --codec libx264 --preset Draft 2>&1 >/dev/null)"; then
+            fail "12-bit --codec libx264: expected rejection"
+        fi
+        grep -q "^\[Error\].*does not support yuv420p12le" <<<"$err" || fail "12-bit --codec libx264: $err"
+        pass "Encoder pixel formats: 12-bit falls back to ffv1, explicit libx264 is rejected by name"
+
+        # Corrupt packets in the middle of a stream: skipped with a warning, the rest is still processed
+        ffmpeg -v error -y -f lavfi -i "testsrc2=s=160x96:r=25,format=yuv420p" -frames:v 48 -c:v libx264 -g 6 \
+            -bsf:v "noise=amount=if(between(n\,20\,27)\,3\,0)" "$TMPDIR/cut.mkv"
+        err="$("$BIN" -i "$TMPDIR/cut.mkv" -o "$BAD_OUT" --preset Draft 2>&1 >/dev/null)" || fail "Damaged FFmpeg input: rc != 0: $err"
+        grep -q "^\[Warning\] FFmpeg:" <<<"$err" || fail "Damaged FFmpeg input: no [Warning] in: $err"
+        got="$(count_frames "$BAD_OUT")"
+        (( got > 48 && got < 96 )) || fail "Damaged FFmpeg input: expected 49..95 of 96 frames, got $got"
+        pass "Damaged FFmpeg input: corrupt packets skipped with a [Warning] ($got of 96 frames)"
+    fi
 fi
 
 # 5. Real video quality & metadata regression checks (if sibling testvid_outputs exists)

@@ -76,12 +76,12 @@ void launch_keep_only_bob_shimmer_fixes(const GpuPlane& input, const GpuPlane& r
 //   apply_luma_rebuild (luma plane): Str/Amp dark-scene boost curve; with tv_range the input is
 //     treated as TV levels (16..235) and expanded to PC levels ((x-16)/219, *256).
 //   apply_chroma_expand (chroma planes, ChromaMotion && tv_range): TV->PC chroma expansion
-//     (x - 128) * 128/112 + 128.
+//     (x - neutral) * 128/112 + neutral, neutral = VideoFormat::neutral_level().
 void launch_srch_clip_pp(const GpuPlane& repair0, const GpuPlane& bobbed,
                          GpuPlane& dst, GpuPlane& tmp, int pp_mode,
                          float luma_str, float luma_amp, bool apply_luma_rebuild,
                          hipStream_t stream, bool tv_range = false,
-                         bool apply_chroma_expand = false);
+                         bool apply_chroma_expand = false, float neutral = 128.0f);
 
 // Build multi-scale 2x2 Gaussian/Box downsample pyramid (levels 1..num_levels-1)
 void launch_build_pyramid(const GpuPlane& base, GpuPyramid& pyr, hipStream_t stream);
@@ -220,8 +220,8 @@ void launch_stabilize_noise(const GpuPlane& noise_curr, const GpuPlane& noise_mc
 void launch_restore_noise(const GpuPlane& base, const GpuPlane& noise,
                           float scale, GpuPlane& dst, hipStream_t stream);
 
-// Diagnostic ShowNoise visualization: dst = clamp(128 + show_scale * noise, 0, 255)
-void launch_show_noise(const GpuPlane& noise, float show_scale,
+// Diagnostic ShowNoise visualization: dst = clamp(neutral + show_scale * noise, 0, 255)
+void launch_show_noise(const GpuPlane& noise, float show_scale, float neutral,
                        GpuPlane& dst, hipStream_t stream);
 
 // ---- M_QTGMC Multi-Pass ME Fusion ----

@@ -1,6 +1,8 @@
 #include "qtgmc_gpu_api.hpp"
 
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iomanip>
@@ -95,6 +97,27 @@ static void print_usage(const char* prog) {
         "  -h, --help                Show this help message\n";
 }
 
+// The whole value must be a number: std::stoi / std::stof alone accept "2abc" and report "stoi" on "abc"
+static int parse_int(const std::string& opt, const std::string& v) {
+    size_t used = 0;
+    int out = 0;
+    try { out = std::stoi(v, &used); } catch (const std::exception&) { used = 0; }
+    if (used == 0 || used != v.size()) {
+        throw std::invalid_argument(opt + " expects an integer, got '" + v + "'");
+    }
+    return out;
+}
+
+static float parse_float(const std::string& opt, const std::string& v) {
+    size_t used = 0;
+    float out = 0.0f;
+    try { out = std::stof(v, &used); } catch (const std::exception&) { used = 0; }
+    if (used == 0 || used != v.size() || !std::isfinite(out)) {
+        throw std::invalid_argument(opt + " expects a finite number, got '" + v + "'");
+    }
+    return out;
+}
+
 static void print_gpu_info(int device_id) {
     hipDeviceProp_t prop{};
     HIP_CHECK(hipGetDeviceProperties(&prop, device_id));
@@ -168,6 +191,14 @@ static int qtgmc_main(int argc, char** argv) {
             if (i + 1 >= argc) throw std::invalid_argument(std::string("Missing value for ") + argv[i]);
             return argv[++i];
         };
+        auto int_val = [&](int& i) {
+            const std::string opt = argv[i];
+            return parse_int(opt, need_val(i));
+        };
+        auto float_val = [&](int& i) {
+            const std::string opt = argv[i];
+            return parse_float(opt, need_val(i));
+        };
 
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
@@ -181,14 +212,15 @@ static int qtgmc_main(int argc, char** argv) {
             } else if (arg == "--codec") {
                 codec_name = need_val(i);
             } else if (arg == "--crf") {
-                crf = std::stoi(need_val(i));
+                crf = int_val(i);
             } else if (arg == "--order") {
                 std::string o = need_val(i);
                 if (o == "tff" || o == "TFF")      params.field_order = FieldOrder::TFF;
                 else if (o == "bff" || o == "BFF") params.field_order = FieldOrder::BFF;
-                else                               params.field_order = FieldOrder::Auto;
+                else if (o == "auto" || o == "AUTO") params.field_order = FieldOrder::Auto;
+                else throw std::invalid_argument("--order must be auto, tff, or bff (got '" + o + "')");
             } else if (arg == "--fps-divisor") {
-                params.fps_divisor = std::stoi(need_val(i));
+                params.fps_divisor = int_val(i);
             } else if (arg == "--preset") {
                 params.preset = parse_preset(need_val(i));
             } else if (arg == "--edi") {
@@ -197,41 +229,41 @@ static int qtgmc_main(int argc, char** argv) {
             } else if (arg == "--nnedi3-weights") {
                 params.nnedi3_weights_path = need_val(i);
             } else if (arg == "--nsize") {
-                params.nn_size = std::stoi(need_val(i));
+                params.nn_size = int_val(i);
             } else if (arg == "--nns") {
-                params.n_neurons = std::stoi(need_val(i));
+                params.n_neurons = int_val(i);
             } else if (arg == "--qual") {
-                params.edi_qual = std::stoi(need_val(i));
+                params.edi_qual = int_val(i);
             } else if (arg == "--pscrn") {
-                params.nn_pscrn = std::stoi(need_val(i));
+                params.nn_pscrn = int_val(i);
             } else if (arg == "--etype") {
-                params.nn_etype = std::stoi(need_val(i));
+                params.nn_etype = int_val(i);
             } else if (arg == "--tr0") {
-                params.tr0 = std::stoi(need_val(i));
+                params.tr0 = int_val(i);
             } else if (arg == "--tr1") {
-                params.tr1 = std::stoi(need_val(i));
+                params.tr1 = int_val(i);
             } else if (arg == "--tr2") {
-                params.tr2 = std::stoi(need_val(i));
+                params.tr2 = int_val(i);
             } else if (arg == "--rep0") {
-                params.rep0 = std::stoi(need_val(i));
+                params.rep0 = int_val(i);
             } else if (arg == "--rep2") {
-                params.rep2 = std::stoi(need_val(i));
+                params.rep2 = int_val(i);
             } else if (arg == "--sharpness") {
-                params.sharpness = std::stof(need_val(i));
+                params.sharpness = float_val(i);
             } else if (arg == "--svthin") {
-                params.sv_thin = std::stof(need_val(i));
+                params.sv_thin = float_val(i);
             } else if (arg == "--luma-str") {
-                params.luma_str = std::stof(need_val(i));
+                params.luma_str = float_val(i);
             } else if (arg == "--luma-amp") {
-                params.luma_amp = std::stof(need_val(i));
+                params.luma_amp = float_val(i);
             } else if (arg == "--refine-motion") {
                 params.refine_motion = true;
             } else if (arg == "--subpel") {
-                params.subpel = std::stoi(need_val(i));
+                params.subpel = int_val(i);
             } else if (arg == "--block-size") {
-                params.block_size = std::stoi(need_val(i));
+                params.block_size = int_val(i);
             } else if (arg == "--source-match") {
-                params.source_match = std::stoi(need_val(i));
+                params.source_match = int_val(i);
             } else if (arg == "--match-preset") {
                 const Preset mp = parse_preset(need_val(i));
                 if (mp == Preset::Draft) {
@@ -257,26 +289,26 @@ static int qtgmc_main(int argc, char** argv) {
                 }
                 params.match_tr2 = std::stoi(v);
             } else if (arg == "--match-enhance") {
-                params.match_enhance = std::stof(need_val(i));
+                params.match_enhance = float_val(i);
             } else if (arg == "--lossless") {
-                params.lossless = std::stoi(need_val(i));
+                params.lossless = int_val(i);
             } else if (arg == "--border") {
                 params.border = true;
             } else if (arg == "--ez-denoise") {
-                params.ez_denoise = std::stof(need_val(i));
+                params.ez_denoise = float_val(i);
             } else if (arg == "--ez-keep-grain") {
-                params.ez_keep_grain = std::stof(need_val(i));
+                params.ez_keep_grain = float_val(i);
             } else if (arg == "--noise-process") {
-                params.noise_process = std::stoi(need_val(i));
+                params.noise_process = int_val(i);
             } else if (arg == "--noise-preset") {
                 params.noise_preset = parse_noise_preset(need_val(i));
             } else if (arg == "--denoiser") {
                 params.denoiser = parse_denoiser(need_val(i));
                 params.denoiser_override = true;
             } else if (arg == "--sigma") {
-                params.sigma = std::stof(need_val(i));
+                params.sigma = float_val(i);
             } else if (arg == "--noise-tr") {
-                params.noise_tr = std::stoi(need_val(i));
+                params.noise_tr = int_val(i);
             } else if (arg == "--denoise-mc") {
                 params.denoise_mc = true;
                 params.denoise_mc_override = true;
@@ -286,20 +318,20 @@ static int qtgmc_main(int argc, char** argv) {
             } else if (arg == "--chroma-noise") {
                 params.chroma_noise = true;
             } else if (arg == "--grain-restore") {
-                params.grain_restore = std::stof(need_val(i));
+                params.grain_restore = float_val(i);
             } else if (arg == "--noise-restore") {
-                params.noise_restore = std::stof(need_val(i));
+                params.noise_restore = float_val(i);
             } else if (arg == "--stabilize-noise") {
                 params.stabilize_noise = true;
                 params.stabilize_noise_override = true;
             } else if (arg == "--show-noise") {
-                params.show_noise = std::stof(need_val(i));
+                params.show_noise = float_val(i);
             } else if (arg == "--me-fusion") {
                 params.me_fusion = parse_me_fusion(need_val(i));
             } else if (arg == "--fusion-mode") {
                 params.fusion_mode = parse_fusion_mode(need_val(i));
             } else if (arg == "--device") {
-                device_id = std::stoi(need_val(i));
+                device_id = int_val(i);
             } else if (arg == "--profile") {
                 profile = true;
             } else if (arg == "--benchmark") {
@@ -309,10 +341,16 @@ static int qtgmc_main(int argc, char** argv) {
                 auto xpos = sz.find('x');
                 if (xpos == std::string::npos) xpos = sz.find('X');
                 if (xpos == std::string::npos) throw std::invalid_argument("Invalid --bench-size, use WxH");
-                bench_w = std::stoi(sz.substr(0, xpos));
-                bench_h = std::stoi(sz.substr(xpos + 1));
+                bench_w = parse_int(arg, sz.substr(0, xpos));
+                bench_h = parse_int(arg, sz.substr(xpos + 1));
+                if (bench_w < 1 || bench_h < 2) {
+                    throw std::invalid_argument("--bench-size needs a width >= 1 and a height >= 2 (got '" + sz + "')");
+                }
             } else if (arg == "--bench-frames") {
-                bench_frames = std::stoi(need_val(i));
+                bench_frames = int_val(i);
+                if (bench_frames < 1 || bench_frames > INT_MAX / 2) {
+                    throw std::invalid_argument("--bench-frames must be >= 1");
+                }
             } else {
                 throw std::invalid_argument("Unknown option: " + arg);
             }
@@ -333,7 +371,10 @@ static int qtgmc_main(int argc, char** argv) {
             std::cerr << "[Warning] nnedi3_weights.bin not found: SourceMatch MatchEdi2 falls back from "
                          "NNEDI3 to EDI (pass --nnedi3-weights <path> or --match-edi2 <mode>)\n";
         }
-        std::cerr << "[Config] " << params.summary() << "\n";
+        // Printed once the pipeline exists: its constructor may still replace MatchEdi2 (unusable weights)
+        auto print_config = [](const QtgmcPipeline& pipe) {
+            std::cerr << "[Config] " << pipe.params().summary() << "\n";
+        };
 
         if (benchmark) {
             VideoFormat fmt;
@@ -344,11 +385,12 @@ static int qtgmc_main(int argc, char** argv) {
             fmt.fmt     = PixelFormat::YUV420P;
             fmt.order   = (params.field_order == FieldOrder::BFF) ? FieldOrder::BFF : FieldOrder::TFF;
 
+            QtgmcPipeline pipe(fmt, params, profile, device_id);
+            print_config(pipe);
             std::cerr << "[Benchmark] " << fmt.width << "x" << fmt.height
                       << " YUV420P, " << bench_frames << " interlaced frames ("
                       << (bench_frames * 2 / params.fps_divisor) << " output frames)...\n";
 
-            QtgmcPipeline pipe(fmt, params, profile, device_id);
             PipelineStats st = pipe.run_benchmark(bench_frames);
             print_profile(st, profile);
             return 0;
@@ -376,8 +418,10 @@ static int qtgmc_main(int argc, char** argv) {
                   << " fps (" << in_fmt.bit_depth() << "-bit, "
                   << (in_fmt.order == FieldOrder::BFF ? "BFF" : "TFF") << ")\n";
 
-        auto writer = VideoWriter::open(output_path, out_fmt, codec_name, crf);
+        // Pipeline first: a rejected size or setting must not leave an empty output file behind
         QtgmcPipeline pipe(in_fmt, params, profile, device_id);
+        print_config(pipe);
+        auto writer = VideoWriter::open(output_path, out_fmt, codec_name, crf);
 
         struct ScopedPinnedFrame {
             PinnedHostFrame frame;
@@ -393,7 +437,18 @@ static int qtgmc_main(int argc, char** argv) {
             writer->write_frame(out_frame);
         };
 
-        while (reader->read_frame(host_in.frame)) {
+        // A damaged input still delivers every frame read before the damage, then exits with an error
+        std::string read_error;
+        auto read_next = [&]() {
+            try {
+                return reader->read_frame(host_in.frame);
+            } catch (const std::exception& e) {
+                read_error = e.what();
+                return false;
+            }
+        };
+
+        while (read_next()) {
             pipe.push_interlaced_frame(host_in.frame, on_out);
             in_frames++;
             if ((in_frames % 50) == 0) {
@@ -414,6 +469,10 @@ static int qtgmc_main(int argc, char** argv) {
         st.ms_total_wall = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (in_frames >= 50) std::cerr << "\n";
         print_profile(st, profile);
+        if (!read_error.empty()) {
+            throw std::runtime_error(read_error + " (output holds the " + std::to_string(in_frames) +
+                                     " input frames read before it)");
+        }
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "[Error] " << e.what() << "\n";
