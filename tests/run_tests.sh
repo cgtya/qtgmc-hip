@@ -7,6 +7,7 @@ trap 'rm -rf "$TMPDIR"' EXIT
 SECONDS=0
 
 pass() { echo "[PASS] $1"; }
+skip() { echo "[SKIP] $1"; }
 fail() { echo "[FAIL] $1" >&2; exit 1; }
 
 # Effective configuration line ("[Config] ...") printed by a tiny synthetic benchmark run
@@ -35,7 +36,9 @@ for bad in "--block-size 7" "--block-size 64" "--subpel 3" "--luma-amp 0" "--lum
         fail "Expected failure for invalid args: $bad"
     fi
 done
-pass "CLI/config argument validation"
+"$BIN" --benchmark --bench-frames 2 --bench-size 160x96 --preset Draft --order Bff >/dev/null 2>&1 \
+    || fail "Expected case-insensitive --order Bff to succeed"
+pass "CLI/config argument validation and case-insensitive --order"
 
 # Values that used to be clamped, replaced by a default, or half-parsed: [Error] naming the option, rc != 0
 while read -r opt val; do
@@ -60,6 +63,7 @@ done <<'EOF'
 --noise-process 3
 --noise-tr 3
 --sharpness nan
+--sharpness 1.5foo
 --svthin inf
 --svthin -1
 --sigma nan
@@ -182,6 +186,63 @@ for args in "--preset Slower --source-match 1 --tr1 0" "--preset Slower --source
 done
 pass "SourceMatch B1 (SM1 --tr1 0) and H5+SM3 (--tr2 0) run cleanly"
 
+# 3c. CLI I/O safety & Y4M metadata regression tests (no ffmpeg or external clips required)
+make_synth_y4m() {
+    local dst="$1" hdr="$2" nframes="$3"
+    python3 - "$dst" "$hdr" "$nframes" <<'PY'
+import sys
+dst, hdr, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+w, h = 64, 64
+with open(dst, "wb") as fp:
+    fp.write((hdr + "\n").encode("ascii"))
+    for f in range(n):
+        fp.write(b"FRAME\n")
+        y = bytes([((x + y + f * 7) % 200) + 20 for y in range(h) for x in range(w)])
+        uv = bytes([128] * ((w // 2) * (h // 2)))
+        fp.write(y + uv + uv)
+PY
+}
+
+M2_IN="$TMPDIR/m2_in.y4m"
+make_synth_y4m "$M2_IN" "YUV4MPEG2 W64 H64 F25:1 It A1:1 C420mpeg2" 2
+M2_MD5="$(md5sum < "$M2_IN")"
+
+# M2a: Same input and output path (direct + symlink) must fail without truncating source
+if "$BIN" -i "$M2_IN" -o "$M2_IN" --preset Draft >/dev/null 2>&1; then
+    fail "M2: same input/output path unexpectedly succeeded"
+fi
+[[ "$(md5sum < "$M2_IN")" == "$M2_MD5" ]] || fail "M2: direct same-path run modified input file!"
+ln -s "$M2_IN" "$TMPDIR/m2_link.y4m"
+if "$BIN" -i "$M2_IN" -o "$TMPDIR/m2_link.y4m" --preset Draft >/dev/null 2>&1; then
+    fail "M2: symlinked same input/output path unexpectedly succeeded"
+fi
+[[ "$(md5sum < "$M2_IN")" == "$M2_MD5" ]] || fail "M2: symlink same-path run modified input file!"
+
+# M2b: Pipeline validation failure must not create or truncate the output path
+M2_NOOUT="$TMPDIR/m2_must_not_exist.y4m"
+if "$BIN" -i "$M2_IN" -o "$M2_NOOUT" --edi NNEDI3 --nnedi3-weights /nonexistent >/dev/null 2>&1; then
+    fail "M2: missing weights run unexpectedly succeeded"
+fi
+[[ ! -e "$M2_NOOUT" ]] || fail "M2: output file was created despite pipeline initialization failure"
+pass "M2: same input/output path rejected (direct + symlink) and output not opened before pipeline init"
+
+# L1 & L5: Y4M XCOLORRANGE=FULL/LIMITED and 420jpeg/420paldv chroma siting preserved on round-trip
+L1_FULL="$TMPDIR/l1_full.y4m"; L1_LIM="$TMPDIR/l1_lim.y4m"; L5_PAL="$TMPDIR/l5_pal.y4m"
+make_synth_y4m "$L1_FULL" "YUV4MPEG2 W64 H64 F25:1 It A1:1 C420jpeg XCOLORRANGE=FULL" 3
+make_synth_y4m "$L1_LIM"  "YUV4MPEG2 W64 H64 F25:1 It A1:1 C420jpeg XCOLORRANGE=LIMITED" 3
+make_synth_y4m "$L5_PAL"  "YUV4MPEG2 W64 H64 F25:1 It A1:1 C420paldv" 2
+"$BIN" -i "$L1_FULL" -o "$TMPDIR/l1_full_out.y4m" --preset Fast >/dev/null 2>&1 || fail "L1 full run failed"
+"$BIN" -i "$L1_LIM"  -o "$TMPDIR/l1_lim_out.y4m"  --preset Fast >/dev/null 2>&1 || fail "L1 limited run failed"
+"$BIN" -i "$L5_PAL"  -o "$TMPDIR/l5_pal_out.y4m"  --preset Draft >/dev/null 2>&1 || fail "L5 paldv run failed"
+HDR_FULL="$(head -n 1 "$TMPDIR/l1_full_out.y4m")"
+HDR_LIM="$(head -n 1 "$TMPDIR/l1_lim_out.y4m")"
+HDR_PAL="$(head -n 1 "$TMPDIR/l5_pal_out.y4m")"
+grep -q "XCOLORRANGE=FULL"    <<<"$HDR_FULL" || fail "L1: missing XCOLORRANGE=FULL in: $HDR_FULL"
+grep -q "XCOLORRANGE=LIMITED" <<<"$HDR_LIM"  || fail "L1: missing XCOLORRANGE=LIMITED in: $HDR_LIM"
+grep -q "C420jpeg"            <<<"$HDR_FULL" || fail "L5: C420jpeg not preserved in: $HDR_FULL"
+grep -q "C420paldv"           <<<"$HDR_PAL"  || fail "L5: C420paldv not preserved in: $HDR_PAL"
+pass "L1 & L5: Y4M XCOLORRANGE=FULL/LIMITED and C420jpeg/C420paldv chroma siting preserved"
+
 # 4. D-4: TR0 frame-level scene-change detection (28/255) on a synthetic hard cut.
 # Static progressive content (8 dark + 8 bright frames, flagged TFF) -> the ideal output is the
 # source frame doubled. Without TR0 SCD the binomial-smoothed search clip blends the bright scene
@@ -207,6 +268,8 @@ if command -v ffmpeg >/dev/null; then
         ge "$post" 41.5  || fail "D-4 $p: first post-cut frames PSNR ${post} < 41.5 dB"
         pass "D-4 TR0 scene cut ($p): stable=${stable} pre-cut=${pre} (drop ${drop} <= 1.1 dB) post-cut=${post} >= 41.5 dB"
     done
+else
+    skip "D-4 TR0 scene cut (ffmpeg not found)"
 fi
 
 # 4b. Damaged input and encoder selection
@@ -238,7 +301,11 @@ if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then
             fail "12-bit --codec libx264: expected rejection"
         fi
         grep -q "^\[Error\].*does not support yuv420p12le" <<<"$err" || fail "12-bit --codec libx264: $err"
-        pass "Encoder pixel formats: 12-bit falls back to ffv1, explicit libx264 is rejected by name"
+        ffmpeg -v error -y -f lavfi -i "testsrc2=s=160x96:r=25,format=yuv420p16le" -frames:v 3 -strict -1 -f yuv4mpegpipe "$BAD"
+        "$BIN" -i "$BAD" -o "$TMPDIR/enc16.mkv" --preset Draft >/dev/null 2>&1 || fail "16-bit input: default encoder failed"
+        got="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,pix_fmt -of csv=p=0 "$TMPDIR/enc16.mkv")"
+        [[ "$got" == "ffv1,yuv420p16le" ]] || fail "16-bit default encoder: expected ffv1,yuv420p16le, got $got"
+        pass "Encoder pixel formats: 12-bit and 16-bit fall back to ffv1, explicit libx264 is rejected by name"
 
         # Corrupt packets in the middle of a stream: skipped with a warning, the rest is still processed
         ffmpeg -v error -y -f lavfi -i "testsrc2=s=160x96:r=25,format=yuv420p" -frames:v 48 -c:v libx264 -g 6 \
@@ -248,7 +315,11 @@ if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then
         got="$(count_frames "$BAD_OUT")"
         (( got > 48 && got < 96 )) || fail "Damaged FFmpeg input: expected 49..95 of 96 frames, got $got"
         pass "Damaged FFmpeg input: corrupt packets skipped with a [Warning] ($got of 96 frames)"
+    else
+        skip "Encoder selection and damaged FFmpeg input (CLI built without FFmpeg)"
     fi
+else
+    skip "Damaged input and encoder selection (ffmpeg or ffprobe not found)"
 fi
 
 # 5. Real video quality & metadata regression checks (if sibling testvid_outputs exists)
@@ -381,12 +452,16 @@ if [[ -f "$IN" && -f "$GT" ]] && command -v ffmpeg >/dev/null && command -v ffpr
     echo "$META" | grep -q "r_frame_rate=15/1"        || fail "fps-divisor=2 rate wrong: $META"
     pass "Metadata preservation & same-rate fps-divisor=2"
 
-    # Verify 10-bit Y4M pipe round-trip
+    # Verify 10-bit Y4M pipe round-trip (header + exact frame count + pixel format)
     OUT_Y4M="$TMPDIR/out10.y4m"
     ffmpeg -v error -i "$IN" -frames:v 4 -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe - \
         | "$BIN" -i - -o "$OUT_Y4M" --preset Fast >/dev/null 2>&1
-    head -c 64 "$OUT_Y4M" | grep -q "C420p10" || fail "10-bit Y4M header mismatch"
-    pass "10-bit Y4M pipe round-trip"
+    head -n 1 "$OUT_Y4M" | grep -q "C420p10" || fail "10-bit Y4M header mismatch"
+    Y4M10_INFO="$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=pix_fmt,nb_read_frames -of csv=p=0 "$OUT_Y4M")"
+    grep -q "yuv420p10le,8" <<<"$Y4M10_INFO" || fail "10-bit Y4M round-trip expected yuv420p10le,8 got: $Y4M10_INFO"
+    pass "10-bit Y4M pipe round-trip ($Y4M10_INFO)"
+else
+    skip "Real-clip PSNR & metadata regression checks (missing $IN, $GT, ffmpeg, or ffprobe)"
 fi
 
 echo "=== ALL TESTS PASSED (${SECONDS} s) ==="

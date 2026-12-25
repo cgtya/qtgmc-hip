@@ -33,14 +33,14 @@ For the complete CLI flag reference, VapourSynth parameter mapping, preset table
 
 ### Noise Processing and Grain Preservation
 
-- **Modes and Shortcuts:** `NoiseProcess 1` (denoise before deinterlacing) and `NoiseProcess 2` (extract before deinterlacing, restore after), with `--ez-denoise` and `--ez-keep-grain` shortcuts.
+- **Modes and Shortcuts:** `NoiseProcess 1` (denoise the spatially interpolated clip before temporal deinterlacing) and `NoiseProcess 2` (extract noise before temporal deinterlacing, restore after), with `--ez-denoise` and `--ez-keep-grain` shortcuts.
 - **GPU Denoisers:** `fft3d` (3D-FFT Wiener), `dfttest` (3D-DFT), and `nlmeans` (3D spatiotemporal Non-Local Means), supporting temporal radii `T = 1, 3, 5` (`--noise-tr 0|1|2`), `--denoise-mc`, `--chroma-noise`, `--stabilize-noise`, and `--show-noise`.
 - **Clean Source References:** Under `NoiseProcess=1`, both `--source-match` and `--lossless` reference the denoised clip so removed noise is not re-injected.
 
 ### Presets, Native I/O, and Dual GPU Backends
 
 - **Full Preset Ladder:** All 11 standard QTGMC presets (`Placebo`, `VerySlow`, `Slower`, `Slow`, `Medium`, `Fast`, `Faster`, `VeryFast`, `SuperFast`, `UltraFast`, `Draft`), defaulting to `Slower` (with `Placebo` and `VerySlow` defaulting to `NoiseProcess=2`, disable via `--noise-process 0`).
-- **32-bit Float Pipeline and Native I/O:** Supports `yuv420p`, `yuv422p`, and `yuv444p` at **8-bit, 10-bit, 12-bit, and 16-bit** through direct FFmpeg container I/O (preserving color primaries, transfer curve, matrix, range, chroma location, and SAR) and `.y4m` / stdin-stdout (`-`) pipes.
+- **32-bit Float Pipeline and Native I/O:** Supports `yuv420p`, `yuv422p`, and `yuv444p` at **8-bit, 10-bit, 12-bit, and 16-bit** through direct FFmpeg container I/O (video only; preserves color primaries, transfer curve, matrix, range, chroma location, and SAR; audio, subtitles, and VFR timestamps are not copied) and `.y4m` / stdin-stdout (`-`) pipes (preserving `XCOLORRANGE=FULL`/`LIMITED` and 4:2:0 chroma siting).
 - **ROCm/HIP and CUDA:** Shared `src/kernels/*.hip` codebase compiles natively for **AMD ROCm/HIP** (RDNA 1 through RDNA 4 on Linux, RDNA 2 through RDNA 4 on Windows) and **NVIDIA CUDA** (Turing SM 7.5 through Hopper/Blackwell via PTX forward compatibility).
 - **Linux and Windows:** One CMake project builds both backends on both platforms. Windows builds handle non-ASCII UTF-8 file and plugin paths at runtime, binary-mode Y4M pipes, and a portable install layout for VapourSynth.
 
@@ -189,7 +189,7 @@ Instead of `LoadPlugin`, autoload the plugin: on Linux, install it with `cmake -
 
 ## Pipeline Overview
 
-Frames stay resident in VRAM inside a sliding-window ring buffer across all stages, while double-buffered pinned host memory and a dedicated transfer stream (`transfer_stream_`) overlap H2D and D2H transfers with GPU compute (`compute_stream_`):
+Frames stay resident in VRAM inside a sliding-window ring buffer across all stages, while double-buffered raw VRAM staging buffers, pinned host output buffers, and a dedicated transfer stream (`transfer_stream_`) overlap async D2H transfers with GPU compute (`compute_stream_`):
 
 ```text
 Host Input (FFmpeg / Y4M)
@@ -235,7 +235,7 @@ qtgmc-hip/
 │       ├── denoise.hip          # 3D-FFT Wiener, 3D-DFT, 3D NLMeans, grain/noise stabilization
 │       └── me_fusion.hip        # Multi-branch pixel fusion (mostdiff, median, adaptive)
 └── tests/
-    ├── run_tests.sh         # 42-check CLI regression test suite
+    ├── run_tests.sh         # 44-check CLI regression test suite
     └── vs/
         ├── test_vs_plugin.py    # 136-check VapourSynth plugin suite (cross-platform entry point)
         ├── run_vs_tests.sh      # Linux runner
@@ -257,14 +257,14 @@ Representative GPU throughput measured with `--benchmark --preset Slower` on an 
 
 ## Testing
 
-Run the automated regression suite (42 checks total) against either build:
+Run the automated regression suite (44 checks total) against either build:
 
 ```bash
 tests/run_tests.sh                         # Default ROCm build (./build/qtgmc-hip)
 tests/run_tests.sh ./build-cuda/qtgmc-hip  # CUDA build
 ```
 
-- **Standalone and FFmpeg checks (23):** CLI validation, rejection of out-of-range, NaN and malformed values, frame sizes from 1x2 up, odd dimensions with `--border`, `RefineMotion` + QPEL, `ME Fusion`, GPU denoisers (`DenoiseMC`, `EZKeepGrain` + `StabilizeNoise`, 3D `NLMeans`), `[Config]` and `[Ring]` regressions, `SourceMatch` rejections and missing-weights fallback, synthetic `TR0` scene-cut detection, damaged Y4M and FFmpeg inputs, and default encoder selection by pixel format.
+- **Standalone and FFmpeg checks (25):** CLI validation, rejection of out-of-range, NaN and malformed values, same-file input/output protection, Y4M `XCOLORRANGE` and 4:2:0 chroma siting round-trip, frame sizes from 1x2 up, odd dimensions with `--border`, `RefineMotion` + QPEL, `ME Fusion`, GPU denoisers (`DenoiseMC`, `EZKeepGrain` + `StabilizeNoise`, 3D `NLMeans`), `[Config]` and `[Ring]` regressions, `SourceMatch` rejections and missing-weights fallback, synthetic `TR0` scene-cut detection, damaged Y4M and FFmpeg inputs, and default encoder selection by pixel format.
 - **Real-clip checks (19, run automatically when `../testvid_outputs` is present):** PSNR thresholds (including `SourceMatch` 1/2/3 pairwise-distinct outputs above `SM0`), `Lossless=1` bit-exact source scanlines, `NoiseProcess=1` + `Lossless`/`SourceMatch`, `RepYadif` vs `Yadif` luma-only repair, 1- and 3-frame short-clip matrices, metadata preservation, and 10-bit Y4M pipe round-trips.
 
 Run the VapourSynth plugin suite (136 checks; needs `python3` with `numpy` and the `vapoursynth` module, plus `vspipe`):
