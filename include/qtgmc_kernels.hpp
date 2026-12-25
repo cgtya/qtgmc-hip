@@ -83,8 +83,11 @@ void launch_srch_clip_pp(const GpuPlane& repair0, const GpuPlane& bobbed,
                          hipStream_t stream, bool tv_range = false,
                          bool apply_chroma_expand = false, float neutral = 128.0f);
 
-// Build multi-scale 2x2 Gaussian/Box downsample pyramid (levels 1..num_levels-1)
-void launch_build_pyramid(const GpuPlane& base, GpuPyramid& pyr, hipStream_t stream);
+// Build multi-scale 2x2 Gaussian downsample uint8 pyramid (levels 0..num_levels-1).
+// tmp_a / tmp_b are caller-owned float scratch planes (>= base dims) used transiently for
+// float32 intermediate downsampling without storing float pyramid levels per ring slot.
+void launch_build_pyramid(const GpuPlane& base, GpuPyramid& pyr,
+                          GpuPlane& tmp_a, GpuPlane& tmp_b, hipStream_t stream);
 
 // ---- Hierarchical GPU Motion Estimation (Wavefront-32 optimized) ----
 struct MeWorkspace {
