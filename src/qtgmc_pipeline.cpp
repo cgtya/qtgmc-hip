@@ -328,10 +328,15 @@ QtgmcPipeline::QtgmcPipeline(const VideoFormat& fmt, const QTGMCParams& params, 
             s.noise_raw.alloc(proc_fmt_);
             if (params_.stabilize_noise) s.noise_final.alloc(proc_fmt_);
         }
-        s.srch_clip.alloc(proc_fmt_);
+        // Only ChromaMotion searches (and therefore writes) the chroma planes of the search clips
+        auto alloc_search_clip = [&](GpuFrame& f) {
+            if (params_.chroma_motion) f.alloc(proc_fmt_);
+            else f.planes[0].alloc(proc_fmt_.plane_width(0), proc_fmt_.plane_height(0));
+        };
+        alloc_search_clip(s.srch_clip);
         s.pyramid.alloc(proc_fmt_.width, proc_fmt_.height);
         if (need_nopp) {
-            s.srch_nopp.alloc(proc_fmt_);
+            alloc_search_clip(s.srch_nopp);
             s.pyramid_nopp.alloc(proc_fmt_.width, proc_fmt_.height);
         }
         s.pre_tr2.alloc(proc_fmt_);
@@ -1045,9 +1050,11 @@ void QtgmcPipeline::run_stage_b(int64_t field_idx, int64_t max_valid_field) {
                                          fmt_.neutral_level());
         }
 
-        kernels::launch_build_pyramid(slot.srch_clip.planes[0], slot.pyramid, compute_stream_);
+        kernels::launch_build_pyramid(slot.srch_clip.planes[0], slot.pyramid,
+                                      scratch_a_.planes[0], scratch_b_.planes[0], compute_stream_);
         if (need_nopp) {
-            kernels::launch_build_pyramid(slot.srch_nopp.planes[0], slot.pyramid_nopp, compute_stream_);
+            kernels::launch_build_pyramid(slot.srch_nopp.planes[0], slot.pyramid_nopp,
+                                          scratch_a_.planes[0], scratch_b_.planes[0], compute_stream_);
         }
     }
 
@@ -1561,6 +1568,15 @@ void QtgmcPipeline::run_stage_c1(int64_t field_idx, int64_t max_valid_field) {
 // ============================================================================
 void QtgmcPipeline::run_stage_c(int64_t field_idx, int64_t max_valid_field) {
     FieldSlot& slot = ring_[static_cast<size_t>(slot_of(field_idx))];
+
+    // Stage D drops this field (FPSDivisor > 1). Its Stage C outputs (pre_tr2, vectors, t_min/t_max)
+    // are read by other fields only through TR2, SourceMatch or noise processing.
+    if (params_.fps_divisor > 1 && (field_idx % params_.fps_divisor) != 0 &&
+        params_.tr2 == 0 && params_.source_match == 0 && params_.noise_process == 0) {
+        slot.stage_c_done = true;
+        return;
+    }
+
     const int64_t total_fields = max_valid_field + 1;
     // SourceMatch > 0: this is stage C_TR1 (ME + TR1 core -> repair1 -> match1Update + match1Edi);
     // the post chain and GrainRestore move to the last SourceMatch stage (T5).

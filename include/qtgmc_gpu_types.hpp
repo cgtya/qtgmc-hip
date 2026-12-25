@@ -89,11 +89,9 @@ struct GpuPlaneU8 {
     bool valid() const { return ptr != nullptr; }
 };
 
-// 4-level Gaussian pyramid for coarse-to-fine hierarchical motion estimation
-// Keeps BOTH float32 levels (subpixel refinement) and uint8 levels (hardware v_sad_u8 ME)
+// 4-level uint8 Gaussian pyramid for coarse-to-fine hardware v_sad_u8 motion estimation
 struct GpuPyramid {
     static constexpr int MAX_LEVELS = 4;
-    GpuPlane   levels[MAX_LEVELS];    // level 0 = full res alias (not owned), 1..3 owned
     GpuPlaneU8 u8_levels[MAX_LEVELS]; // levels 0..3 compact uint8 for 4-pixel hardware v_sad_u8
     int num_levels = 0;
 
@@ -106,16 +104,13 @@ struct GpuPyramid {
             cw = (cw + 1) / 2;
             ch = (ch + 1) / 2;
             if (cw < 32 || ch < 32) break;
-            levels[l].alloc(cw, ch);
             u8_levels[l].alloc(cw, ch);
             num_levels = l + 1;
         }
     }
 
     void free() {
-        levels[0] = GpuPlane{};
         for (int l = 0; l < MAX_LEVELS; ++l) {
-            if (l > 0) levels[l].free();
             u8_levels[l].free();
         }
         num_levels = 0;

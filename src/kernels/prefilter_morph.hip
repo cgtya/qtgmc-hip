@@ -488,7 +488,7 @@ void pyr_down_2x_kernel(const float* __restrict__ src, int ss, int sw, int sh,
         }
         acc = fmaf(wt[dy + 1], row_acc, acc);
     }
-    dst[y * ds + x] = acc;
+    if (dst) dst[y * ds + x] = acc;
     dst_u8[y * ds_u8 + x] = static_cast<uint8_t>(fminf(fmaxf(acc, 0.0f), 255.0f) + 0.5f);
 }
 
@@ -676,8 +676,8 @@ void launch_srch_clip_pp(const GpuPlane& repair0, const GpuPlane& bobbed,
                        luma_str, luma_amp, rebuild_mode, tv_range, neutral);
 }
 
-void launch_build_pyramid(const GpuPlane& base, GpuPyramid& pyr, hipStream_t stream) {
-    pyr.levels[0] = base;
+void launch_build_pyramid(const GpuPlane& base, GpuPyramid& pyr,
+                          GpuPlane& tmp_a, GpuPlane& tmp_b, hipStream_t stream) {
     dim3 block(32, 8);
 
     // Pack base float32 plane -> u8_levels[0] (4 pixels per thread!)
@@ -690,16 +690,29 @@ void launch_build_pyramid(const GpuPlane& base, GpuPyramid& pyr, hipStream_t str
                            base.width, base.height);
     }
 
+    const float* src_ptr = base.ptr;
+    int src_stride = base.stride;
+    int src_w      = base.width;
+    int src_h      = base.height;
+
     for (int l = 1; l < pyr.num_levels; ++l) {
-        const GpuPlane& src = pyr.levels[l - 1];
-        GpuPlane& dst       = pyr.levels[l];
-        GpuPlaneU8& dst_u8  = pyr.u8_levels[l];
-        dim3 grid((dst.width + block.x - 1) / block.x, (dst.height + block.y - 1) / block.y);
+        GpuPlaneU8& dst_u8       = pyr.u8_levels[l];
+        const bool need_float_out = (l + 1 < pyr.num_levels);
+        GpuPlane& dst_tmp         = (l & 1) ? tmp_a : tmp_b;
+        float* dst_f_ptr          = need_float_out ? dst_tmp.ptr : nullptr;
+        int dst_f_stride          = need_float_out ? dst_tmp.stride : 0;
+
+        dim3 grid((dst_u8.width + block.x - 1) / block.x, (dst_u8.height + block.y - 1) / block.y);
         hipLaunchKernelGGL(pyr_down_2x_kernel, grid, block, 0, stream,
-                           src.ptr, src.stride, src.width, src.height,
-                           dst.ptr, dst.stride,
+                           src_ptr, src_stride, src_w, src_h,
+                           dst_f_ptr, dst_f_stride,
                            dst_u8.ptr, dst_u8.stride,
-                           dst.width, dst.height);
+                           dst_u8.width, dst_u8.height);
+
+        src_ptr    = dst_tmp.ptr;
+        src_stride = dst_tmp.stride;
+        src_w      = dst_u8.width;
+        src_h      = dst_u8.height;
     }
 }
 
