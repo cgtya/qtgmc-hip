@@ -10,12 +10,16 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <numeric>
+#include <sstream>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "qtgmc_arch.hpp"
+#include "qtgmc_autotune.hpp"
 #include "qtgmc_config.hpp"
 #include "qtgmc_io.hpp"
 #include "qtgmc_pipeline.hpp"
@@ -88,10 +92,21 @@ static void print_usage(const char* prog) {
         "  --grain-restore <float>   Fine detail/grain restored before TR2\n"
         "  --noise-restore <float>   Remaining grain restored after TR2\n"
         "  --stabilize-noise         Motion-compensated temporal noise stabilization\n"
+        "  --no-stabilize-noise      Disable it even if --noise-preset enables it\n"
         "  --show-noise <float>      Visualize extracted noise amplified around gray 128\n\n"
         "M_QTGMC Multi-Pass ME Fusion (Shared EDI & Pyramids on GPU):\n"
         "  --me-fusion <preset>      off (default) | low (2x) | medium (4x M_QTGMC) | high (8x)\n"
         "  --fusion-mode <mode>      mostdiff (smode=0, sharpest) | median (smode=1) | adaptive\n\n"
+        "Auto-Tune (analyses the source on the CPU, then picks field order and settings):\n"
+        "  --auto                    Analyse the input, then encode with the recommended settings. Progressive or\n"
+        "                            3:2 telecined input stops with exit code 3 before the output is opened\n"
+        "  --auto-dry-run            Analyse and print the settings only (no -o and no GPU needed). Exit code:\n"
+        "                            0 = confident, 2 = low confidence, 3 = QTGMC is the wrong tool, 1 = error\n"
+        "  --auto-json <path|->      Also write the full report as JSON ('-' = stdout)\n"
+        "  --auto-budget <level>     fast | balanced (default) | thorough: how much of the source is read\n"
+        "  --auto-grain <policy>     auto (default: never denoises, only suggests it) | keep | denoise\n"
+        "  --auto-force              Continue with progressive or telecined input\n"
+        "                            Every QTGMC option given explicitly (--preset, --order, ...) is kept as is\n\n"
         "GPU & Benchmark Options:\n"
         "  --device <id>             GPU device index (default: 0)\n"
         "  --profile                 Print per-stage GPU timings\n"
@@ -129,6 +144,31 @@ static float parse_float(const std::string& opt, const std::string& v) {
 // Path of a local file as FFmpeg opens it: its file protocol drops a leading "file:" and uses the rest verbatim
 static std::filesystem::path local_path(const std::string& arg) {
     return utf8_to_path(arg.rfind("file:", 0) == 0 ? arg.substr(5) : arg);
+}
+
+static bool same_file(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty() || a == "-" || b == "-") return false;
+    const auto pa = local_path(a);
+    const auto pb = local_path(b);
+    std::error_code ec;   // set when a path does not exist yet: not the same file
+    return pa == pb || std::filesystem::equivalent(pa, pb, ec);
+}
+
+static void check_output_is_not_input(const std::string& input, const std::string& output) {
+    if (same_file(input, output)) {
+        throw std::invalid_argument("Input and output are the same file, which would destroy the source: " + output);
+    }
+}
+
+static void write_report(const std::string& path, const std::string& json) {
+    const bool to_stdout = path == "-";
+    std::FILE* fp = to_stdout ? stdout : fopen_utf8(path, "wb");
+    if (!fp) throw std::runtime_error("Cannot open the Auto-Tune report file: " + path);
+    if (to_stdout) set_binary_mode(fp);   // Windows: the same bytes as in a file, no LF -> CRLF
+    bool ok = std::fwrite(json.data(), 1, json.size(), fp) == json.size();
+    ok = std::fflush(fp) == 0 && ok;
+    if (!to_stdout) ok = std::fclose(fp) == 0 && ok;
+    if (!ok) throw std::runtime_error("Failed to write the Auto-Tune report: " + path);
 }
 
 static void print_gpu_info(int device_id) {
@@ -197,6 +237,11 @@ static int qtgmc_main(int argc, char** argv) {
         int bench_w      = 1920;
         int bench_h      = 1080;
         int bench_frames = 120;
+        bool auto_encode  = false;
+        bool auto_dry_run = false;
+        std::string auto_json;
+        std::string auto_option;   // an --auto-* option that needs --auto or --auto-dry-run
+        AutoTuneOptions tune;
 
         QTGMCParams params;
 
@@ -238,7 +283,15 @@ static int qtgmc_main(int argc, char** argv) {
             } else if (arg == "--fps-divisor") {
                 params.fps_divisor = int_val(i);
             } else if (arg == "--preset") {
-                params.preset = parse_preset(need_val(i));
+                const std::string name = need_val(i);
+                std::string low = name;
+                std::transform(low.begin(), low.end(), low.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (low == "auto") {
+                    throw std::invalid_argument("--preset auto does not exist: use --auto (or --auto-dry-run) to have "
+                                                "the settings chosen for the source");
+                }
+                params.preset = parse_preset(name);
             } else if (arg == "--edi") {
                 params.edi_mode = parse_edi_mode(need_val(i));
                 params.edi_mode_override = true;
@@ -312,10 +365,13 @@ static int qtgmc_main(int argc, char** argv) {
                 params.border = true;
             } else if (arg == "--ez-denoise") {
                 params.ez_denoise = float_val(i);
+                tune.noise_pinned = true;
             } else if (arg == "--ez-keep-grain") {
                 params.ez_keep_grain = float_val(i);
+                tune.noise_pinned = true;
             } else if (arg == "--noise-process") {
                 params.noise_process = int_val(i);
+                tune.noise_pinned = true;
             } else if (arg == "--noise-preset") {
                 params.noise_preset = parse_noise_preset(need_val(i));
             } else if (arg == "--denoiser") {
@@ -340,12 +396,33 @@ static int qtgmc_main(int argc, char** argv) {
             } else if (arg == "--stabilize-noise") {
                 params.stabilize_noise = true;
                 params.stabilize_noise_override = true;
+            } else if (arg == "--no-stabilize-noise") {
+                params.stabilize_noise = false;
+                params.stabilize_noise_override = true;
             } else if (arg == "--show-noise") {
                 params.show_noise = float_val(i);
+                tune.noise_pinned = true;
             } else if (arg == "--me-fusion") {
                 params.me_fusion = parse_me_fusion(need_val(i));
             } else if (arg == "--fusion-mode") {
                 params.fusion_mode = parse_fusion_mode(need_val(i));
+            } else if (arg == "--auto") {
+                auto_encode = true;
+            } else if (arg == "--auto-dry-run") {
+                auto_dry_run = true;
+            } else if (arg == "--auto-json") {
+                auto_json = need_val(i);
+                if (auto_json.empty()) throw std::invalid_argument("--auto-json needs a file name or '-'");
+                auto_option = arg;
+            } else if (arg == "--auto-budget") {
+                tune.budget = parse_auto_budget(need_val(i));
+                auto_option = arg;
+            } else if (arg == "--auto-grain") {
+                tune.grain = parse_grain_policy(need_val(i));
+                auto_option = arg;
+            } else if (arg == "--auto-force") {
+                tune.force = true;
+                auto_option = arg;
             } else if (arg == "--device") {
                 device_id = int_val(i);
             } else if (arg == "--profile") {
@@ -370,6 +447,63 @@ static int qtgmc_main(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("Unknown option: " + arg);
             }
+        }
+
+        // ---- Auto-Tune: checked and run before anything is written. The analysis itself needs no GPU ----
+        const bool auto_tuned = auto_encode || auto_dry_run;
+        if (!auto_tuned && !auto_option.empty()) {
+            throw std::invalid_argument(auto_option + " needs --auto or --auto-dry-run");
+        }
+        std::unique_ptr<VideoReader> reader;
+        if (auto_tuned) {
+            if (benchmark) throw std::invalid_argument("--auto and --auto-dry-run cannot be combined with --benchmark");
+            if (input_path.empty() || (output_path.empty() && !auto_dry_run)) {
+                print_usage(argv[0]);
+                return 1;
+            }
+            if (!auto_dry_run) {
+                check_output_is_not_input(input_path, output_path);
+                if (device_id < 0) throw std::invalid_argument("--device must be >= 0");
+                require_gpu_device(device_id);   // fail before the analysis, not after it
+                if (auto_json == "-" && output_path == "-") {
+                    throw std::invalid_argument("--auto-json - and -o - cannot both write to stdout");
+                }
+            }
+            if (same_file(auto_json, input_path) || (!auto_dry_run && same_file(auto_json, output_path))) {
+                throw std::invalid_argument("--auto-json must not name the input or output file: " + auto_json);
+            }
+
+            tune.params = params;   // as given by the user: params.resolve() rewrites settings in place
+            {
+                QTGMCParams check = params;   // contradicting options fail now, not after the analysis
+                if (check.nnedi3_weights_path.empty()) check.nnedi3_weights_path = find_default_nnedi3_weights(argv[0]);
+                check.resolve();
+            }
+            AutoInput in = AutoInput::open(input_path, tune.budget);
+            AutoTuneResult tuned = auto_tune(*in.probe, tune);
+            tuned.source_name = input_path;
+            in.probe.reset();
+
+            std::istringstream report(to_text(tuned));
+            for (std::string line; std::getline(report, line);) std::cerr << "[Auto] " << line << "\n";
+            if (!auto_json.empty()) write_report(auto_json, to_json(tuned));
+            if (tuned.stop()) {
+                std::cerr << "[Auto] " << (auto_dry_run ? "" : "Nothing was written. ")
+                          << "Use --auto-force to deinterlace it anyway.\n";
+                return tuned.exit_code();
+            }
+            std::string extra;
+            if (!codec_name.empty()) extra += " --codec " + shell_quote(codec_name);
+            if (crf != 16)           extra += " --crf " + std::to_string(crf);
+            if (device_id != 0)      extra += " --device " + std::to_string(device_id);
+            std::cerr << "CLI: qtgmc-hip -i " << shell_quote(input_path) << " -o "
+                      << shell_quote(output_path.empty() ? "output.mkv" : output_path) << " "
+                      << to_cli(tuned.params) << extra << "\n"
+                      << "VS:  clip = " << to_vs_call(tuned.params) << "\n";
+            if (auto_dry_run) return tuned.exit_code();
+
+            params = tuned.params;
+            reader = std::move(in.reader);
         }
 
         // Probe first: without a GPU driver the only runtime call made is *GetDeviceCount (Windows
@@ -416,18 +550,11 @@ static int qtgmc_main(int argc, char** argv) {
             print_usage(argv[0]);
             return 1;
         }
-        if (input_path != "-" && output_path != "-") {
-            const auto in_file  = local_path(input_path);
-            const auto out_file = local_path(output_path);
-            std::error_code ec;   // set when a path does not exist yet: not the same file
-            if (in_file == out_file || std::filesystem::equivalent(in_file, out_file, ec)) {
-                throw std::invalid_argument("Input and output are the same file, which would destroy the source: " +
-                                            output_path);
-            }
-        }
+        check_output_is_not_input(input_path, output_path);
 
-        auto reader = VideoReader::open(input_path, params.field_order);
+        if (!reader) reader = VideoReader::open(input_path);
         VideoFormat in_fmt  = reader->format();
+        if (params.field_order != FieldOrder::Auto) in_fmt.order = params.field_order;
         VideoFormat out_fmt = in_fmt;
         {
             int64_t num = static_cast<int64_t>(in_fmt.fps_num) * 2;

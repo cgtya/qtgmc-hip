@@ -202,6 +202,7 @@ endif()
 
 # FFmpeg-free core host sources (src/qtgmc_io.cpp + FFmpeg belong to the CLI only)
 set(QTGMC_CORE_HOST_SOURCES
+    src/qtgmc_autotune.cpp      # source analysis for --auto / core.qtgmc_hip.AutoTune (CPU only)
     src/qtgmc_config.cpp
     src/qtgmc_nnedi3.cpp
     src/qtgmc_pipeline.cpp

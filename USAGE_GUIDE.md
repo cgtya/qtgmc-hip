@@ -168,6 +168,7 @@ Preset guidance:
 | `--grain-restore` | Float, mode default | Fraction of extracted grain restored before `TR2`. Defaults: `0.7` manual NP1, `0.3` manual NP2, `0.0` `--ez-denoise`, `0.3 * sqrt` of `--ez-keep-grain`. |
 | `--noise-restore` | Float, mode default | Fraction of extracted noise restored after `TR2`. Defaults: `0.3` manual NP1, `0.1` manual NP2, `0.0` `--ez-denoise`, `0.1 * sqrt` of `--ez-keep-grain`. |
 | `--stabilize-noise` | Flag, from `--noise-preset` | Motion-compensated temporal stabilization of restored grain. Active only when `NoiseProcess > 0` and `grain_restore + noise_restore > 0`. |
+| `--no-stabilize-noise` | Flag | Forces grain stabilization off even if `--noise-preset` enables it. |
 | `--show-noise` | Float `> 0`, default `0.0` | Diagnostic view forcing `NoiseProcess=2` and `noise_restore=1.0`, displaying amplified extracted noise around gray 128. |
 
 ### GPU Selection, Profiling, Benchmarking, and Help
@@ -303,7 +304,8 @@ Parameter names follow `havsfunc.QTGMC` and are case-sensitive. String values ig
 | `EZDenoise`, `EZKeepGrain` | `--ez-denoise`, `--ez-keep-grain` |
 | `DenoiseMC` | `--denoise-mc` or `--no-denoise-mc` |
 | `NoiseTR`, `Sigma`, `ChromaNoise` | `--noise-tr`, `--sigma`, `--chroma-noise` |
-| `GrainRestore`, `NoiseRestore`, `StabilizeNoise`, `ShowNoise` | `--grain-restore`, `--noise-restore`, `--stabilize-noise`, `--show-noise` |
+| `GrainRestore`, `NoiseRestore`, `ShowNoise` | `--grain-restore`, `--noise-restore`, `--show-noise` |
+| `StabilizeNoise` | `--stabilize-noise` or `--no-stabilize-noise` |
 | `FPSDivisor` | `--fps-divisor`, limited to `1` or `2` |
 | `TFF` | `--order` |
 | `MEFusion`, `FusionMode` | `--me-fusion`, `--fusion-mode` |

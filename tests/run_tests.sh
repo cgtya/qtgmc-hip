@@ -106,7 +106,8 @@ pass "DenoiseMC (NoiseProcess=1, MC=1)"
 CFG="$("$BIN" --benchmark --bench-frames 4 --bench-size 320x180 --preset Fast --ez-keep-grain 1.0 --noise-preset Slow --stabilize-noise 2>&1 >/dev/null)" \
     || fail "StabilizeNoise benchmark failed"
 grep -qF "Noise=2(" <<<"$CFG" && grep -qF ",Stab=1," <<<"$CFG" || fail "StabilizeNoise: expected Noise=2 + Stab=1: $CFG"
-pass "EZKeepGrain + StabilizeNoise (NoiseProcess=2, Stab=1)"
+expect_cfg "--no-stabilize-noise" ",Stab=0," --preset Fast --ez-keep-grain 1.0 --noise-preset Slow --no-stabilize-noise
+pass "EZKeepGrain + StabilizeNoise (NoiseProcess=2, Stab=1), --no-stabilize-noise overrides the preset"
 
 "$BIN" --benchmark --bench-frames 4 --bench-size 320x180 --preset Fast --ez-denoise 2.0 --denoiser nlmeans --noise-tr 1 >/dev/null 2>&1
 pass "3D NLMeans denoiser"
@@ -242,6 +243,92 @@ grep -q "XCOLORRANGE=LIMITED" <<<"$HDR_LIM"  || fail "L1: missing XCOLORRANGE=LI
 grep -q "C420jpeg"            <<<"$HDR_FULL" || fail "L5: C420jpeg not preserved in: $HDR_FULL"
 grep -q "C420paldv"           <<<"$HDR_PAL"  || fail "L5: C420paldv not preserved in: $HDR_PAL"
 pass "L1 & L5: Y4M XCOLORRANGE=FULL/LIMITED and C420jpeg/C420paldv chroma siting preserved"
+
+# 3b. Auto-Tune (accuracy gates: tests/autotune/validate_autotune.py)
+# make_moving_y4m <path> <tff|bff|prog> <frames> <I tag>: smooth random texture panning 2 pixels per field
+make_moving_y4m() {
+    python3 - "$@" <<'PY'
+import random, sys
+path, kind, n, tag = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+w, h, tw = 192, 128, 192 + 4 * int(sys.argv[3]) + 16
+rnd = random.Random(7)
+cells = [[rnd.randrange(40, 216) for _ in range(tw // 6 + 2)] for _ in range(h // 6 + 2)]
+def px(x, y):
+    i, j, fx, fy = x // 6, y // 6, x % 6, y % 6
+    a, b = cells[j], cells[j + 1]
+    return ((a[i] * (6 - fx) + a[i + 1] * fx) * (6 - fy) + (b[i] * (6 - fx) + b[i + 1] * fx) * fy) // 36
+tex = [bytes(px(x, y) for x in range(tw)) for y in range(h)]
+uv = bytes([128]) * (w // 2 * (h // 2) * 2)
+with open(path, "wb") as fp:
+    fp.write(f"YUV4MPEG2 W{w} H{h} F25:1 I{tag} A1:1 C420mpeg2\n".encode())
+    for k in range(n):
+        t = {"tff": (2 * k, 2 * k + 1), "bff": (2 * k + 1, 2 * k), "prog": (2 * k, 2 * k)}[kind]
+        fp.write(b"FRAME\n" + b"".join(tex[y][2 * t[y & 1]:2 * t[y & 1] + w] for y in range(h)) + uv)
+PY
+}
+# expect_auto <label> <expected exit code> <args...>: stderr is left in $AUTO_ERR
+expect_auto() {
+    local label="$1" want="$2" rc=0; shift 2
+    AUTO_ERR="$("$BIN" "$@" 2>&1 >/dev/null)" || rc=$?
+    [[ "$rc" == "$want" ]] || fail "$label: expected exit code $want, got $rc :: $(tail -n 3 <<<"$AUTO_ERR")"
+}
+AT_BFF="$TMPDIR/at_bff.y4m"; AT_PROG="$TMPDIR/at_prog.y4m"
+make_moving_y4m "$AT_BFF"  bff  100 t      # flagged TFF: the measured order must win
+make_moving_y4m "$AT_PROG" prog 100 t
+
+expect_auto "Auto dry-run" 0 -i "$AT_BFF" --auto-dry-run
+grep -qF "CLI: qtgmc-hip -i $AT_BFF -o output.mkv --preset Slower --order bff" <<<"$AUTO_ERR" || fail "Auto dry-run: no CLI line: $AUTO_ERR"
+grep -qF 'VS:  clip = core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=False)' <<<"$AUTO_ERR" || fail "Auto dry-run: no VS line: $AUTO_ERR"
+grep -q "flagged TFF, but its motion is BFF" <<<"$AUTO_ERR" || fail "Auto dry-run: no warning about the wrong flag: $AUTO_ERR"
+HIP_VISIBLE_DEVICES=-1 CUDA_VISIBLE_DEVICES=-1 expect_auto "Auto dry-run without a GPU" 0 -i "$AT_BFF" --auto-dry-run
+pass "Auto-Tune: --auto-dry-run needs neither -o nor a GPU and prints the CLI and VS lines"
+
+"$BIN" -i "$AT_BFF" --auto-dry-run --auto-json - --preset Fast --tr2 1 2>/dev/null >"$TMPDIR/at.json" || fail "Auto --auto-json - failed"
+expect_auto "Auto --auto-json <file>" 0 -i "$AT_BFF" --auto-dry-run --auto-json "$TMPDIR/at_Ünï.json" --preset Fast --tr2 1
+cmp -s "$TMPDIR/at.json" "$TMPDIR/at_Ünï.json" || fail "Auto --auto-json: stdout and file differ"
+for opt in --stabilize-noise --no-stabilize-noise; do
+    expect_auto "Auto $opt" 0 -i "$AT_BFF" --auto-dry-run "$opt"
+    grep -q "^CLI: .* $opt\$" <<<"$AUTO_ERR" || fail "Auto $opt: not in the CLI line: $AUTO_ERR"
+done
+python3 - "$TMPDIR/at.json" <<'PY' || fail "Auto --auto-json: unexpected report: $(cat "$TMPDIR/at.json")"
+import json, sys
+r = json.load(open(sys.argv[1], encoding="utf-8"))
+assert r["field_order"]["order"] == "BFF" and r["field_order"]["confidence"] == "high"
+assert r["recommendation"]["params"] == {"Preset": "Fast", "TFF": False, "TR2": 1}
+assert r["recommendation"]["exit_code"] == 0 and r["content"]["type"] == "interlaced"
+PY
+pass "Auto-Tune: --auto-json to stdout and to a UTF-8 path, explicit options are kept"
+
+expect_auto "Auto progressive dry-run" 3 -i "$AT_PROG" --auto-dry-run
+echo "keep me" > "$TMPDIR/at_keep.y4m"
+expect_auto "Auto progressive" 3 --auto -i "$AT_PROG" -o "$TMPDIR/at_keep.y4m"
+grep -q "The source is progressive" <<<"$AUTO_ERR" || fail "Auto progressive: no guidance: $AUTO_ERR"
+[[ "$(cat "$TMPDIR/at_keep.y4m")" == "keep me" ]] || fail "Auto progressive: the existing output was touched"
+expect_auto "Auto --auto-force" 0 --auto --auto-force -i "$AT_PROG" -o "$TMPDIR/at_out.y4m" --preset Draft
+pass "Auto-Tune: progressive input stops with exit code 3 and leaves the output alone, --auto-force continues"
+
+for n in 20 100; do   # shorter and longer than the buffered opening frames
+    make_moving_y4m "$TMPDIR/at_in.y4m" bff "$n" t
+    cat "$TMPDIR/at_in.y4m" | "$BIN" --auto -i - -o "$TMPDIR/at_pipe.y4m" --preset Fast 2>"$TMPDIR/at_err" >/dev/null \
+        || fail "Auto stdin ($n frames): $(tail -n 3 "$TMPDIR/at_err")"
+    grep -q "prefix only" "$TMPDIR/at_err" || fail "Auto stdin ($n frames): 'prefix only' missing"
+    "$BIN" -i "$TMPDIR/at_in.y4m" -o "$TMPDIR/at_direct.y4m" --preset Fast --order bff >/dev/null 2>&1
+    cmp -s "$TMPDIR/at_pipe.y4m" "$TMPDIR/at_direct.y4m" || fail "Auto stdin ($n frames): output differs from a direct run"
+    got="$(( ($(wc -c < "$TMPDIR/at_pipe.y4m") - $(head -n 1 "$TMPDIR/at_pipe.y4m" | wc -c)) / (6 + 192 * 128 * 3 / 2) ))"
+    [[ "$got" == "$((2 * n))" ]] || fail "Auto stdin ($n frames): expected $((2 * n)) frames, got $got"
+done
+pass "Auto-Tune: stdin Y4M replay is bit-identical to a direct run (20 and 100 frames)"
+
+expect_auto "--preset auto" 1 -i "$AT_BFF" -o "$TMPDIR/at_no.y4m" --preset auto
+grep -q "^\[Error\].*--auto" <<<"$AUTO_ERR" || fail "--preset auto: no hint at --auto: $AUTO_ERR"
+expect_auto "--auto-force alone" 1 -i "$AT_BFF" -o "$TMPDIR/at_no.y4m" --auto-force
+expect_auto "--auto-json over the input" 1 -i "$AT_BFF" --auto-dry-run --auto-json "$AT_BFF"
+expect_auto "empty --auto-json" 1 -i "$AT_BFF" --auto-dry-run --auto-json ""
+grep -q "^\[Error\] --auto-json" <<<"$AUTO_ERR" || fail "empty --auto-json: unexpected message: $AUTO_ERR"
+expect_auto "--auto onto the input" 1 --auto -i "$AT_BFF" -o "$AT_BFF"
+expect_auto "bad --auto-grain" 1 -i "$AT_BFF" --auto-dry-run --auto-grain some
+[[ ! -e "$TMPDIR/at_no.y4m" && "$(head -c 9 "$AT_BFF")" == "YUV4MPEG2" ]] || fail "Auto: a rejected run touched a file"
+pass "Auto-Tune: invalid option combinations are rejected before anything is written"
 
 # 4. D-4: TR0 frame-level scene-change detection (28/255) on a synthetic hard cut.
 # Static progressive content (8 dark + 8 bright frames, flagged TFF) -> the ideal output is the

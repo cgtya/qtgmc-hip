@@ -5,9 +5,14 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <filesystem>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 // QTGMC_HAVE_FFMPEG=0 (-DQTGMC_CLI_FFMPEG=OFF, or AUTO without FFmpeg): Y4M-only CLI
@@ -147,7 +152,7 @@ const char* y4m_colorspace_tag(PixelFormat fmt, int chroma_location) {
 // ============================================================================
 class Y4mReader : public VideoReader {
 public:
-    Y4mReader(const std::string& path, FieldOrder override_order) {
+    Y4mReader(const std::string& path, FieldOrder override_order) : path_(path) {
         try {
             if (path == "-") {
                 fp_ = stdin;
@@ -165,6 +170,7 @@ public:
             if (hdr.rfind("YUV4MPEG2", 0) != 0) {
                 throw std::runtime_error("Invalid Y4M header in " + path);
             }
+            data_start_ = static_cast<int64_t>(hdr.size()) + 1;
 
             fmt_.order = FieldOrder::TFF;
             fmt_.fmt   = PixelFormat::YUV420P;
@@ -202,6 +208,8 @@ public:
                 } else if (tag == 'I') {
                     if (val == "b") fmt_.order = FieldOrder::BFF;
                     else            fmt_.order = FieldOrder::TFF;
+                    tag_ = val == "t" ? FieldTag::TFF : val == "b" ? FieldTag::BFF
+                         : val == "p" ? FieldTag::Progressive : FieldTag::Unknown;
                 } else if (tag == 'C') {
                     if (val == "420p10")                            fmt_.fmt = PixelFormat::YUV420P10;
                     else if (val == "422p10")                       fmt_.fmt = PixelFormat::YUV422P10;
@@ -245,8 +253,29 @@ public:
 
     const VideoFormat& format() const override { return fmt_; }
     int64_t total_frames_hint() const override { return -1; }
+    FieldTag stream_tag() const override { return tag_; }
 
-    bool read_frame(PinnedHostFrame& dst) override {
+    // Frames have a fixed distance unless they carry parameters after "FRAME": check the first, middle and
+    // last marker. A single odd one in between makes seek() fail later, which only loses that position.
+    int64_t seekable_frames() override {
+        std::error_code ec;
+        if (!owns_fp_ || !std::filesystem::is_regular_file(utf8_to_path(path_), ec)) return 0;
+        const auto size = std::filesystem::file_size(utf8_to_path(path_), ec);
+        if (ec) return 0;
+        const int64_t count = (static_cast<int64_t>(size) - data_start_) / frame_distance();
+        const int64_t here = data_start_ + frames_ * frame_distance();
+        const bool regular = count > 0 && marker_at(0) && marker_at(count / 2) && marker_at(count - 1);
+        if (!seek64(fp_, here)) throw_read_error();
+        return regular ? count : 0;
+    }
+
+    bool seek(int64_t n) override {
+        if (n < 0 || !marker_at(n) || !seek64(fp_, data_start_ + n * frame_distance())) return false;
+        frames_ = n;
+        return true;
+    }
+
+    bool read_into(const HostFrameSpan& dst) override {
         // Read "FRAME...\n"
         std::string line;
         const bool complete = read_line(line);
@@ -271,6 +300,18 @@ public:
     }
 
 private:
+    static constexpr char kMarker[] = "FRAME\n";
+    static constexpr int64_t kMarkerBytes = sizeof(kMarker) - 1;
+
+    int64_t frame_distance() const { return kMarkerBytes + static_cast<int64_t>(HostFrame::bytes(fmt_)); }
+
+    bool marker_at(int64_t n) {
+        char buf[kMarkerBytes];
+        return seek64(fp_, data_start_ + n * frame_distance()) &&
+               std::fread(buf, 1, sizeof(buf), fp_) == sizeof(buf) &&
+               std::memcmp(buf, kMarker, sizeof(buf)) == 0;
+    }
+
     [[noreturn]] void throw_read_error() const {
         throw std::runtime_error("Y4M read error after frame " + std::to_string(frames_));
     }
@@ -290,7 +331,10 @@ private:
         return c == '\n';
     }
 
-    int64_t frames_ = 0;   // complete frames read
+    std::string path_;
+    int64_t data_start_ = 0;   // file offset of the first frame marker
+    int64_t frames_ = 0;       // complete frames read
+    FieldTag tag_ = FieldTag::Unknown;
     FILE* fp_ = nullptr;
     bool  owns_fp_ = false;
     VideoFormat fmt_;
@@ -368,7 +412,8 @@ private:
 // ============================================================================
 class FfmpegReader : public VideoReader {
 public:
-    FfmpegReader(const std::string& path, FieldOrder override_order) {
+    // quiet: no warnings about damaged packets (a second reader of the same input reports them)
+    FfmpegReader(const std::string& path, FieldOrder override_order, bool quiet = false) : quiet_(quiet) {
         try {
             if (avformat_open_input(&fmt_ctx_, path.c_str(), nullptr, nullptr) < 0) {
                 throw std::runtime_error("FFmpeg failed to open input: " + path);
@@ -477,6 +522,19 @@ public:
             }
 
             total_frames_ = st->nb_frames > 0 ? st->nb_frames : -1;
+
+            switch (st->codecpar->field_order) {   // the second letter is the field displayed first
+                case AV_FIELD_PROGRESSIVE:       stream_tag_ = FieldTag::Progressive; break;
+                case AV_FIELD_TT: case AV_FIELD_BT: stream_tag_ = FieldTag::TFF; break;
+                case AV_FIELD_BB: case AV_FIELD_TB: stream_tag_ = FieldTag::BFF; break;
+                default:                         break;
+            }
+            if (has_pending_frame_) first_pts_ = frame_->best_effort_timestamp;
+            if (st->duration > 0) {
+                duration_ = st->duration;
+            } else if (fmt_ctx_->duration > 0) {
+                duration_ = av_rescale_q(fmt_ctx_->duration, AVRational{1, AV_TIME_BASE}, st->time_base);
+            }
         } catch (...) {
             cleanup();
             throw;
@@ -487,21 +545,75 @@ public:
 
     const VideoFormat& format() const override { return fmt_; }
     int64_t total_frames_hint() const override { return total_frames_; }
+    FieldTag frame_tag() const override { return frame_tag_; }
+    FieldTag stream_tag() const override { return stream_tag_; }
 
-    bool read_frame(PinnedHostFrame& dst) override {
-        if (has_pending_frame_) {
-            has_pending_frame_ = false;
-            copy_avframe_to_pinned(frame_, dst);
-            av_frame_unref(frame_);
-            return true;
-        }
-        if (!decode_next_frame()) return false;
-        copy_avframe_to_pinned(frame_, dst);
+    bool read_into(const HostFrameSpan& dst) override {
+        last_pts_ = AV_NOPTS_VALUE;   // unknown again if this read fails
+        if (has_pending_frame_) has_pending_frame_ = false;
+        else if (!decode_next_frame()) return false;
+#ifdef AV_FRAME_FLAG_INTERLACED
+        const bool interlaced = (frame_->flags & AV_FRAME_FLAG_INTERLACED) != 0;
+        const bool tff        = (frame_->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0;
+#else
+        const bool interlaced = frame_->interlaced_frame != 0;
+        const bool tff        = frame_->top_field_first != 0;
+#endif
+        frame_tag_ = !interlaced ? FieldTag::Progressive : (tff ? FieldTag::TFF : FieldTag::BFF);
+        last_pts_ = frame_->best_effort_timestamp;
+        copy_avframe(frame_, dst);
         av_frame_unref(frame_);
         return true;
     }
 
+    // Needs timestamps and a known duration, which raw elementary streams do not have
+    int64_t seekable_frames() override {
+        if (!fmt_ctx_->pb || !(fmt_ctx_->pb->seekable & AVIO_SEEKABLE_NORMAL)) return 0;
+        if (first_pts_ == AV_NOPTS_VALUE || duration_ <= 0) return 0;
+        if (total_frames_ > 0) return total_frames_;
+        const AVRational tb = fmt_ctx_->streams[stream_idx_]->time_base;
+        return av_rescale_q(duration_, tb, AVRational{fmt_.fps_den, fmt_.fps_num});
+    }
+
+    // Seeks to the keyframe before the frame's time and decodes up to it. A short way ahead is decoded through:
+    // the next keyframe is rarely nearer than that.
+    bool seek(int64_t n) override {
+        const int64_t count = seekable_frames();
+        if (n < 0 || n >= count) return false;
+        const int64_t target = first_pts_ + av_rescale(duration_, n, count);
+        const int64_t half_frame = duration_ / count / 2;
+        // Whatever fails from here on leaves the decoder at an unknown position: the next seek must not decode ahead
+        const int64_t from = std::exchange(last_pts_, AV_NOPTS_VALUE);
+        if (from != AV_NOPTS_VALUE && target > from && target - from <= av_rescale(duration_, kDecodeAhead, count)) {
+            try {
+                if (decode_until(target - half_frame)) return true;
+            } catch (const std::exception&) {
+                // Damaged on the way there: the seek below may jump over it, and resets the decoder
+            }
+        }
+        if (avformat_seek_file(fmt_ctx_, stream_idx_, INT64_MIN, target, target, 0) < 0) return false;
+        avcodec_flush_buffers(dec_ctx_);
+        av_packet_unref(pkt_);
+        av_frame_unref(frame_);
+        pkt_held_ = eof_sent_ = has_pending_frame_ = false;
+        errors_in_a_row_ = read_error_ = 0;
+        return decode_until(target - half_frame);
+    }
+
 private:
+    static constexpr int64_t kDecodeAhead = 48;   // frames
+
+    // Leaves the first frame at or after pts pending
+    bool decode_until(int64_t pts) {
+        while (has_pending_frame_ || decode_next_frame()) {
+            const int64_t at = frame_->best_effort_timestamp;
+            has_pending_frame_ = at == AV_NOPTS_VALUE || at >= pts;
+            if (has_pending_frame_) return true;
+            av_frame_unref(frame_);
+        }
+        return false;
+    }
+
     void cleanup() {
         if (frame_)   av_frame_free(&frame_);
         if (pkt_)     av_packet_free(&pkt_);
@@ -565,7 +677,7 @@ private:
             if (decoded_ == 0) {
                 throw std::runtime_error("FFmpeg could not decode any video frame: " + av_error(corrupt_error_));
             }
-            std::cerr << "[Warning] FFmpeg: skipped " << corrupt_ << " corrupt video packet(s) in total\n";
+            if (!quiet_) std::cerr << "[Warning] FFmpeg: skipped " << corrupt_ << " corrupt video packet(s) in total\n";
         }
         if (read_error_ != 0) throw std::runtime_error("FFmpeg read error: " + av_error(read_error_));
         return false;
@@ -576,13 +688,13 @@ private:
     void note_corrupt(int err) {
         if (err == AVERROR(ENOMEM)) throw std::runtime_error("FFmpeg decode error: " + av_error(err));
         corrupt_error_ = err;
-        if (corrupt_++ == 0) {
+        if (corrupt_++ == 0 && !quiet_) {
             std::cerr << "[Warning] FFmpeg: skipping corrupt video data (" << av_error(err)
                       << "); the output may be shorter than the input\n";
         }
     }
 
-    void copy_avframe_to_pinned(const AVFrame* f, PinnedHostFrame& dst) {
+    void copy_avframe(const AVFrame* f, const HostFrameSpan& dst) {
         if (f->width != fmt_.width || f->height != fmt_.height ||
             av_to_pixel_format(static_cast<AVPixelFormat>(f->format)) != fmt_.fmt) {
             throw std::runtime_error("Mid-stream resolution or pixel format change is not supported");
@@ -614,6 +726,12 @@ private:
     int              errors_in_a_row_ = 0;  // receive errors since the decoder last made progress
     int              read_error_      = 0;  // av_read_frame error that ended the input
     bool             has_pending_frame_ = false;
+    bool             quiet_        = false;
+    FieldTag         frame_tag_    = FieldTag::Unknown;
+    FieldTag         stream_tag_   = FieldTag::Unknown;
+    int64_t          first_pts_    = AV_NOPTS_VALUE;   // stream time base, like duration_
+    int64_t          last_pts_     = AV_NOPTS_VALUE;   // of the frame read last, none after an error or a seek
+    int64_t          duration_     = 0;
     int64_t          total_frames_ = -1;
     VideoFormat      fmt_;
 };
@@ -831,7 +949,147 @@ private:
 }
 #endif // QTGMC_HAVE_FFMPEG
 
+// ============================================================================
+// Auto-Tune input
+// ============================================================================
+// Random access through a VideoReader of its own
+class SeekingProbe : public FrameProvider {
+public:
+    SeekingProbe(std::unique_ptr<VideoReader> reader, int64_t count) : reader_(std::move(reader)), count_(count) {}
+
+    const VideoFormat& format() const override { return reader_->format(); }
+    int64_t frame_count() const override { return count_; }
+    bool seekable() const override { return true; }
+    FieldTag stream_tag() const override { return reader_->stream_tag(); }
+
+    std::shared_ptr<const HostFrame> read(int64_t n, FieldTag& tag) override {
+        auto frame = std::make_shared<HostFrame>();
+        frame->alloc(reader_->format());
+        try {
+            if (n != next_) {
+                next_ = -1;
+                if (!reader_->seek(n)) return nullptr;
+            }
+            next_ = -1;
+            if (!reader_->read_into(frame->span)) return nullptr;
+        } catch (const std::exception&) {
+            return nullptr;   // damaged here: the encode reports it, the analysis goes on elsewhere
+        }
+        next_ = n + 1;
+        tag = reader_->frame_tag();
+        return frame;
+    }
+
+private:
+    std::unique_ptr<VideoReader> reader_;
+    int64_t count_ = 0;
+    int64_t next_  = 0;   // frame the reader delivers next, -1 = unknown
+};
+
+struct BufferedFrame {
+    std::shared_ptr<const HostFrame> frame;
+    FieldTag tag = FieldTag::Unknown;
+};
+
+// The buffered opening frames of an input that cannot seek
+class PrefixProbe : public FrameProvider {
+public:
+    PrefixProbe(const VideoReader& reader, std::vector<BufferedFrame> frames)
+        : fmt_(reader.format()), stream_tag_(reader.stream_tag()), frames_(std::move(frames)) {}
+
+    const VideoFormat& format() const override { return fmt_; }
+    int64_t frame_count() const override { return static_cast<int64_t>(frames_.size()); }
+    bool seekable() const override { return false; }
+    FieldTag stream_tag() const override { return stream_tag_; }
+
+    std::shared_ptr<const HostFrame> read(int64_t n, FieldTag& tag) override {
+        if (n < 0 || n >= frame_count()) return nullptr;
+        tag = frames_[static_cast<size_t>(n)].tag;
+        return frames_[static_cast<size_t>(n)].frame;
+    }
+
+private:
+    VideoFormat fmt_;
+    FieldTag    stream_tag_;
+    std::vector<BufferedFrame> frames_;
+};
+
+// Delivers buffered frames first, then continues with the live reader: no frame is lost or repeated
+class ReplayReader : public VideoReader {
+public:
+    ReplayReader(std::unique_ptr<VideoReader> live, int max_frames) : live_(std::move(live)) {
+        while (static_cast<int>(frames_.size()) < max_frames) {
+            auto frame = std::make_shared<HostFrame>();
+            frame->alloc(live_->format());
+            try {
+                ended_ = !live_->read_into(frame->span);
+            } catch (const std::exception&) {
+                error_ = std::current_exception();   // rethrown after the frames read before the damage
+            }
+            if (ended_ || error_) break;
+            frames_.push_back({std::move(frame), live_->frame_tag()});
+        }
+    }
+
+    const std::vector<BufferedFrame>& buffered() const { return frames_; }
+
+    const VideoFormat& format() const override { return live_->format(); }
+    int64_t total_frames_hint() const override { return live_->total_frames_hint(); }
+    FieldTag frame_tag() const override { return tag_; }
+    FieldTag stream_tag() const override { return live_->stream_tag(); }
+
+    bool read_into(const HostFrameSpan& dst) override {
+        if (pos_ < frames_.size()) {
+            BufferedFrame f = std::move(frames_[pos_++]);   // frees the buffer frame by frame
+            tag_ = f.tag;
+            const HostFrameSpan& src = f.frame->span;
+            for (int p = 0; p < 3; ++p) {
+                for (int y = 0; y < src.height[p]; ++y) {
+                    std::memcpy(dst.ptr[p] + y * dst.stride[p], src.ptr[p] + y * src.stride[p],
+                                static_cast<size_t>(src.stride[p]));
+                }
+            }
+            return true;
+        }
+        if (error_) std::rethrow_exception(error_);
+        if (ended_ || !live_->read_into(dst)) return false;
+        tag_ = live_->frame_tag();
+        return true;
+    }
+
+private:
+    std::unique_ptr<VideoReader> live_;
+    std::vector<BufferedFrame> frames_;
+    size_t             pos_   = 0;
+    bool               ended_ = false;
+    std::exception_ptr error_;
+    FieldTag           tag_   = FieldTag::Unknown;
+};
+
+std::unique_ptr<VideoReader> open_probe_reader(const std::string& path) {
+#if QTGMC_HAVE_FFMPEG
+    if (!is_y4m_path(path)) return std::make_unique<FfmpegReader>(path, FieldOrder::Auto, /*quiet=*/true);
+#endif
+    return VideoReader::open(path);
+}
+
 } // namespace
+
+AutoInput AutoInput::open(const std::string& path, AutoBudget budget) {
+    AutoInput in;
+    in.reader = VideoReader::open(path);
+    if (in.reader->seekable_frames() > 0) {
+        auto probe = open_probe_reader(path);
+        const int64_t count = probe->seekable_frames();
+        in.probe = std::make_unique<SeekingProbe>(std::move(probe), count);
+        return in;
+    }
+    const int prefix = auto_prefix_frames(budget, in.reader->format());
+    auto replay = std::make_unique<ReplayReader>(std::move(in.reader), prefix);
+    in.probe = std::make_unique<PrefixProbe>(*replay, replay->buffered());
+    in.reader = std::move(replay);
+    return in;
+}
 
 std::unique_ptr<VideoReader> VideoReader::open(const std::string& path, FieldOrder override_order) {
     if (is_y4m_path(path)) {
