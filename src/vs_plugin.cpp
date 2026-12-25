@@ -331,6 +331,7 @@ struct QtgmcVsData {
     ScopedPinnedFrame              staging;
     size_t                         out_frame_bytes = 0;
     size_t                         cache_capacity  = 8;
+    size_t                         cache_budget_bytes = kCacheBudgetBytes;
 
     // ---- mutable scheduling state (guarded by mtx) ----
     std::mutex  mtx;
@@ -376,7 +377,7 @@ struct QtgmcVsData {
     // Evict the lowest output index (never `keep`) until capacity and byte budget hold
     void enforce_cache_limits(int keep) {
         while (cache.size() > cache_capacity ||
-               (cache_bytes > kCacheBudgetBytes && cache.size() > 1)) {
+               (cache_bytes > cache_budget_bytes && cache.size() > 1)) {
             auto victim = cache.begin();
             if (victim->first == keep) ++victim;
             if (victim == cache.end()) break;
@@ -1079,6 +1080,13 @@ void VS_CC qtgmcCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core
             VSCoreInfo ci{};
             vsapi->getCoreInfo(core, &ci);
             d->cache_capacity = static_cast<size_t>(std::max(8, 2 * std::max(1, ci.numThreads) + 4));
+            constexpr size_t kMaxCacheBudgetBytes = size_t{1536} << 20;
+            const size_t min_burst_frames = std::min<size_t>(d->cache_capacity, 24);
+            const size_t burst_bytes =
+                (d->out_frame_bytes > 0 && min_burst_frames > kMaxCacheBudgetBytes / d->out_frame_bytes)
+                    ? kMaxCacheBudgetBytes
+                    : d->out_frame_bytes * min_burst_frames;
+            d->cache_budget_bytes = std::clamp(burst_bytes, kCacheBudgetBytes, kMaxCacheBudgetBytes);
         }
 
         const VSFilterDependency deps[] = {{d->input, rpGeneral}};
