@@ -30,9 +30,6 @@ namespace qtgmc {
 
 namespace fs = std::filesystem;
 
-namespace {
-
-// Absolute and normalized, with every existing directory and link resolved; the file itself may be missing
 fs::path resolved_name(fs::path p) {
     std::error_code ec;
     if (const fs::path a = fs::absolute(p, ec); !ec) p = a;
@@ -44,6 +41,8 @@ fs::path resolved_name(fs::path p) {
     const fs::path c = fs::weakly_canonical(p, ec);
     return (ec ? p : c).lexically_normal();
 }
+
+namespace {
 
 FileRead read_stream(std::FILE* fp, size_t max_bytes, std::string& data, std::string& why) {
     const std::unique_ptr<std::FILE, int (*)(std::FILE*)> close(fp, &std::fclose);

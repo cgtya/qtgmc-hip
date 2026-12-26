@@ -1223,6 +1223,58 @@ def moving_frames(kind: str, num: int, width: int = 320, height: int = 192) -> l
     return frames
 
 
+def g10_cache_links(s: Suite, ctx, clip, want: dict) -> None:
+    """CachePath that is a link, or no regular file: a link stays a link, and nothing but a cache file is replaced."""
+    tune = ctx.core.qtgmc_hip.AutoTune
+
+    def call(path: str) -> tuple[dict, bool, list[str]]:
+        """(arguments, from the cache?, warnings about CachePath)"""
+        ctx.logs.clear()
+        got = dict(tune(clip, CachePath=path))
+        return (got, any("(from the cache)" in m for _, m in ctx.logs),
+                [m for t, m in ctx.logs if t == vs.MESSAGE_TYPE_WARNING and "CachePath" in m])
+
+    folder = os.path.join(s.work, "cache_links")
+    store = os.path.join(folder, "store")            # the target lies in another directory than the link
+    os.makedirs(store)
+    real, link = os.path.join(store, "real_cache"), os.path.join(folder, "link_cache")
+    try:
+        os.symlink(os.path.join("store", "real_cache"), link)
+    except OSError as e:                             # Windows: needs the developer mode or an elevated process
+        info(f"G10: skipped the symbolic link checks ({e})")
+    else:
+        for label in ("a link to a missing file", "a link to an empty file"):
+            miss, hit = call(link), call(link)
+            check(miss[0] == hit[0] == want and not miss[1] and hit[1] and not miss[2] and os.path.islink(link) and
+                  os.path.isfile(real) and not os.path.islink(real), f"G10 CachePath: {label}: the target is written, the link stays",
+                  "; ".join(miss[2]))
+            open(real, "wb").close()
+        with open(real, "w") as fp:
+            fp.write("import vapoursynth as vs\n")
+        r = call(link)
+        check(r[0] == want and r[2] and os.path.islink(link) and open(real).read() == "import vapoursynth as vs\n",
+              "G10 CachePath: a link to a file that is no cache: both are left alone", "; ".join(r[2]))
+        loop = os.path.join(folder, "loop")
+        os.symlink("loop", loop)
+        r = call(loop)
+        check(r[0] == want and r[2] and os.path.islink(loop), "G10 CachePath: a link to itself is left alone", "; ".join(r[2]))
+
+    if hasattr(os, "mkfifo"):
+        fifo = os.path.join(folder, "fifo")
+        os.mkfifo(fifo)                              # opening it would wait for the other end forever
+        null = os.path.join(folder, "null")
+        os.symlink(os.devnull, null)                 # a link: a faulty version must not get to replace the device
+        for label, path in (("a FIFO", fifo), ("a link to a character device", null)):
+            before = os.stat(path)
+            r = call(path)
+            after = os.stat(path)
+            check(r[0] == want and any("not a regular file" in m for m in r[2]) and
+                  (after.st_mode, after.st_ino, after.st_dev) == (before.st_mode, before.st_ino, before.st_dev),
+                  f"G10 CachePath: {label} is left alone", "; ".join(r[2]))
+    check(not [f for d in (folder, store) for f in os.listdir(d) if f.endswith(".tmp")],
+          "G10 CachePath, links and devices: no temporary file is left behind")
+
+
 def g10_cache(s: Suite, ctx) -> None:
     """CachePath: a second call returns the stored result; any change of clip or arguments measures anew."""
     tune = ctx.core.qtgmc_hip.AutoTune
@@ -1314,6 +1366,7 @@ def g10_cache(s: Suite, ctx) -> None:
     ctx.logs.clear()
     check(dict(tune(clip, CachePath=folder)) == first[1] and os.path.isdir(folder) and
           any(t == vs.MESSAGE_TYPE_WARNING and "CachePath" in m for t, m in ctx.logs), "G10 CachePath: a directory is left alone")
+    g10_cache_links(s, ctx, clip, first[1])
     cwd = os.getcwd()
     os.chdir(s.work)
     try:

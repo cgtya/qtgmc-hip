@@ -69,6 +69,10 @@ FileRead read_file_shared(const std::string& path, size_t max_bytes, std::string
 // while another process has the target open. Returns the error, if any.
 std::error_code replace_file(const std::string& from, const std::string& to);
 
+// Absolute and normalized, with every existing directory and link resolved, also a link to a missing file. The file itself
+// may be missing.
+std::filesystem::path resolved_name(std::filesystem::path p);
+
 // Whether two paths name the same file. Files that do not exist yet are compared by their absolute, normalized names
 // (existing directories and links resolved; Windows: without regard to case).
 bool same_file(const std::filesystem::path& a, const std::filesystem::path& b);
