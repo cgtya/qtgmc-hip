@@ -14,7 +14,6 @@
 #include <numeric>
 #include <sstream>
 #include <string>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -97,13 +96,14 @@ static void print_usage(const char* prog) {
         "M_QTGMC Multi-Pass ME Fusion (Shared EDI & Pyramids on GPU):\n"
         "  --me-fusion <preset>      off (default) | low (2x) | medium (4x M_QTGMC) | high (8x)\n"
         "  --fusion-mode <mode>      mostdiff (smode=0, sharpest) | median (smode=1) | adaptive\n\n"
-        "Auto-Tune (analyses the source on the CPU, then picks field order and settings):\n"
+        "Auto-Tune (analyses the source, tries a few settings on it, then picks field order and settings):\n"
         "  --auto                    Analyse the input, then encode with the recommended settings. Progressive or\n"
         "                            3:2 telecined input stops with exit code 3 before the output is opened\n"
-        "  --auto-dry-run            Analyse and print the settings only (no -o and no GPU needed). Exit code:\n"
-        "                            0 = confident, 2 = low confidence, 3 = QTGMC is the wrong tool, 1 = error\n"
+        "  --auto-dry-run            Analyse and print the settings only. Needs no -o; without a GPU the trial runs\n"
+        "                            are left out. Exit code: 0 = confident, 2 = low confidence,\n"
+        "                            3 = QTGMC is the wrong tool, 1 = error\n"
         "  --auto-json <path|->      Also write the full report as JSON ('-' = stdout)\n"
-        "  --auto-budget <level>     fast | balanced (default) | thorough: how much of the source is read\n"
+        "  --auto-budget <level>     fast | balanced (default) | thorough: how much is read and tried\n"
         "  --auto-grain <policy>     auto (default: never denoises, only suggests it) | keep | denoise\n"
         "  --auto-force              Continue with progressive or telecined input\n"
         "                            Every QTGMC option given explicitly (--preset, --order, ...) is kept as is\n\n"
@@ -146,16 +146,13 @@ static std::filesystem::path local_path(const std::string& arg) {
     return utf8_to_path(arg.rfind("file:", 0) == 0 ? arg.substr(5) : arg);
 }
 
-static bool same_file(const std::string& a, const std::string& b) {
+static bool names_same_file(const std::string& a, const std::string& b) {
     if (a.empty() || b.empty() || a == "-" || b == "-") return false;
-    const auto pa = local_path(a);
-    const auto pb = local_path(b);
-    std::error_code ec;   // set when a path does not exist yet: not the same file
-    return pa == pb || std::filesystem::equivalent(pa, pb, ec);
+    return qtgmc::same_file(local_path(a), local_path(b));
 }
 
 static void check_output_is_not_input(const std::string& input, const std::string& output) {
-    if (same_file(input, output)) {
+    if (names_same_file(input, output)) {
         throw std::invalid_argument("Input and output are the same file, which would destroy the source: " + output);
     }
 }
@@ -295,6 +292,7 @@ static int qtgmc_main(int argc, char** argv) {
             } else if (arg == "--edi") {
                 params.edi_mode = parse_edi_mode(need_val(i));
                 params.edi_mode_override = true;
+                tune.locks.edi = true;
             } else if (arg == "--nnedi3-weights") {
                 params.nnedi3_weights_path = need_val(i);
             } else if (arg == "--nsize") {
@@ -319,6 +317,7 @@ static int qtgmc_main(int argc, char** argv) {
                 params.rep2 = int_val(i);
             } else if (arg == "--sharpness") {
                 params.sharpness = float_val(i);
+                tune.locks.sharpness = true;
             } else if (arg == "--svthin") {
                 params.sv_thin = float_val(i);
             } else if (arg == "--luma-str") {
@@ -327,12 +326,14 @@ static int qtgmc_main(int argc, char** argv) {
                 params.luma_amp = float_val(i);
             } else if (arg == "--refine-motion") {
                 params.refine_motion = true;
+                tune.locks.refine_motion = true;
             } else if (arg == "--subpel") {
                 params.subpel = int_val(i);
             } else if (arg == "--block-size") {
                 params.block_size = int_val(i);
             } else if (arg == "--source-match") {
                 params.source_match = int_val(i);
+                tune.locks.source_match = true;
             } else if (arg == "--match-preset") {
                 const Preset mp = parse_preset(need_val(i));
                 if (mp == Preset::Draft) {
@@ -361,6 +362,7 @@ static int qtgmc_main(int argc, char** argv) {
                 params.match_enhance = float_val(i);
             } else if (arg == "--lossless") {
                 params.lossless = int_val(i);
+                tune.locks.lossless = true;
             } else if (arg == "--border") {
                 params.border = true;
             } else if (arg == "--ez-denoise") {
@@ -389,6 +391,7 @@ static int qtgmc_main(int argc, char** argv) {
                 params.denoise_mc_override = true;
             } else if (arg == "--chroma-noise") {
                 params.chroma_noise = true;
+                tune.locks.chroma_noise = true;
             } else if (arg == "--grain-restore") {
                 params.grain_restore = float_val(i);
             } else if (arg == "--noise-restore") {
@@ -419,6 +422,9 @@ static int qtgmc_main(int argc, char** argv) {
                 auto_option = arg;
             } else if (arg == "--auto-grain") {
                 tune.grain = parse_grain_policy(need_val(i));
+                auto_option = arg;
+            } else if (arg == "--auto-challenge") {
+                tune.challenge = true;   // not in the usage text: only tests/autotune/validate_autotune.py needs it
                 auto_option = arg;
             } else if (arg == "--auto-force") {
                 tune.force = true;
@@ -461,15 +467,18 @@ static int qtgmc_main(int argc, char** argv) {
                 print_usage(argv[0]);
                 return 1;
             }
+            if (device_id < 0) throw std::invalid_argument("--device must be >= 0");
+            if (tune.challenge && !auto_dry_run) {
+                throw std::invalid_argument("--auto-challenge adds settings that are meant to be bad: it needs --auto-dry-run");
+            }
             if (!auto_dry_run) {
                 check_output_is_not_input(input_path, output_path);
-                if (device_id < 0) throw std::invalid_argument("--device must be >= 0");
                 require_gpu_device(device_id);   // fail before the analysis, not after it
                 if (auto_json == "-" && output_path == "-") {
                     throw std::invalid_argument("--auto-json - and -o - cannot both write to stdout");
                 }
             }
-            if (same_file(auto_json, input_path) || (!auto_dry_run && same_file(auto_json, output_path))) {
+            if (names_same_file(auto_json, input_path) || (!auto_dry_run && names_same_file(auto_json, output_path))) {
                 throw std::invalid_argument("--auto-json must not name the input or output file: " + auto_json);
             }
 
@@ -477,6 +486,8 @@ static int qtgmc_main(int argc, char** argv) {
             {
                 QTGMCParams check = params;   // contradicting options fail now, not after the analysis
                 if (check.nnedi3_weights_path.empty()) check.nnedi3_weights_path = find_default_nnedi3_weights(argv[0]);
+                tune.weights_path = check.nnedi3_weights_path;
+                tune.device_id = device_id;
                 check.resolve();
             }
             AutoInput in = AutoInput::open(input_path, tune.budget);
@@ -495,11 +506,15 @@ static int qtgmc_main(int argc, char** argv) {
             std::string extra;
             if (!codec_name.empty()) extra += " --codec " + shell_quote(codec_name);
             if (crf != 16)           extra += " --crf " + std::to_string(crf);
-            if (device_id != 0)      extra += " --device " + std::to_string(device_id);
+            std::string vs_call = to_vs_call(tuned.params);
+            if (device_id != 0) {
+                extra += " --device " + std::to_string(device_id);
+                vs_call.insert(vs_call.size() - 1, ", DeviceId=" + std::to_string(device_id));
+            }
             std::cerr << "CLI: qtgmc-hip -i " << shell_quote(input_path) << " -o "
                       << shell_quote(output_path.empty() ? "output.mkv" : output_path) << " "
                       << to_cli(tuned.params) << extra << "\n"
-                      << "VS:  clip = " << to_vs_call(tuned.params) << "\n";
+                      << "VS:  clip = " << vs_call << "\n";
             if (auto_dry_run) return tuned.exit_code();
 
             params = tuned.params;

@@ -17,7 +17,7 @@ Checks (one [PASS]/[FAIL]/[SKIP] line each; exit code 1 if anything failed):
   7  CLI: --help prints the usage (also from a non-ASCII working directory); --benchmark fails
      cleanly with "[Error]" without a GPU, or completes with --expect-gpu
   8  AutoTune: registered, needs no GPU, returns valid QTGMC arguments, rejects bad arguments, writes a
-     UTF-8 ReportPath; the CLI --auto-dry-run runs without a GPU
+     UTF-8 ReportPath, reuses and replaces its CachePath; the CLI --auto-dry-run runs without a GPU
 
 Needs only Python 3.10+ and the vapoursynth module (no numpy). Every child process has a timeout,
 so a hang at plugin load / core teardown / process exit fails the check instead of the CI job.
@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import gc
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -48,8 +50,8 @@ EXPECTED_ARGS = {           # name -> type in the registered QTGMC signature (sr
     "ShowSettings": "int", "SourceMatch": "int", "ProgSADMask": "float",
 }
 AUTOTUNE_ARGS = {
-    "clip": "vnode", "Budget": "data", "Grain": "data", "ReportPath": "data", "Force": "int", "TFF": "int",
-    "Preset": "data",
+    "clip": "vnode", "Budget": "data", "Grain": "data", "ReportPath": "data", "CachePath": "data",
+    "Force": "int", "TFF": "int", "Preset": "data", "DeviceId": "int", "device": "int",
 }
 UTF8 = {"encoding": "utf-8", "errors": "replace"}
 TIMEOUT = 180
@@ -360,8 +362,27 @@ def check7_cli(a: argparse.Namespace, tmp: str) -> None:
               rc_text(r.returncode) + " " + short(r.stderr))
 
 
+def moving_clip(core, width: int = 192, height: int = 128, num: int = 40):
+    """A smooth texture panning 2 pixels per field, TFF"""
+    span = width + 4 * num + 8
+    tex = [bytes(int(125 + 40 * math.sin(x / 3.1 + y / 5.3) + 30 * math.sin(x / 7.7 - y / 4.1)) for x in range(span))
+           for y in range(height)]
+    blank = core.std.SetFrameProps(core.std.BlankClip(format=vs.YUV420P8, width=width, height=height, length=num,
+                                                      color=[0, 128, 128], keep=False), _FieldBased=2)
+
+    def fill(n, f):
+        out = f.copy()
+        ptr, stride = out.get_write_ptr(0), out.get_stride(0)
+        base = ptr if isinstance(ptr, int) else ctypes.cast(ptr, ctypes.c_void_p).value
+        for y in range(height):
+            x = 2 * (2 * n + (y & 1))
+            ctypes.memmove(base + y * stride, tex[y][x:x + width], width)
+        return out
+    return core.std.ModifyFrame(blank, blank, fill)
+
+
 def check8_autotune(a: argparse.Namespace, tmp: str) -> None:
-    print("\n=== 8: AutoTune (CPU only) ===", flush=True)
+    print("\n=== 8: AutoTune ===", flush=True)
     with fresh_core() as core:
         load_plugin(core, a.plugin)
         fn = core.qtgmc_hip.AutoTune
@@ -370,7 +391,7 @@ def check8_autotune(a: argparse.Namespace, tmp: str) -> None:
             return dict(p.split(":")[:2] for p in f.signature.split(";") if p)
         sig, qtgmc = names(fn), names(core.qtgmc_hip.QTGMC)
         bad = {k: sig.get(k) for k, t in AUTOTUNE_ARGS.items() if sig.get(k) != t}
-        own = {"Budget", "Grain", "ReportPath", "Force"}
+        own = {"Budget", "Grain", "ReportPath", "CachePath", "Force"}
         strange = {k for k in sig if k not in own and qtgmc.get(k) != sig[k]}
         check(not bad and not strange, "8 AutoTune signature: expected parameters, the rest as in QTGMC",
               f"{len(sig)} arguments" + (f"; missing/wrong: {bad} {strange}" if bad or strange else ""))
@@ -398,6 +419,17 @@ def check8_autotune(a: argparse.Namespace, tmp: str) -> None:
                                   ("Preset='Auto'", "AutoTune", {"Preset": "Auto"}),
                                   ("Preset='Nope'", "unknown Preset", {"Preset": "Nope"}),
                                   ("TR2=9", "TR2", {"TR2": 9}),
+                                  ("ReportPath=''", "ReportPath must not be empty", {"ReportPath": ""}),
+                                  ("CachePath=''", "CachePath must not be empty", {"CachePath": ""}),
+                                  ("CachePath=ReportPath", "must not name the same file",
+                                   {"CachePath": report, "ReportPath": report}),
+                                  ("CachePath=ReportPath by another name", "must not name the same file",
+                                   {"CachePath": os.path.join(tmp, "new.json"),
+                                    "ReportPath": os.path.join(tmp, NON_ASCII_DIR, "..", "new.json")}),
+                                  ("CachePath with a NUL", "NUL", {"CachePath": os.fsencode(report) + b"\0x"}),
+                                  ("ReportPath with a NUL", "NUL", {"ReportPath": os.fsencode(report) + b"\0x"}),
+                                  ("WeightsPath with a NUL", "NUL", {"WeightsPath": os.fsencode(report) + b"\0x"}),
+                                  ("DeviceId=-1", "DeviceId must be >= 0", {"DeviceId": -1}),
                                   ("ReportPath=<missing directory>", "cannot open ReportPath",
                                    {"ReportPath": os.path.join(tmp, "missing_dir", "r.json")})):
             try:
@@ -415,7 +447,49 @@ def check8_autotune(a: argparse.Namespace, tmp: str) -> None:
             check(False, "8 AutoTune(RGB24) -> vs.Error", "accepted")
         except vs.Error as e:
             check("only constant-format YUV" in str(e), "8 AutoTune(RGB24) -> vs.Error", short(e))
-        del clip, rgb, fn
+        del rgb
+        # A still clip needs no trial runs, so its result is cached with and without a GPU
+        still = os.path.join(tmp, NON_ASCII_DIR, "still_Ω.cache")
+
+        def cached(**kw) -> bool:
+            logs: list[str] = []
+            handle = core.add_log_handler(lambda _t, m: logs.append(m))
+            try:
+                fn(clip, CachePath=still, **kw)
+            finally:
+                core.remove_log_handler(handle)
+            return any("(from the cache)" in m for m in logs)
+        seen = [cached(), cached()]
+        old = open(still, "rb").read() if os.path.isfile(still) else b""
+        seen += [cached(Budget="fast"), cached(Budget="fast")]
+        new = open(still, "rb").read() if os.path.isfile(still) else b""
+        check(seen == [False, True, False, True] and old and new and old != new and
+              not [f for f in os.listdir(os.path.dirname(still)) if f.endswith(".tmp")],
+              "8 CachePath: the second call is a hit, another Budget replaces the existing file", str(seen))
+        with open(still, "wb") as fp:
+            fp.write(b"not a cache")
+        check(not cached() and open(still, "rb").read() == b"not a cache", "8 CachePath: a file that is no cache is left alone")
+        # A clip on which trial runs make sense: with a GPU they are run, without one the source analysis has to do
+        moving = moving_clip(core)
+        cache = os.path.join(tmp, NON_ASCII_DIR, "cache_Ω.txt")
+        logs: list[str] = []
+        handle = core.add_log_handler(lambda _t, m: logs.append(m))
+        runs = [dict(fn(moving, Preset="Fast", ReportPath=report, CachePath=cache)) for _ in range(2)]
+        core.remove_log_handler(handle)
+        with open(report, encoding="utf-8") as fp:
+            trials = json.load(fp)["trials"]
+        hit = "(from the cache)" in logs[-1]
+        if a.expect_gpu:
+            check(trials["status"] == "scored" and len(trials["candidates"]) > 3 and runs[0] == runs[1] and hit,
+                  "8 AutoTune(moving clip) -> settled by trial runs, the second call comes from CachePath",
+                  f"{runs[0]} | {trials['reason']}")
+        else:
+            check(trials["status"] == "skipped" and "no usable GPU" in trials["reason"] and runs[0] == runs[1] and
+                  set(runs[0]) == {"Preset", "TFF"} and runs[0]["TFF"] == 1,
+                  "8 AutoTune(moving clip) without a GPU -> source analysis alone, with a note",
+                  f"{runs[0]} | {trials['reason']}")
+            check(not hit and not os.path.exists(cache), "8 a result without trial runs is not cached")
+        del clip, moving, fn
     y4m = os.path.join(tmp, "still.y4m")
     with open(y4m, "wb") as fp:
         fp.write(b"YUV4MPEG2 W64 H48 F25:1 Ib A1:1 C420mpeg2\n")

@@ -272,20 +272,32 @@ expect_auto() {
     AUTO_ERR="$("$BIN" "$@" 2>&1 >/dev/null)" || rc=$?
     [[ "$rc" == "$want" ]] || fail "$label: expected exit code $want, got $rc :: $(tail -n 3 <<<"$AUTO_ERR")"
 }
+# at_line <CLI: line>: the options behind -i and -o as $at_args. Paths may be quoted, and contain spaces
+at_line() {
+    mapfile -d '' -t at_args < <(python3 -c 'import shlex, sys
+a = shlex.split(sys.argv[1][5:])
+i = a.index("-o")
+sys.stdout.write("".join(x + "\0" for x in a[i + 2:]))' "$1")
+}
 AT_BFF="$TMPDIR/at_bff.y4m"; AT_PROG="$TMPDIR/at_prog.y4m"
 make_moving_y4m "$AT_BFF"  bff  100 t      # flagged TFF: the measured order must win
 make_moving_y4m "$AT_PROG" prog 100 t
 
-expect_auto "Auto dry-run" 0 -i "$AT_BFF" --auto-dry-run
-grep -qF "CLI: qtgmc-hip -i $AT_BFF -o output.mkv --preset Slower --order bff" <<<"$AUTO_ERR" || fail "Auto dry-run: no CLI line: $AUTO_ERR"
+# The source analysis alone, without a GPU
+HIP_VISIBLE_DEVICES=-1 CUDA_VISIBLE_DEVICES=-1 expect_auto "Auto dry-run without a GPU" 0 -i "$AT_BFF" --auto-dry-run
+at_line "$(grep '^CLI: ' <<<"$AUTO_ERR")"
+grep -qF "$AT_BFF" <<<"$(grep '^CLI: qtgmc-hip -i .* -o output.mkv ' <<<"$AUTO_ERR")" && [[ "${at_args[*]}" == "--preset Slower --order bff" ]] \
+    || fail "Auto dry-run: no CLI line: $AUTO_ERR"
 grep -qF 'VS:  clip = core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=False)' <<<"$AUTO_ERR" || fail "Auto dry-run: no VS line: $AUTO_ERR"
 grep -q "flagged TFF, but its motion is BFF" <<<"$AUTO_ERR" || fail "Auto dry-run: no warning about the wrong flag: $AUTO_ERR"
-HIP_VISIBLE_DEVICES=-1 CUDA_VISIBLE_DEVICES=-1 expect_auto "Auto dry-run without a GPU" 0 -i "$AT_BFF" --auto-dry-run
+grep -q "^\[Auto\] Warning: no trial runs, .*no usable GPU" <<<"$AUTO_ERR" || fail "Auto dry-run without a GPU: no warning: $AUTO_ERR"
 pass "Auto-Tune: --auto-dry-run needs neither -o nor a GPU and prints the CLI and VS lines"
 
 "$BIN" -i "$AT_BFF" --auto-dry-run --auto-json - --preset Fast --tr2 1 2>/dev/null >"$TMPDIR/at.json" || fail "Auto --auto-json - failed"
 expect_auto "Auto --auto-json <file>" 0 -i "$AT_BFF" --auto-dry-run --auto-json "$TMPDIR/at_Ünï.json" --preset Fast --tr2 1
-cmp -s "$TMPDIR/at.json" "$TMPDIR/at_Ünï.json" || fail "Auto --auto-json: stdout and file differ"
+# All wall-clock times are in the line "timing"; everything else must repeat exactly
+at_steady() { grep -v '^ *"timing"' "$1"; }
+cmp -s <(at_steady "$TMPDIR/at.json") <(at_steady "$TMPDIR/at_Ünï.json") || fail "Auto --auto-json: stdout and file differ"
 for opt in --stabilize-noise --no-stabilize-noise; do
     expect_auto "Auto $opt" 0 -i "$AT_BFF" --auto-dry-run "$opt"
     grep -q "^CLI: .* $opt\$" <<<"$AUTO_ERR" || fail "Auto $opt: not in the CLI line: $AUTO_ERR"
@@ -294,10 +306,15 @@ python3 - "$TMPDIR/at.json" <<'PY' || fail "Auto --auto-json: unexpected report:
 import json, sys
 r = json.load(open(sys.argv[1], encoding="utf-8"))
 assert r["field_order"]["order"] == "BFF" and r["field_order"]["confidence"] == "high"
-assert r["recommendation"]["params"] == {"Preset": "Fast", "TFF": False, "TR2": 1}
+p, t = r["recommendation"]["params"], r["trials"]
+assert (p["Preset"], p["TFF"], p["TR2"]) == ("Fast", False, 1)
+assert t["status"] == "scored" and len(t["candidates"]) == 5, t["reason"]
+assert next(c["params"] for c in t["candidates"] if c["id"] == t["winner"]) == p
+assert all(c["params"]["TR2"] == 1 and "EZDenoise" not in c["params"] for c in t["candidates"])
+assert all(c["verdict"] and len(c["scores"]) >= 1 for c in t["candidates"]) and "trials_ms" in r["timing"]
 assert r["recommendation"]["exit_code"] == 0 and r["content"]["type"] == "interlaced"
 PY
-pass "Auto-Tune: --auto-json to stdout and to a UTF-8 path, explicit options are kept"
+pass "Auto-Tune: --auto-json to stdout and to a UTF-8 path, explicit options are kept, trial runs repeat exactly"
 
 expect_auto "Auto progressive dry-run" 3 -i "$AT_PROG" --auto-dry-run
 echo "keep me" > "$TMPDIR/at_keep.y4m"
@@ -312,7 +329,9 @@ for n in 20 100; do   # shorter and longer than the buffered opening frames
     cat "$TMPDIR/at_in.y4m" | "$BIN" --auto -i - -o "$TMPDIR/at_pipe.y4m" --preset Fast 2>"$TMPDIR/at_err" >/dev/null \
         || fail "Auto stdin ($n frames): $(tail -n 3 "$TMPDIR/at_err")"
     grep -q "prefix only" "$TMPDIR/at_err" || fail "Auto stdin ($n frames): 'prefix only' missing"
-    "$BIN" -i "$TMPDIR/at_in.y4m" -o "$TMPDIR/at_direct.y4m" --preset Fast --order bff >/dev/null 2>&1
+    at_line "$(grep '^CLI: ' "$TMPDIR/at_err")"     # what the trial runs picked
+    [[ "${at_args[*]}" == "--preset Fast --order bff"* ]] || fail "Auto stdin ($n frames): settings '${at_args[*]}'"
+    "$BIN" -i "$TMPDIR/at_in.y4m" -o "$TMPDIR/at_direct.y4m" "${at_args[@]}" >/dev/null 2>&1
     cmp -s "$TMPDIR/at_pipe.y4m" "$TMPDIR/at_direct.y4m" || fail "Auto stdin ($n frames): output differs from a direct run"
     got="$(( ($(wc -c < "$TMPDIR/at_pipe.y4m") - $(head -n 1 "$TMPDIR/at_pipe.y4m" | wc -c)) / (6 + 192 * 128 * 3 / 2) ))"
     [[ "$got" == "$((2 * n))" ]] || fail "Auto stdin ($n frames): expected $((2 * n)) frames, got $got"
@@ -325,6 +344,14 @@ expect_auto "--auto-force alone" 1 -i "$AT_BFF" -o "$TMPDIR/at_no.y4m" --auto-fo
 expect_auto "--auto-json over the input" 1 -i "$AT_BFF" --auto-dry-run --auto-json "$AT_BFF"
 expect_auto "empty --auto-json" 1 -i "$AT_BFF" --auto-dry-run --auto-json ""
 grep -q "^\[Error\] --auto-json" <<<"$AUTO_ERR" || fail "empty --auto-json: unexpected message: $AUTO_ERR"
+ln -s "$AT_BFF" "$TMPDIR/at_link.y4m"
+expect_auto "--auto-json over the input by another name" 1 -i "$AT_BFF" --auto-dry-run --auto-json "$TMPDIR/at_link.y4m"
+expect_auto "--auto-json onto the output" 1 --auto -i "$AT_BFF" -o "$TMPDIR/at_no.y4m" --auto-json "$TMPDIR/./at_no.y4m"
+expect_auto "--auto-challenge on an encode" 1 --auto -i "$AT_BFF" -o "$TMPDIR/at_no.y4m" --auto-challenge
+grep -q "^\[Error\] --auto-challenge.*--auto-dry-run" <<<"$AUTO_ERR" || fail "--auto --auto-challenge: unexpected message: $AUTO_ERR"
+expect_auto "--auto-challenge alone" 1 -i "$AT_BFF" -o "$TMPDIR/at_no.y4m" --auto-challenge
+expect_auto "--auto-dry-run --device -1" 1 -i "$AT_BFF" --auto-dry-run --device -1
+grep -q "^\[Error\].*--device" <<<"$AUTO_ERR" || fail "--auto-dry-run --device -1: unexpected message: $AUTO_ERR"
 expect_auto "--auto onto the input" 1 --auto -i "$AT_BFF" -o "$AT_BFF"
 expect_auto "bad --auto-grain" 1 -i "$AT_BFF" --auto-dry-run --auto-grain some
 [[ ! -e "$TMPDIR/at_no.y4m" && "$(head -c 9 "$AT_BFF")" == "YUV4MPEG2" ]] || fail "Auto: a rejected run touched a file"
