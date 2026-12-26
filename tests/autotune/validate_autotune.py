@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Auto-Tune validation: detection gates on material with a known answer.
+"""Auto-Tune validation: detection and selection gates on material with a known answer.
 
   python3 tests/autotune/validate_autotune.py [--cli build/qtgmc-hip] [--plugin build/libqtgmc_hip.so]
                                               [--testvid ../testvid] [--only SUITE,...] [--jobs N] [--report out.json]
@@ -11,6 +11,12 @@ Suites (corpus.py builds the clips; every clip is analysed through the CLI, --au
   noise       sigma_V on white, tape-like, 2D grain, MPEG-2, chroma noise and frozen skip blocks
   edge        black intro, very short clips, periodic motion, per-frame Y4M parameters, tiny frames
   local       real files next to the repository, skipped when absent
+  trials      Stage 2 on the held-out titles only: every candidate is rendered in full and compared with the true
+              pictures, and so is the one the trial runs picked; with over-sharpened, plain bob and
+              copied-line adversaries in the race (needs a GPU)
+  fallback    trial runs that cannot take place: no GPU, a GPU that fails (also before a live --auto encode), short or
+              still clips, locked options; what the report says about noise; other sample formats
+  latency     wall-clock time of --auto-dry-run at 1920x1080 and 720x576 per budget, on an otherwise idle machine
   replay      "-i -": zero-drop replay into the encode, md5 against a direct run (needs a GPU)
   vs          CLI and core.qtgmc_hip.AutoTune agree; QTGMC(clip, **AutoTune(clip)) runs (needs VapourSynth)
 
@@ -19,7 +25,14 @@ Gates (exit code 1 if any fails):
   G2 fewer than 1 % false progressive / telecine alarms             G6 replay delivers identical output
   G3 progressive, phase-shifted and telecined clips stop (code 3)   G7 CLI and VapourSynth agree
   G4 the right order is found with high confidence                  G8 edge cases end cleanly
+  G9 held-out selection: mean regret <= 0.4 dB, P95 <= 1.0 dB, more than 0.2 dB worse than the anchor in <= 3 %
+  G10 no adversary that is worse than the anchor is ever selected
+  G11 every fallback ends on the stage 1 settings. With --auto-grain denoise or keep these include EZDenoise or
+      EZKeepGrain by rule; the anchor of the trial runs, C0, never does: there noise options have to win a trial
+  G12 repeated runs give the same report                            G13 --auto-budget balanced within --latency-limit
 
+The suites interlaced, content, codec, noise and edge test the source analysis alone and run without a GPU.
+Everything about trials that was tuned (candidate strengths, veto limits) was tuned on titles of the split "train".
 --calibrate prints the bias of the noise statistics that kBiasV2 / kBiasS2 / kBiasT compensate.
 """
 
@@ -94,8 +107,23 @@ def skip(label: str, why: str) -> None:
 # ----------------------------------------------------------------------------
 # Running the analysis
 # ----------------------------------------------------------------------------
-def analyse(cli: str, src: str, *args: str, stdin=None, env=None) -> tuple[int, dict, str]:
-    """(exit code, JSON report or {}, stderr) of --auto-dry-run --auto-json -"""
+NO_GPU = dict(os.environ, HIP_VISIBLE_DEVICES="-1", CUDA_VISIBLE_DEVICES="-1")
+
+
+def has_gpu(cli: str) -> bool:
+    return subprocess.run([cli, "--benchmark", "--bench-frames", "2", "--bench-size", "160x96"],
+                          capture_output=True).returncode == 0
+
+
+def comparable(report: dict) -> dict:
+    """A report without its wall-clock times"""
+    return {k: v for k, v in report.items() if k != "timing"}
+
+
+def analyse(cli: str, src: str, *args: str, stdin=None, env=None, gpu: bool = False) -> tuple[int, dict, str]:
+    """(exit code, JSON report or {}, stderr) of --auto-dry-run --auto-json -; trial runs only with gpu=True"""
+    if env is None and not gpu:
+        env = NO_GPU
     r = subprocess.run([cli, "-i", src, "--auto-dry-run", "--auto-json", "-", *args], stdin=stdin,
                        capture_output=True, timeout=300, env=env)
     err = r.stderr.decode("utf-8", "replace")
@@ -256,7 +284,7 @@ def run_suites(b: Bench, only: list[str]) -> None:
         skip("codec suite", "ffmpeg not found")
     t0 = time.time()
     with cf.ProcessPoolExecutor(b.a.jobs, initializer=_init_worker, initargs=(b.a, b.work)) as ex:
-        futures = [ex.submit(_run_title, per_title, i) for i in range(len(b.titles))] if per_title else []
+        futures = [ex.submit(_run_title, per_title, i) for i, t in enumerate(b.titles) if not t.short] if per_title else []
         for name, fn in SINGLE.items():
             if name in only:
                 t1 = time.time()
@@ -265,8 +293,13 @@ def run_suites(b: Bench, only: list[str]) -> None:
         clips = [r for f in futures for r in f.result()]
     RESULTS.extend(clips)
     if clips:
-        print(f"=== {', '.join(per_title)}: {len(clips)} clips from {len(b.titles)} titles in {time.time() - t0:.0f} s",
+        print(f"=== {', '.join(per_title)}: {len(clips)} clips from {len({r.name.split()[0] for r in clips})} titles in {time.time() - t0:.0f} s",
               flush=True)
+    for name, fn in ALONE.items():
+        if name in only:
+            t1 = time.time()
+            fn(b)
+            print(f"=== {name}: {time.time() - t1:.0f} s", flush=True)
 
 
 def title(b: Bench, name: str) -> C.Title:
@@ -452,7 +485,7 @@ def damaged_files(b: Bench, frames: list) -> None:
         rc, rep, err = analyse(b.cli, mov)
         want = [w["start"] for w in rep["windows"]]
         size = os.path.getsize(mov)
-        env = dict(os.environ, LD_PRELOAD=lib, EIO_SIZE=str(size), EIO_AT=str(size * (want[2] + 4) // 132))
+        env = dict(NO_GPU, LD_PRELOAD=lib, EIO_SIZE=str(size), EIO_AT=str(size * (want[2] + 4) // 132))
         rc, rep, err = analyse(b.cli, mov, env=env)
         got = [w["start"] for w in rep["windows"]]
         check("G8", rc == 0 and len(want) == 8 and set(want) - set(got) <= {want[2]} and
@@ -516,8 +549,7 @@ def encode_args(stderr: str) -> list[str]:
 
 
 def suite_replay(b: Bench) -> None:
-    probe = subprocess.run([b.cli, "--benchmark", "--bench-frames", "2", "--bench-size", "160x96"], capture_output=True)
-    if probe.returncode != 0:
+    if not has_gpu(b.cli):
         skip("replay suite", "no usable GPU")
         return
     f = C.add_noise(C.interlace(title(b, "object1").pictures(PICTURES), False), 2.0)
@@ -581,8 +613,7 @@ def suite_vs(b: Bench) -> None:
     except vs.Error:
         if not hasattr(core, "qtgmc_hip") or not os.path.samefile(core.qtgmc_hip.plugin_path, b.plugin):
             raise
-    gpu = subprocess.run([b.cli, "--benchmark", "--bench-frames", "2", "--bench-size", "160x96"],
-                         capture_output=True).returncode == 0
+    gpu = has_gpu(b.cli)
 
     def node(frames, tag):
         blank = core.std.BlankClip(format=vs.YUV420P8, width=frames[0][0].shape[1], height=frames[0][0].shape[0],
@@ -606,9 +637,10 @@ def suite_vs(b: Bench) -> None:
               {"Budget": "thorough", "Preset": "Draft"}, ["--auto-budget", "thorough", "--preset", "Draft"]),
              ("progressive", C.progressive(z), 0, "p", {}, []),
              ("telecine", C.telecine(z, True), 2, "t", {}, [])]
+    scored = {cases[0][0], cases[1][0]}
     for name, frames, fb, tag, kw, flags in cases:
         C.write_y4m(src, frames, tag)
-        rc, rep, _ = analyse(b.cli, src, *flags)
+        rc, rep, _ = analyse(b.cli, src, *flags, gpu=True)
         clip = node(frames, fb)
         args, error = None, ""
         try:
@@ -617,12 +649,14 @@ def suite_vs(b: Bench) -> None:
             error = str(e)
         with open(js, encoding="utf-8") as fp:
             rep_vs = json.load(fp)
-        rep.pop("source"), rep_vs.pop("source")
-        diff = [k for k in rep if rep[k] != rep_vs.get(k)]
+        diff = [k for k in rep if k not in ("source", "timing") and rep[k] != rep_vs.get(k)]
         check("G7", not diff and (args is None) == (rc == 3), f"CLI and AutoTune agree: {name}",
               error[:90] if error else str(args) + (f" differs in {diff}" if diff else ""))
+        if gpu and name in scored:
+            check("G7", rep["trials"]["status"] == rep_vs["trials"]["status"] == "scored" and len(rep["trials"]["candidates"]) > 3,
+                  f"trial runs agree in every score: {name}", f"{rep['trials']['winner']}, {rep['trials']['reason']}")
         if args is not None and gpu:
-            d = subprocess.run([b.cli, "-i", src, "-o", out, *rep["recommendation"]["cli"].split()], capture_output=True)
+            d = subprocess.run([b.cli, "-i", src, "-o", out, *shlex.split(rep["recommendation"]["cli"])], capture_output=True)
             res = core.qtgmc_hip.QTGMC(clip, **args)
             h = hashlib.md5()
             for f in res.frames(close=True):
@@ -644,7 +678,456 @@ def suite_vs(b: Bench) -> None:
     os.unlink(js)
 
 
-SINGLE = {"edge": suite_edge, "local": suite_local, "replay": suite_replay, "vs": suite_vs}
+# ----------------------------------------------------------------------------
+# Trial runs. At most GPU_JOBS processes at a time: the driver has few queues, and memory is finite
+# ----------------------------------------------------------------------------
+GPU_JOBS = 4
+TRIAL_PICTURES = 96
+TRIAL_CASES = [  # label, --auto-grain
+    ("clean", "auto"), ("white 2", "auto"), ("white 4", "auto"), ("white 7", "auto"), ("tape 4", "auto"),
+    ("grain 4", "auto"), ("mpeg2", "auto"), ("mpeg2 noisy", "auto"), ("h264", "auto"), ("vhs", "auto"),
+    ("white 4", "denoise"), ("tape 4", "denoise"), ("vhs", "denoise"), ("film grain", "keep")]
+CHALLENGED = {"clean", "white 4", "tape 4", "mpeg2", "vhs"}
+
+
+@dataclass
+class Trial:
+    title: str
+    footage: str
+    split: str
+    case: str
+    policy: str
+    order: str
+    report: dict
+    mse: dict = field(default_factory=dict)          # candidate -> true squared error of the luma
+    challenge: dict = field(default_factory=dict)    # report of the run with adversaries
+    challenge_mse: dict = field(default_factory=dict)
+
+    @property
+    def scored(self) -> bool:
+        return self.report["trials"]["status"] == "scored"
+
+    @property
+    def winner(self) -> str:
+        return self.report["trials"]["winner"]     # None unless scored
+
+    def db(self, a: str, b: str) -> float:
+        """How much smaller the error of a is than that of b, in dB"""
+        m = {**self.challenge_mse, **self.mse}
+        return 10 * float(np.log10(max(m[b], 1e-4) / max(m[a], 1e-4)))
+
+    @property
+    def regret(self) -> float:
+        return max(self.db(c, self.winner) for c in self.mse)
+
+
+def trial_source(p: list, label: str, tff: bool) -> tuple[list, list, tuple | None]:
+    """(frames, true pictures, encoder and extension) of a case"""
+    kind, _, level = label.partition(" ")
+    fo = "tff" if tff else "bff"
+    f, truth, codec = C.interlace(p, tff), p, None
+    if level.isdigit():
+        f = C.add_noise(f, float(level), {"white": "white", "tape": "hcorr", "grain": "grain"}[kind],
+                        0.7 * float(level) if kind == "white" else 0.0)
+    elif kind == "mpeg2":
+        f = C.add_noise(f, 4.0 if level else 1.0)
+        codec = (["-vf", f"setfield={fo}", *MPEG2_I, "-qscale:v", "4" if level else "5"], "mpg")
+    elif kind == "h264":
+        f = C.add_noise(f, 1.5)
+        codec = (["-vf", f"setfield={fo}", *X264_I, f"{fo}=1", "-crf", "22"], "mkv")
+    elif kind == "vhs":
+        truth = C.tape_pictures(p)
+        f = C.tape_defects(C.interlace(truth, tff), 3.0)
+    elif kind == "film":     # the grain is part of the pictures, and it is to be kept
+        truth = C.add_noise(p, 4.0, "grain")
+        f = C.interlace(truth, tff)
+    return f, truth, codec
+
+
+def true_mse(cli: str, src: str, args: list[str], truth: list) -> float:
+    r = subprocess.run([cli, "-i", src, "-o", "-", *args], capture_output=True, timeout=300)
+    if r.returncode:
+        raise RuntimeError(f"{args}: {r.stderr.decode('utf-8', 'replace')[-300:]}")
+    h, w = truth[0].shape
+    at, fs = r.stdout.index(b"\n") + 1, w * h * 3 // 2 + 6
+    n = (len(r.stdout) - at) // fs
+    if n != len(truth):
+        raise RuntimeError(f"{args}: {n} pictures out, {len(truth)} expected")
+    pic = np.frombuffer(r.stdout, np.uint8)
+    return float(np.mean([((pic[at + k * fs + 6:at + k * fs + 6 + w * h].reshape(h, w) - truth[k]) ** 2).mean(dtype=np.float64)
+                          for k in range(8, n - 8)]))     # without the first and last pictures, which lack neighbours
+
+
+def _trials_of_title(index: int) -> list[Trial]:
+    b = _BENCH
+    t = b.titles[index]
+    p = t.pictures(TRIAL_PICTURES)
+    out = []
+    labels = list(dict.fromkeys(case for case, _ in TRIAL_CASES))
+    done = {}      # (case, settings) -> true error: the policies share most of their candidates
+    for i, (case, policy) in enumerate(TRIAL_CASES):
+        tff = (labels.index(case) + index) % 2 == 0
+        f, truth, codec = trial_source(p, case, tff)
+        if codec and not FFMPEG:
+            continue
+        order = "TFF" if tff else "BFF"
+        src = b.path(f"trial_{index}_{i}.y4m")
+        C.write_y4m(src, f, "t" if tff else "b")
+        if codec:
+            q = src[:-3] + codec[1]
+            C.encode(src, q, *codec[0])
+            os.unlink(src)
+            src = q
+        luma = [pic[0] for pic in truth]
+        args = ("--order", order.lower(), "--auto-grain", policy)
+        rc, rep, err = analyse(b.cli, src, *args, gpu=True)
+        if not rep:
+            raise RuntimeError(f"trials/{t.name} {case}: rc={rc}, no report: {err[-500:]}")
+        r = Trial(t.name, t.footage, t.split, case, policy, order, rep)
+
+        def measure(rows):
+            for c in rows:
+                if (case, c["cli"]) not in done:
+                    done[case, c["cli"]] = true_mse(b.cli, src, shlex.split(c["cli"]), luma)
+            return {c["id"]: done[case, c["cli"]] for c in rows}
+        r.mse = measure(rep["trials"]["candidates"])
+        if case in CHALLENGED and policy == "auto":
+            r.challenge = analyse(b.cli, src, *args, "--auto-challenge", gpu=True)[1]
+            r.challenge_mse = measure(r.challenge["trials"]["candidates"])
+        os.unlink(src)
+        out.append(r)
+    return out
+
+
+TRIALS: list[Trial] = []
+
+
+def suite_trials(b: Bench) -> None:
+    if not has_gpu(b.cli):
+        skip("trials suite", "no usable GPU")
+        return
+    train = {t.footage for t in b.titles if t.split == "train"}
+    names = [x for x in b.a.title.split(",") if x]
+    held = [i for i, t in enumerate(b.titles) if t.split == b.a.split and (not names or t.name.startswith(tuple(names)))]
+    lost = [x for x in names if not any(b.titles[i].name.startswith(x) for i in held)]
+    if not check("G9", held and not lost, f"--title selects titles of the split {b.a.split}",
+                 f"{len(held)} titles" + (f"; nothing starts with: {', '.join(lost)}" if lost else "")):
+        return
+    test = {t.footage for t in b.titles if t.split == "test"}
+    check("G9", not train & test, "no footage is in both splits", f"{len(train)} sources for training, {len(test)} held out")
+    with cf.ProcessPoolExecutor(GPU_JOBS, initializer=_init_worker, initargs=(b.a, b.work)) as ex:
+        for rs in ex.map(_trials_of_title, held):
+            TRIALS.extend(rs)
+            print(f"  {rs[0].title}: {len(rs)} clips, " + ", ".join(f"{r.case} {r.winner}" for r in rs), flush=True)
+
+
+def trial_gates(a: argparse.Namespace) -> None:
+    if not TRIALS:
+        return
+    print(f"\n--- trial runs on {'held-out' if a.split == 'test' else 'TRAINING'} titles ---")
+    scored = [r for r in TRIALS if r.scored]
+    skipped = [r for r in TRIALS if not r.scored]
+    odd = [f"{r.title} {r.case}: {r.report['trials']['status']}, winner {r.winner}" for r in TRIALS
+           if (r.winner in r.mse) != r.scored or r.report["trials"]["status"] == "failed" or bool(r.mse) != r.scored]
+    if not check("G9", scored and not odd, "every trial run is scored and names a winner, or is skipped", "; ".join(odd[:8])):
+        return
+
+    def row(name: str, rs: list[Trial]) -> tuple[float, float, float]:
+        reg = [r.regret for r in rs]
+        gain = [r.db(r.winner, "C0") for r in rs]
+        worse = sum(g < -0.2 for g in gain) / len(rs)
+        print(f"  {name:24s} {len(rs):4d}   {np.mean(reg):5.2f}  {np.percentile(reg, 95):5.2f}  {max(reg):5.2f}   "
+              f"{100 * worse:5.1f} %    {np.mean(gain):+5.2f}   "
+              + " ".join(f"{w}:{sum(r.winner == w for r in rs)}" for w in sorted({r.winner for r in rs})))
+        return float(np.mean(reg)), float(np.percentile(reg, 95)), worse
+    print("  case                     clips  regret [dB]           worse than   gain over  selected\n"
+          "                                  mean    P95    max   C0 by >0.2   C0 [dB]")
+    for case, policy in TRIAL_CASES:
+        rs = [r for r in scored if (r.case, r.policy) == (case, policy)]
+        if rs:
+            row(case + ("" if policy == "auto" else f" ({policy})"), rs)
+    for order in ("TFF", "BFF"):
+        row(f"all {order}", [r for r in scored if r.order == order])
+    mean, p95, worse = row("all", scored)
+    bad = "".join(f"\n       {r.title} {r.case} ({r.policy}): {r.winner}, regret {r.regret:.2f} dB, "
+                  f"{r.db(r.winner, 'C0'):+.2f} dB over C0" for r in sorted(scored, key=lambda r: -r.regret)[:8])
+    check("G9", mean <= 0.4, "mean regret at most 0.4 dB", f"{mean:.3f} dB on {len(scored)} clips")
+    check("G9", p95 <= 1.0, "P95 of the regret at most 1.0 dB", f"{p95:.3f} dB; largest:{bad}")
+    check("G9", worse <= 0.03, "worse than the anchor by more than 0.2 dB in at most 3 %", f"{100 * worse:.1f} %")
+    why = {}
+    for r in skipped:
+        why.setdefault(r.report["trials"]["reason"], []).append(f"{r.title} {r.case}")
+    check("G9", len(skipped) <= 0.15 * len(TRIALS), "at least 85 % of the clips are scored",
+          f"{len(scored)}/{len(TRIALS)}" + "".join(f"\n       {k}: {', '.join(v)}" for k, v in why.items()))
+    auto = [c for r in TRIALS if r.policy == "auto" for c in r.report["trials"]["candidates"]]
+    check("G9", not any({"EZDenoise", "EZKeepGrain"} & set(c["params"]) for c in auto),
+          "--auto-grain auto never tries a denoiser", f"{len(auto)} candidates")
+    for policy, key in (("denoise", "EZDenoise"), ("keep", "EZKeepGrain")):
+        rs = [r for r in scored if r.policy == policy]
+        if not rs:
+            continue
+        cand = [[c for c in r.report["trials"]["candidates"] if key in c["params"]] for r in rs]
+        wins = [r for r in rs if key in r.report["recommendation"]["params"]]
+        gain = [r.db(r.winner, "C0") for r in wins]
+        # Little of the training titles has real grain, and none of it is worth keeping: there only the first part holds
+        won = len(wins) >= 0.2 * len(rs) and np.mean(gain) > 0.5
+        check("G9", all(cand) and (won or a.split == "train"),
+              f"--auto-grain {policy}: {key} is always tried" + (", and wins on some clips with a true gain" if won else ""),
+              f"wins {len(wins)} of {len(rs)}, gain over C0 {np.mean(gain) if gain else 0:+.2f} dB; vetoed on "
+              f"{sum(all(c['vetoes'] for c in cs) for cs in cand)}")
+
+    print("\n  adversary                        clips  worse than C0  vetoed  outscored  selected although worse")
+    for x, label in (("X1", "over-sharpened"), ("X2", "plain bob"), ("X3", "over-sharpened, lines copied")):
+        n = worse_n = veto = outscored = 0
+        fooled = []
+        for r in scored:
+            c = next((c for c in r.challenge.get("trials", {}).get("candidates", []) if c["id"] == x), None)
+            if c is None:
+                continue
+            n += 1
+            if r.db(x, "C0") >= -0.2:
+                continue
+            worse_n += 1
+            veto += bool(c["vetoes"])
+            outscored += not c["vetoes"] and c["verdict"] != "selected"
+            if c["verdict"] == "selected":
+                fooled.append(f"{r.title} {r.case}")
+        print(f"  {label:32s} {n:4d}   {worse_n:8d}     {veto:4d}   {outscored:6d}    {len(fooled):6d}")
+        check("G10", not fooled and worse_n > 0, f"adversary {x} ({label}) is never selected where it does harm",
+              "; ".join(fooled))
+    challenged = [r for r in scored if r.challenge]
+    check("G10", all(r.challenge["trials"]["status"] == "scored" and r.challenge["trials"]["winner"] for r in challenged),
+          "every run with adversaries is scored", f"{len(challenged)} clips")
+    fooled = [f"{r.title} {r.case}" for r in challenged if (r.challenge["trials"]["winner"] or "").startswith("X")
+              and r.db(r.challenge["trials"]["winner"], "C0") < 0.2]
+    check("G10", not fooled, "an adversary only ever wins with a true gain", "; ".join(fooled))
+
+
+# hipMalloc() fails for FAIL_FOR calls from number FAIL_AT on, like a GPU whose memory another program has taken: the
+# request becomes one that no GPU can meet, so that the runtime also remembers the error as it always does.
+# FAIL_SIZE: requests of this size fail, and the runtime does not know about it
+FAIL_SHIM = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <stddef.h>
+static long calls;
+static long num(const char* name, long other) { const char* v = getenv(name); return v ? atol(v) : other; }
+int hipMalloc(void** p, size_t n) {
+    int (*real)(void**, size_t) = (int (*)(void**, size_t))dlsym(RTLD_NEXT, "hipMalloc");
+    const long at = num("FAIL_AT", 0), k = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
+    if ((long)n == num("FAIL_SIZE", -1)) { *p = NULL; return 2; }
+    return real(p, at && k >= at && k < at + num("FAIL_FOR", 1L << 40) ? (size_t)1 << 62 : n);
+}
+"""
+
+NOISE_KEYS = {"EZDenoise", "EZKeepGrain", "ChromaNoise"}
+
+
+def true_label(c: dict, anchor: dict) -> bool:
+    """The label of a candidate names what differs from the anchor, and nothing else"""
+    changed = {k for k in {**c["params"], **anchor["params"]} if c["params"].get(k) != anchor["params"].get(k)}
+    return {part.split()[0] for part in c["label"].split(", ")} == changed
+
+
+def suite_fallback(b: Bench) -> None:
+    pan = title(b, "pan3").pictures(PICTURES)
+    frames = C.add_noise(C.interlace(pan, True), 3.0)
+    src, noisy, out, direct = (b.path(f"fallback{x}.y4m") for x in ("", "_noisy", "_out", "_direct"))
+    C.write_y4m(src, frames, "t")
+    C.write_y4m(noisy, C.add_noise(C.interlace(title(b, "object1").pictures(PICTURES), True), 4.0), "t")
+    rc, plain, err = analyse(b.cli, src)
+    t = plain["trials"]
+    check("G11", rc == 0 and t["status"] == "skipped" and "no usable GPU" in t["reason"] and not t["candidates"] and
+          any("no trial runs" in w for w in plain["warnings"]) and plain["recommendation"]["params"] ==
+          {"Preset": "Slower", "TFF": True}, "no GPU: stage 1 settings, with a note", t["reason"])
+    # The policies: without trial runs the rules of stage 1 apply, and these do set the noise options
+    rules = {}
+    for policy, key in (("denoise", "EZDenoise"), ("keep", "EZKeepGrain")):
+        rc, rules[policy], _ = analyse(b.cli, noisy, "--auto-grain", policy)
+        par = rules[policy]["recommendation"]["params"]
+        check("G11", rc == 0 and rules[policy]["trials"]["status"] == "skipped" and set(par) - NOISE_KEYS == {"Preset", "TFF"} and
+              par.get(key, 0) > 0, f"no GPU, --auto-grain {policy}: {key} by the rules of stage 1", str(par))
+
+    def stage1(rep: dict, want: dict) -> bool:
+        return rep["recommendation"]["params"] == want["recommendation"]["params"]
+
+    def why(rep: dict) -> str:
+        return next((x for x in rep["rationale"] if "although it was requested" in x), "")
+    if not has_gpu(b.cli):
+        skip("fallback suite, the rest", "no usable GPU")
+        for p in (src, noisy):
+            os.unlink(p)
+        return
+
+    rc, rep, _ = analyse(b.cli, src, gpu=True)
+    t = rep["trials"]
+    win = next((c for c in t["candidates"] if c["id"] == t["winner"]), None)
+    same = [k for k in ("content", "field_order", "noise", "windows", "texture") if rep[k] != plain[k]]
+    check("G11", rc == 0 and t["status"] == "scored" and win and win["params"] == rep["recommendation"]["params"] and
+          win["cli"] == rep["recommendation"]["cli"] and not same,
+          "with a GPU: the winner is what is recommended, and the source analysis is unchanged", f"{t['winner']}: {t['reason']}")
+    # pan3 moves everywhere: stage 1 takes a part of its texture for noise, the trial runs follow the motion
+    advice, first = rep["denoise_suggestion"], plain["denoise_suggestion"]
+    check("G11", first and advice and t["noise"] < rep["noise"]["sigma"] - 1 and advice["EZDenoise"] < first["EZDenoise"] and
+          0.35 * t["noise"] < advice["EZDenoise"] < 0.55 * t["noise"] and
+          sum("Noise is left alone" in x and f"noise sigma {t['noise']:.1f}" in x for x in rep["rationale"]) == 1,
+          "the denoise suggestion follows the noise level of the trial runs",
+          f"sigma {rep['noise']['sigma']} -> {t['noise']} (true 3.0), EZDenoise {first} -> {advice}")
+    C.write_y4m(out, C.interlace(pan, True), "t")
+    _, before, _ = analyse(b.cli, out, "--auto-grain", "denoise")
+    for policy in ("auto", "denoise", "keep"):
+        rc, rep, _ = analyse(b.cli, out, "--auto-grain", policy, gpu=True)
+        check("G11", "EZDenoise" in before["recommendation"]["params"] and rep["trials"]["status"] == "scored" and
+              rep["trials"]["noise"] < 1 and rep["denoise_suggestion"] is None and
+              not NOISE_KEYS & set(rep["recommendation"]["params"]) and (policy == "auto" or "the source is clean" in why(rep)),
+              f"clean moving texture, --auto-grain {policy}: recognised as clean by the trial runs",
+              f"sigma {rep['noise']['sigma']} -> {rep['trials']['noise']}; {why(rep)}")
+
+    # MEFusion and Draft rule out SourceMatch, but not the noise options
+    for policy, key in (("denoise", "EZDenoise"), ("keep", "EZKeepGrain")):
+        for flags in (("--me-fusion", "medium"), ("--preset", "Draft"), ()):
+            rc, rep, _ = analyse(b.cli, noisy, "--auto-grain", policy, *flags, gpu=True)
+            t = rep["trials"]
+            tried = [c for c in t["candidates"] if key in c["params"]]
+            win = next((c for c in t["candidates"] if c["id"] == t["winner"]), {"params": {}})
+            ok = len(tried) == (2 if policy == "denoise" else 1) and all(("SourceMatch" in c["params"]) == (not flags) for c in tried)
+            gained = [c for c in tried if c["l"] < -0.05 and not c["vetoes"]]
+            told = why(rep)
+            honest = not told if key in win["params"] else ("did not lower" in told) == (not gained and not all(c["vetoes"] for c in tried)) and \
+                ("vetoed" in told) == all(c["vetoes"] for c in tried) and told
+            check("G11", rc == 0 and t["status"] == "scored" and ok and honest and
+                  win["params"] == rep["recommendation"]["params"], f"{' '.join(flags) or 'defaults'}, --auto-grain {policy}: {key} is "
+                  "tried, and the report says what came of it", f"{t['winner']}, " + "; ".join(f"{c['id']} {c['label']}: {c['gain_db']} dB" for c in tried)
+                  + (f"; {told}" if told else ""))
+
+    cc = shutil.which("cc") if sys.platform.startswith("linux") else None
+    hip = cc and "libamdhip64" in subprocess.run(["ldd", b.cli], capture_output=True, **UTF8).stdout
+    if not hip:
+        skip("G11 failing GPU", "needs Linux, a C compiler and the ROCm build")
+    else:
+        lib = b.path("fail.so")
+        subprocess.run([cc, "-shared", "-fPIC", "-x", "c", "-", "-o", lib, "-ldl"], input=FAIL_SHIM.encode(), check=True)
+
+        def failing(**kw) -> dict:
+            return dict(os.environ, LD_PRELOAD=lib, **{k: str(v) for k, v in kw.items()})
+        # The first pipeline, in its middle, and a later one
+        for clip, want, at, flags in ((src, plain, 1, ()), (src, plain, 30, ()), (src, plain, 200, ()),
+                                      (noisy, rules["denoise"], 30, ("--auto-grain", "denoise")),
+                                      (noisy, rules["keep"], 200, ("--auto-grain", "keep"))):
+            rc, rep, err = analyse(b.cli, clip, *flags, env=failing(FAIL_AT=at))
+            t = rep["trials"]
+            check("G11", rc == 0 and t["status"] == "failed" and not t["candidates"] and not t["clips"] and stage1(rep, want) and
+                  "given up" in err and rep["denoise_suggestion"] == want["denoise_suggestion"],
+                  f"GPU memory runs out at allocation {at}{' ' * bool(flags)}{' '.join(flags)}: stage 1 settings, with a note", t["reason"])
+        # Only the weights of the refined match fail (their prescreener is the one buffer of 280 floats): the pipeline would
+        # go on with EDI, which is not the candidate
+        rc, rep, err = analyse(b.cli, src, "--edi", "BWDIF", env=failing(FAIL_SIZE=1120))
+        check("G11", rc == 0 and rep["trials"]["status"] == "failed" and "NNEDI3" in rep["trials"]["reason"] and
+              rep["recommendation"]["params"] == {"Preset": "Slower", "TFF": True, "EdiMode": "BWDIF"},
+              "no memory for the NNEDI3 weights of MatchEdi2: not scored as if it were NNEDI3", rep["trials"]["reason"])
+        # One allocation fails, then the memory is back: the encode after the trial runs must not trip over the old error
+        for at in (30, 200):
+            r = subprocess.run([b.cli, "--auto", "-i", src, "-o", out, "--preset", "Fast"], capture_output=True,
+                               env=failing(FAIL_AT=at, FAIL_FOR=1), **UTF8)
+            args = encode_args(r.stderr)
+            d = subprocess.run([b.cli, "-i", src, "-o", direct, *args], capture_output=True, **UTF8)
+            check("G11", r.returncode == 0 == d.returncode and "given up" in r.stderr and args and
+                  md5_frames(out) == md5_frames(direct), f"--auto encodes after a trial run without memory (allocation {at})",
+                  " ".join(args) if r.returncode == 0 else r.stderr.strip().splitlines()[-1][:200])
+        os.unlink(lib)
+        os.unlink(direct)
+
+    def skipped(label, frames, needle, *args, params=None):
+        C.write_y4m(src, frames, "t")
+        rc, rep, _ = analyse(b.cli, src, *args, gpu=True)
+        t = rep["trials"]
+        check("G11", rc in (0, 2) and t["status"] == "skipped" and needle in t["reason"] and not t["candidates"] and not t["clips"] and
+              rep["recommendation"]["params"] == (params or plain["recommendation"]["params"]), label, t["reason"])
+    skipped("11 frames", frames[:11], "short")
+    skipped("still picture", C.interlace(extra("static"), True), "moves")
+    locked = ("--source-match", "1", "--edi", "NNEDI3", "--refine-motion", "--lossless", "0", "--sharpness", "0.5")
+    params = {"Preset": "Slower", "TFF": True, "EdiMode": "NNEDI3", "SourceMatch": 1, "RefineMotion": True,
+              "Sharpness": 0.5}   # Lossless 0 is the default, and defaults are not written out
+    skipped("every option locked", frames, "nothing to choose", *locked, params=params)
+    # The same, but stage 1 sees noise to remove, and only the trial clips show that there is none
+    skipped("every option locked, clean, --auto-grain denoise", C.interlace(pan, True), "nothing to choose", *locked,
+            "--auto-grain", "denoise", params={**params, **{k: v for k, v in before["recommendation"]["params"].items() if k in NOISE_KEYS}})
+
+    default = {"Lossless": 0}
+    C.write_y4m(src, C.add_noise(C.interlace(pan, True), 4.0), "t")
+    for args, key, value in ((("--source-match", "1"), "SourceMatch", 1), (("--sharpness", "0.7"), "Sharpness", 0.7),
+                             (("--lossless", "0"), "Lossless", 0), (("--edi", "BWDIF"), "EdiMode", "BWDIF"),
+                             (("--tr2", "1"), "TR2", 1), (("--refine-motion",), "RefineMotion", True)):
+        rc, rep, _ = analyse(b.cli, src, *args, "--auto-grain", "denoise", gpu=True)
+        cs = rep["trials"]["candidates"]
+        cfg = [json.dumps(c["params"], sort_keys=True) for c in cs]
+        wrong = [f"{c['id']} {c['label']}" for c in cs[1:] if not true_label(c, cs[0])]
+        check("G11", rep["trials"]["status"] == "scored" and all(c["params"].get(key, default.get(key)) == value for c in cs) and
+              len(set(cfg)) == len(cfg) and not wrong, f"{' '.join(args)} holds in every candidate, and the labels name what differs",
+              f"{len(cs)} candidates; " + "; ".join(wrong or [c["label"] for c in cs[1:]]))
+
+    # Other sample formats: the same picture, so nearly the same scores
+    if FFMPEG:
+        _, ref, _ = analyse(b.cli, src, "--auto-grain", "denoise", gpu=True)
+        want = {c["id"]: c for c in ref["trials"]["candidates"]}
+        for pix in ("yuv420p10le", "yuv420p16le", "yuv422p", "yuv422p10le", "yuv444p", "yuv444p12le"):
+            q = b.path(f"trial_{pix}.y4m")
+            C.encode(src, q, "-pix_fmt", pix, "-strict", "-1")
+            rc, rep, _ = analyse(b.cli, q, "--auto-grain", "denoise", gpu=True)
+            t = rep["trials"]
+            got = {c["id"]: c for c in t["candidates"]}
+            off = max((abs(got[k]["scores"][0]["l"] - want[k]["scores"][0]["l"]) for k in want if k in got), default=9)
+            check("G11", rc == 0 and t["status"] == "scored" and set(got) == set(want) and off < 0.05 and
+                  t["winner"] == ref["trials"]["winner"], f"{pix}: scored like yuv420p",
+                  f"{rep['source']['format']}, {t['winner']}, scores within {10 / np.log(10) * off:.2f} dB")
+            os.unlink(q)
+
+    # The same report every time, also while other programs use the GPU
+    for budget in ("fast", "balanced", "thorough"):
+        def once(_):
+            r = subprocess.run([b.cli, "-i", src, "--auto-dry-run", "--auto-json", "-", "--auto-budget", budget,
+                                "--auto-grain", "denoise"], capture_output=True)
+            return [ln for ln in r.stdout.splitlines() if not ln.lstrip().startswith(b'"timing"')]
+        with cf.ThreadPoolExecutor(2) as ex:
+            runs = list(ex.map(once, range(4)))
+        t = json.loads(b"\n".join(runs[0]))["trials"] if runs[0] else {"status": "no report", "winner": None}
+        check("G12", t["status"] == "scored" and t["winner"] and all(r == runs[0] for r in runs),
+              f"4 runs, --auto-budget {budget}: the same report", f"{t['status']}, {t['winner']}")
+    for p in (src, noisy, out):
+        if os.path.exists(p):
+            os.unlink(p)
+
+
+def suite_latency(b: Bench) -> None:
+    if not has_gpu(b.cli):
+        skip("latency suite", "no usable GPU")
+        return
+    p = title(b, "pan3").pictures(PICTURES)
+    src = b.path("latency.y4m")
+    print("\n  source                      budget     wall clock   analysis  trial runs  clips  candidates  selected")
+    for name, w, h in (("1080i", 1920, 1080), ("576i", 720, 576)):
+        frames = C.interlace(C.tiled(p, w, h), True)
+        for label, f in (("clean", frames), ("noisy", C.add_noise(frames, 4.0, "white", 2.0))):
+            C.write_y4m(src, f, "t", size=(w, h))
+            for budget in ("fast", "balanced", "thorough"):
+                t0 = time.time()
+                rc, rep, err = analyse(b.cli, src, "--auto-budget", budget, gpu=True)
+                dt = time.time() - t0
+                t, ms, got = rep["trials"], rep["timing"], (rep["source"]["width"], rep["source"]["height"])
+                if got != (w, h):
+                    check("G13", False, f"{name} {label}: the clip is {w}x{h}", f"{got[0]}x{got[1]}")
+                print(f"  {name} {label:6s} {len(f):4d} frames   {budget:9s} {dt:7.1f} s   {ms['analysis_ms'] / 1000:6.1f} s   "
+                      f"{ms['trials_ms'] / 1000:6.1f} s   {len(t['clips']):3d}    {len(t['candidates']):5d}       {t['winner']}",
+                      flush=True)
+                if budget == "balanced":
+                    check("G13", t["status"] == "scored" and dt <= b.a.latency_limit,
+                          f"{w}x{h} {label}, balanced: within {b.a.latency_limit:g} s", f"{dt:.1f} s")
+    os.unlink(src)
+
+
+SINGLE = {"edge": suite_edge, "local": suite_local, "replay": suite_replay, "vs": suite_vs, "fallback": suite_fallback}
+ALONE = {"trials": suite_trials, "latency": suite_latency}     # after the others: they need the machine for themselves
 
 
 # ----------------------------------------------------------------------------
@@ -750,7 +1233,8 @@ def summary() -> int:
     failed = 0
     names = {"G1": "no confident wrong field order", "G2": "false alarms below 1 %", "G3": "wrong-tool detection",
              "G4": "field order found", "G5": "noise accuracy", "G6": "replay", "G7": "CLI and VapourSynth agree",
-             "G8": "edge cases"}
+             "G8": "edge cases", "G9": "held-out regret of the trial runs", "G10": "adversaries",
+             "G11": "fallback without trial runs", "G12": "repeatability", "G13": "latency"}
     for g, text in names.items():
         c = [ok for gate, ok, _ in CHECKS if gate == g]
         if not c:
@@ -771,12 +1255,16 @@ def main() -> int:
                     help="directory with the optional real progressive titles")
     ap.add_argument("--only", default="", help="comma separated suites")
     ap.add_argument("--jobs", type=int, default=max(1, min(10, (os.cpu_count() or 2) - 2)))
+    ap.add_argument("--split", choices=("test", "train"), default="test",
+                    help="titles of the trials suite: test = held out (the gates), train = for calibration")
+    ap.add_argument("--title", default="", help="trials suite: only titles whose names start so (comma separated)")
+    ap.add_argument("--latency-limit", type=float, default=12.0, help="seconds for --auto-budget balanced (default 12)")
     ap.add_argument("--report", help="write every result as JSON")
     ap.add_argument("--calibrate", action="store_true")
     a = ap.parse_args()
     a.cli, a.plugin, a.testvid = (os.path.abspath(p) for p in (a.cli, a.plugin, a.testvid))
-    only = [x for x in a.only.split(",") if x] or [*PER_TITLE, *SINGLE]
-    unknown = set(only) - set(PER_TITLE) - set(SINGLE)
+    only = [x for x in a.only.split(",") if x] or [*PER_TITLE, *SINGLE, *ALONE]
+    unknown = set(only) - set(PER_TITLE) - set(SINGLE) - set(ALONE)
     if unknown:
         ap.error(f"unknown suite: {', '.join(sorted(unknown))}")
     if not os.path.isfile(a.cli):
@@ -792,11 +1280,12 @@ def main() -> int:
             skip(f"real title {m}", f"not in {a.testvid}, or ffmpeg missing")
         run_suites(b, only)
         gates()
+        trial_gates(a)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if a.report:
         with open(a.report, "w", encoding="utf-8") as fp:
-            json.dump([r.__dict__ for r in RESULTS], fp)
+            json.dump({"clips": [r.__dict__ for r in RESULTS], "trials": [r.__dict__ for r in TRIALS]}, fp)
     rc = summary()
     print(f"=== {'ALL GATES PASSED' if rc == 0 else 'GATES FAILED'} ({time.time() - t0:.0f} s) ===")
     return rc

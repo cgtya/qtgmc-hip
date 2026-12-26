@@ -14,7 +14,7 @@ measurement unless --bench is given.
   G8  vspipe -p throughput (num_threads 1/4/12) vs CLI (--benchmark and Y4M pipe)
   G9  argument / format validation: K4 rejections, WeightsPath, DeviceId+device, unsupported
       formats, overflow-safe double-rate _Duration / fps rationals
-  G10 AutoTune: QTGMC(clip, **AutoTune(clip)), same report as the CLI, UTF-8 ReportPath, Force,
+  G10 AutoTune: QTGMC(clip, **AutoTune(clip)), same report and trial runs as the CLI, UTF-8 ReportPath, Force, CachePath,
       progressive / telecined clips rejected (accuracy: tests/autotune/validate_autotune.py)
 
 Every test prints one [PASS]/[FAIL] line; the exit code is non-zero when anything failed.
@@ -35,6 +35,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1222,6 +1223,171 @@ def moving_frames(kind: str, num: int, width: int = 320, height: int = 192) -> l
     return frames
 
 
+def g10_cache(s: Suite, ctx) -> None:
+    """CachePath: a second call returns the stored result; any change of clip or arguments measures anew."""
+    tune = ctx.core.qtgmc_hip.AutoTune
+    path = os.path.join(s.work, "Önbellek_Ω.qtgmc")
+    report = os.path.join(s.work, "cache_report.json")
+    w, h = 192, 128
+    frames = moving_frames("tff", 40, w, h)
+
+    def clip_of(fr, prop=2, flipped=()):
+        return planes_clip(ctx.core, lambda n: fr[n], len(fr), w, h, vs.YUV420P8, props={"_FieldBased": prop},
+                           per_frame_props=lambda n: {"_FieldBased": 3 - prop} if n in flipped else {})
+    clip = clip_of(frames)
+
+    def call(c=clip, **kw) -> tuple[bool, dict, dict]:
+        """(from the cache?, arguments, report)"""
+        ctx.logs.clear()
+        args = dict(tune(c, CachePath=path, ReportPath=report, **kw))
+        with open(report, encoding="utf-8") as fp:
+            return any("(from the cache)" in m for _, m in ctx.logs), args, json.load(fp)
+
+    first, again = call(), call()
+    check(not first[0] and again[0] and first[1:] == again[1:] and os.path.isfile(path),
+          "G10 CachePath (non-ASCII): the second call returns the same arguments and report from the file", str(again[1]))
+    check(not [f for f in os.listdir(s.work) if f.endswith(".tmp")], "G10 CachePath: no temporary file is left behind")
+    times = []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        tune(clip, CachePath=path)
+        times.append(1000 * (time.perf_counter() - t0))
+    # Measured: under 2 ms. The limit leaves room for a machine that is busy with the other groups
+    check(sorted(times)[10] < 5, "G10 CachePath: a hit takes under 5 ms, with the source frames that identify the clip",
+          f"{min(times):.2f} ms at best, {sorted(times)[10]:.2f} ms median")
+
+    good = open(path, "rb").read()
+    other = [list(p) for p in frames]
+    other[0] = [other[0][0].copy(), *other[0][1:]]
+    other[0][0][0, 0] ^= 1
+    late = [list(p) for p in frames]                 # one frame in the middle of the clip
+    late[17] = [late[17][0] ^ 3, *late[17][1:]]
+    weights = os.path.join(s.work, "cache_weights.bin")
+    shutil.copy2(s.weights, weights)
+    for label, c, kw in (("Budget", clip, {"Budget": "fast"}), ("Grain", clip, {"Grain": "denoise"}),
+                         ("an explicit argument", clip, {"SourceMatch": 1}), ("Preset", clip, {"Preset": "Fast"}),
+                         ("one changed source sample", clip_of(other), {}), ("the number of frames", clip_of(frames[:36]), {}),
+                         ("a changed frame 17", clip_of(late), {}), ("_FieldBased", clip_of(frames, 1), {}),
+                         ("_FieldBased of frames 20 to 24 alone", clip_of(frames, 2, range(20, 25)), {}),
+                         ("WeightsPath", clip, {"WeightsPath": weights})):
+        with open(path, "wb") as fp:
+            fp.write(good)                           # the file of the plain call
+        miss, hit = call(c, **kw), call(c, **kw)
+        check(not miss[0] and hit[0] and miss[1:] == hit[1:], f"G10 CachePath: {label} invalidates the entry")
+    for label, data in (("cut off", good[:len(good) // 2]), ("one flipped bit", good[:300] + bytes([good[300] ^ 1]) + good[301:]),
+                        ("empty", b"")):
+        with open(path, "wb") as fp:
+            fp.write(data)
+        r = call(clip_of(frames, 1))
+        check(not r[0] and call(clip_of(frames, 1))[0], f"G10 CachePath: a damaged file ({label}) is measured again and replaced")
+    call(WeightsPath=weights)
+    os.utime(weights, (1, 1))
+    check(not call(WeightsPath=weights)[0], "G10 CachePath: another weights file under the same name invalidates the entry")
+
+    # Long clips are sampled. Nothing of the windows that the analysis looks at may change unnoticed
+    n = 400
+    many = moving_frames("tff", n, w, h)
+    base = call(clip_of(many), Budget="fast")
+    cut = [p if k < n // 2 else [p[0][::-1].copy(), *p[1:]] for k, p in enumerate(many)]
+    for label, c in (("the second half of a long clip", clip_of(cut)),
+                     ("_FieldBased of the second half of a long clip", clip_of(many, 2, range(n // 2, n)))):
+        call(clip_of(many), Budget="fast")
+        check(not base[0] and call(clip_of(many), Budget="fast")[0] and not call(c, Budget="fast")[0],
+              f"G10 CachePath: {label} invalidates the entry")
+    del many, cut, c
+
+    # A file that is there but cannot be read is not ours to replace
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        locked = os.path.join(s.work, "locked_cache")
+        shutil.copy2(path, locked)
+        before = open(locked, "rb").read()
+        os.chmod(locked, 0)
+        ctx.logs.clear()
+        got = dict(tune(clip, CachePath=locked))
+        os.chmod(locked, 0o600)
+        check(got == first[1] and open(locked, "rb").read() == before and
+              any(t == vs.MESSAGE_TYPE_WARNING and "CachePath" in m for t, m in ctx.logs),
+              "G10 CachePath: an existing file that cannot be read is not overwritten",
+              "; ".join(m for t, m in ctx.logs if t == vs.MESSAGE_TYPE_WARNING))
+    folder = os.path.join(s.work, "cache_folder")
+    os.makedirs(folder)
+    ctx.logs.clear()
+    check(dict(tune(clip, CachePath=folder)) == first[1] and os.path.isdir(folder) and
+          any(t == vs.MESSAGE_TYPE_WARNING and "CachePath" in m for t, m in ctx.logs), "G10 CachePath: a directory is left alone")
+    cwd = os.getcwd()
+    os.chdir(s.work)
+    try:
+        alias = [("r.json", "./r.json"), (os.path.join(s.work, "r.json"), "r.json"),
+                 (os.path.join("cache_folder", "..", "r.json"), "r.json")]
+        if IS_WINDOWS:
+            alias.append(("R.JSON", "r.json"))
+        for a, b in alias:                           # neither file exists
+            _expect_error(ctx, f"G10 CachePath={a}, ReportPath={b} -> vs.Error", "must not name the same file",
+                          lambda a=a, b=b: tune(clip, CachePath=a, ReportPath=b))
+        check(not os.path.exists("r.json"), "G10 CachePath = ReportPath: nothing is written")
+    finally:
+        os.chdir(cwd)
+    keep = open(path, "rb").read()
+    for key in ("CachePath", "ReportPath", "WeightsPath"):
+        _expect_error(ctx, f"G10 {key} with an embedded NUL -> vs.Error", "NUL",
+                      lambda key=key: tune(clip, **{key: os.fsencode(path) + b"\0.txt"}))
+    check(open(path, "rb").read() == keep, "G10 an embedded NUL does not cut the path short")
+
+    # DeviceId: that GPU runs the trials, and QTGMC is told to use it
+    same = call(DeviceId=0)
+    check(same[1] == first[1] and dict(tune(clip, device=0)) == first[1], "G10 DeviceId=0 is the default, and not returned")
+    _expect_error(ctx, "G10 DeviceId=-1 -> vs.Error", "DeviceId must be >= 0", lambda: tune(clip, DeviceId=-1))
+    _expect_error(ctx, "G10 DeviceId and device -> vs.Error", "aliases", lambda: tune(clip, DeviceId=0, device=0))
+    call()
+    keep = open(path, "rb").read()
+    for _ in range(2):
+        far = call(DeviceId=63)
+        check(not far[0] and far[1].get("DeviceId") == 63 and far[2]["trials"]["status"] == "skipped" and
+              any("DeviceId=63)" in m for _, m in ctx.logs) and open(path, "rb").read() == keep,
+              "G10 DeviceId=63 (no such GPU): stage 1 settings, not cached", far[2]["trials"]["reason"])
+
+    # The source fails after the source analysis, while the trial runs read their clips
+    reads = [0, 0]
+
+    def flaky(k):
+        reads[0] += 1
+        if reads[0] == reads[1]:
+            raise RuntimeError("the disc is scratched here")
+        return long[k]
+    long = moving_frames("tff", 400, w, h)
+    for turn in range(2):
+        reads[:] = [0, reads[0]]                     # the second time, the last read of the first one fails
+        ctx.logs.clear()
+        got = dict(tune(planes_clip(ctx.core, flaky, 400, w, h, vs.YUV420P8, props={"_FieldBased": 2}), ReportPath=report,
+                        CachePath=os.path.join(s.work, f"flaky_cache{turn}")))
+        with open(report, encoding="utf-8") as fp:
+            t = json.load(fp)["trials"]
+        if turn == 0:
+            check(t["status"] == "scored", "G10 long clip: settled by trial runs", t["reason"])
+        else:
+            check(t["status"] == "failed" and "scratched" in t["reason"] and not t["candidates"] and not t["clips"] and
+                  set(got) == {"Preset", "TFF"} and not os.path.exists(os.path.join(s.work, "flaky_cache1")),
+                  "G10 a read error of the trial runs: stage 1 settings, not cached", f"{got}, {t['reason']}")
+    del long
+
+    foreign = os.path.join(s.work, "script.vpy")
+    with open(foreign, "w") as fp:
+        fp.write("import vapoursynth as vs\n")
+    ctx.logs.clear()
+    got = dict(tune(clip, CachePath=foreign))
+    check(got == first[1] and open(foreign).read() == "import vapoursynth as vs\n" and
+          any("left alone" in m for t, m in ctx.logs if t == vs.MESSAGE_TYPE_WARNING),
+          "G10 CachePath: a file that is no cache is not overwritten")
+    got = dict(tune(clip, CachePath=os.path.join(s.work, "missing_dir", "c")))
+    check(got == first[1], "G10 CachePath in a missing directory: a warning, the result is returned")
+    prog = clip_of(moving_frames("prog", 40, w, h), 0)
+    for _ in range(2):
+        _expect_error(ctx, "G10 CachePath: the wrong-tool stop is cached as a stop", "progressive",
+                      lambda: tune(prog, CachePath=path))
+    check(any("(from the cache)" in m for _, m in ctx.logs), "G10 CachePath: the second stop comes from the file")
+    del clip, prog, tune
+
+
 def g10_autotune(s: Suite) -> None:
     print("\n=== G10: AutoTune ===", flush=True)
     clips = {}
@@ -1235,7 +1401,7 @@ def g10_autotune(s: Suite) -> None:
         return r.returncode, json.loads(r.stdout.decode("utf-8"))
 
     def comparable(rep: dict) -> dict:
-        return {k: v for k, v in rep.items() if k != "source"}
+        return {k: v for k, v in rep.items() if k not in ("source", "timing")}
 
     with fresh_core(s.plugin) as ctx:
         tune = ctx.core.qtgmc_hip.AutoTune
@@ -1251,11 +1417,13 @@ def g10_autotune(s: Suite) -> None:
             rc, rep_cli = cli_report(y4m, *flags)
             check(comparable(rep) == comparable(rep_cli) and rc == 0,
                   f"G10 {name}: AutoTune and --auto-dry-run give the same report", f"rc {rc}, {args}")
+            check(rep["trials"]["status"] == "scored" and len(rep["trials"]["candidates"]) > 3,
+                  f"G10 {name}: settled by trial runs", f"{rep['trials']['winner']}, {rep['trials']['reason']}")
             want = "BFF" if "BFF" in name else "TFF"
             check(args["TFF"] == (want == "TFF") and rep["field_order"]["order"] == want, f"G10 {name}: field order {want}",
                   f"e {rep['field_order']['e']}, {rep['field_order']['confidence']}")
             got = seq_md5s(s.qtgmc(ctx, clip, **args))
-            ref = s.cli_md5s(y4m, rep_cli["recommendation"]["cli"].split())
+            ref = s.cli_md5s(y4m, shlex.split(rep_cli["recommendation"]["cli"]))
             same, detail = md5_cmp(got, ref)
             check(same, f"G10 {name}: QTGMC(clip, **AutoTune(clip)) == CLI", detail)
         paste = [m for t, m in ctx.logs if "core.qtgmc_hip.QTGMC(clip, Preset=" in m and "Field order" in m]
@@ -1273,7 +1441,7 @@ def g10_autotune(s: Suite) -> None:
             check(cli_report(clips[kind])[0] == 3, f"G10 {kind}: the CLI exits with code 3")
             forced = dict(tune(clip, Force=True))
             f = s.qtgmc(ctx, clip, **forced).get_frame(0)
-            check(set(forced) == {"Preset", "TFF"} and f.width == 320, f"G10 {kind}: Force=True returns usable arguments",
+            check({"Preset", "TFF"} <= set(forced) and f.width == 320, f"G10 {kind}: Force=True returns usable arguments",
                   str(forced))
             del f, clip
         noisy = [[np.clip(np.rint(p + np.random.default_rng(n).normal(0, 5, p.shape)), 16, 235).astype(np.uint8)
@@ -1281,9 +1449,10 @@ def g10_autotune(s: Suite) -> None:
         clip = planes_clip(ctx.core, lambda n: noisy[n], 40, 320, 192, vs.YUV420P8, props={"_FieldBased": 2})
         quiet, loud = dict(tune(clip)), dict(tune(clip, Grain="denoise"))
         pinned = dict(tune(clip, Grain="denoise", EZDenoise=0.7))
-        check(set(quiet) == {"Preset", "TFF"} and 1.5 <= loud.get("EZDenoise", 0) <= 3.0 and
+        check("EZDenoise" not in quiet and 0.8 <= loud.get("EZDenoise", 0) <= 3.0 and
               abs(pinned["EZDenoise"] - 0.7) < 1e-6 and "ChromaNoise" not in pinned,
               "G10 noise: only Grain='denoise' denoises, an explicit EZDenoise wins", f"{quiet} | {loud} | {pinned}")
+        g10_cache(s, ctx)
         _expect_error(ctx, "G10 Preset='Auto' -> points to AutoTune", "AutoTune",
                       lambda: s.qtgmc(ctx, clip, Preset="Auto"))
         del clip, tune

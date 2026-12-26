@@ -2,7 +2,7 @@
 // qtgmc_hip.dll / libqtgmc_hip.so - VapourSynth plugin front-end for the qtgmc-hip GPU pipeline
 //
 //   core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=True, ...)
-//   core.qtgmc_hip.AutoTune(clip, ...)    analyses the clip on the CPU and returns arguments for QTGMC
+//   core.qtgmc_hip.AutoTune(clip, ...)    analyses the clip, tries settings on it, returns arguments for QTGMC
 //
 // API 4.0 base (VS_USE_LATEST_API is intentionally NOT defined): binary compatible with
 // VapourSynth R55+. Newer properties such as _Range are read by string key.
@@ -235,6 +235,16 @@ public:
         if (err || !data) return false;
         const int size = vsapi_->mapGetDataSize(in_, key, 0, &err);
         out.assign(data, err ? std::char_traits<char>::length(data) : static_cast<size_t>(size));
+        return true;
+    }
+
+    // Every function that opens a file stops at the first NUL: "clip.y4m\0.json" would name clip.y4m
+    bool get_path(const char* key, std::string& out) const {
+        if (!get_string(key, out)) return false;
+        if (out.empty()) throw VsArgError(std::string("QTGMC: ") + key + " must not be empty");
+        if (out.find('\0') != std::string::npos) {
+            throw VsArgError(std::string("QTGMC: ") + key + " must not contain a NUL character");
+        }
         return true;
     }
 
@@ -793,8 +803,7 @@ CreateOptions parse_args(const VSMap* in, const VSAPI* vsapi) {
             throw VsArgError("QTGMC: unknown FusionMode '" + s + "' (use mostdiff, median or adaptive)");
         }
     }
-    if (a.get_string("WeightsPath", s)) {
-        if (s.empty()) throw VsArgError("QTGMC: WeightsPath must not be empty");
+    if (a.get_path("WeightsPath", s)) {
         p.nnedi3_weights_path = resolve_explicit_weights(s);
         o.weights_given       = true;
     }
@@ -1117,7 +1126,8 @@ void VS_CC qtgmcCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core
 }
 
 // ----------------------------------------------------------------------------
-// AutoTune: source analysis on the CPU. It must work without a GPU or driver: no GPU call here
+// AutoTune: source analysis on the CPU and trial runs on the GPU. It must work without a GPU or driver:
+// only qtgmc::auto_tune() touches the GPU, after asking for the device count
 // ----------------------------------------------------------------------------
 class VsFrameProvider final : public qtgmc::FrameProvider {
 public:
@@ -1158,6 +1168,37 @@ public:
         return out;
     }
 
+    // Of every key frame the field flag and a few lines, other ones in each: a call that is answered by the cache
+    // spends nearly all of its time here
+    uint64_t fingerprint(qtgmc::AutoBudget budget) const {
+        qtgmc::FrameHash h;
+        int k = 0;
+        for (const int64_t n : qtgmc::auto_key_frames(budget, fmt_, frames_)) {
+            // An unreadable frame is not an error here: the analysis may well do without it
+            char err[256] = {0};
+            const FramePtr f(vsapi_->getFrame(static_cast<int>(n), node_, err, sizeof(err)), Free{vsapi_});
+            if (!f) {
+                h.add("unreadable", 10);
+                ++k;
+                continue;
+            }
+            int e = 0;
+            const int64_t fb = vsapi_->mapGetInt(vsapi_->getFramePropertiesRO(f.get()), "_FieldBased", 0, &e);
+            const int64_t flag = e ? -1 : fb;
+            h.add(&flag, sizeof(flag));
+            for (int p = 0; p < 3; ++p) {
+                const uint8_t* s = vsapi_->getReadPtr(f.get(), p);
+                const ptrdiff_t stride = vsapi_->getStride(f.get(), p);
+                const size_t row = static_cast<size_t>(fmt_.plane_width(p)) * static_cast<size_t>(fmt_.bytes_per_sample());
+                // About 24 lines of any plane; an odd step, so that they come from both fields
+                const int height = fmt_.plane_height(p), step = height / 24 | 1;
+                for (int y = k * 5 % step; y < height; y += step) h.add(s + y * stride, row);
+            }
+            ++k;
+        }
+        return h.value();
+    }
+
 private:
     struct Free {
         const VSAPI* vsapi;
@@ -1181,7 +1222,6 @@ private:
 };
 
 void write_report(const std::string& path, const std::string& json) {
-    if (path.empty()) throw VsArgError("QTGMC.AutoTune: ReportPath must not be empty");
     std::FILE* fp = qtgmc::fopen_utf8(path, "wb");
     if (!fp) throw VsArgError("QTGMC.AutoTune: cannot open ReportPath '" + path + "' for writing");
     const bool written = std::fwrite(json.data(), 1, json.size(), fp) == json.size();
@@ -1204,7 +1244,11 @@ void VS_CC autoTuneCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
         const PixelFormat pix = check_clip(*vi);
 
         const CreateOptions given = parse_args(in, vsapi);
+        if (given.device_id < 0) {
+            throw VsArgError("QTGMC.AutoTune: DeviceId must be >= 0, got " + std::to_string(given.device_id));
+        }
         qtgmc::AutoTuneOptions opt;
+        opt.device_id = given.device_id;
         opt.params = given.params;   // as given: never resolved here, resolve() rewrites settings in place
         if (given.tff_given) opt.params.field_order = given.tff ? FieldOrder::TFF : FieldOrder::BFF;
         const ArgReader a(in, vsapi);
@@ -1218,27 +1262,67 @@ void VS_CC autoTuneCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
         }
         a.get_bool("Force", opt.force);
         std::string report_path;
-        const bool report = a.get_string("ReportPath", report_path);
+        const bool report = a.get_path("ReportPath", report_path);
+        std::string cache_path;
+        const bool cache = a.get_path("CachePath", cache_path);
+        if (cache && report && qtgmc::same_file(qtgmc::utf8_to_path(cache_path), qtgmc::utf8_to_path(report_path))) {
+            throw VsArgError("QTGMC.AutoTune: CachePath and ReportPath must not name the same file");
+        }
+        opt.locks.source_match  = a.has("SourceMatch");
+        opt.locks.edi           = a.has("EdiMode");
+        opt.locks.refine_motion = a.has("RefineMotion");
+        opt.locks.lossless      = a.has("Lossless");
+        opt.locks.sharpness     = a.has("Sharpness");
+        opt.locks.chroma_noise  = a.has("ChromaNoise");
+        opt.weights_path = given.weights_given ? opt.params.nnedi3_weights_path
+                                               : discover_weights(static_cast<VSPlugin*>(userData), vsapi);
         {
             // Contradicting arguments are reported here, not by the later QTGMC call
             QTGMCParams check = opt.params;
-            if (!given.weights_given) check.nnedi3_weights_path = discover_weights(static_cast<VSPlugin*>(userData), vsapi);
+            check.nnedi3_weights_path = opt.weights_path;
             check.resolve();
         }
 
         VsFrameProvider frames(clip.node, *vi, pix, vsapi);
-        qtgmc::AutoTuneResult r = qtgmc::auto_tune(frames, opt);
-        r.source_name = "VapourSynth clip";
-        if (report) write_report(report_path, qtgmc::to_json(r));
-
-        std::string text = "QTGMC.AutoTune\n" + qtgmc::to_text(r);
-        if (!r.stop()) text += "clip = " + qtgmc::to_vs_call(r.params);
-        vsapi->logMessage(mtInformation, text.c_str(), core);
-        if (r.stop()) {
-            throw VsArgError("QTGMC.AutoTune: " + r.guidance + " Pass Force=True to deinterlace it anyway.");
+        qtgmc::AutoTuneCacheEntry result;
+        std::string key;
+        if (cache) key = qtgmc::auto_cache_key(frames.format(), frames.frame_count(), opt, frames.fingerprint(opt.budget));
+        const bool hit = cache && qtgmc::load_auto_cache(cache_path, key, result);
+        if (!hit) {
+            qtgmc::AutoTuneResult r = qtgmc::auto_tune(frames, opt);
+            r.source_name = "VapourSynth clip";
+            result.key  = key;
+            result.json = qtgmc::to_json(r);
+            result.text = qtgmc::to_text(r);
+            if (r.stop()) {
+                result.error = r.guidance;
+            } else {
+                std::string call = qtgmc::to_vs_call(r.params);
+                result.params = qtgmc::export_params(r.params);
+                if (opt.device_id != 0) {   // the GPU of the trial runs is the one that QTGMC should use
+                    result.params.push_back({"--device", "DeviceId", qtgmc::ExportedParam::Type::Int, opt.device_id, 0.0, ""});
+                    call.insert(call.size() - 1, ", DeviceId=" + std::to_string(opt.device_id));
+                }
+                result.text += "clip = " + call;
+            }
+            if (cache && (r.trials.no_gpu || r.trials.status == qtgmc::TrialReport::Status::Failed)) {
+                vsapi->logMessage(mtInformation, "QTGMC.AutoTune: not cached, a run with a working GPU and an intact "
+                                                 "source may give a better result", core);
+            } else if (cache) {
+                try {
+                    qtgmc::save_auto_cache(cache_path, result);
+                } catch (const std::exception& e) {   // the result itself is fine
+                    vsapi->logMessage(mtWarning, (std::string("QTGMC.AutoTune: CachePath: ") + e.what()).c_str(), core);
+                }
+            }
+        }
+        if (report) write_report(report_path, result.json);
+        vsapi->logMessage(mtInformation, ((hit ? "QTGMC.AutoTune (from the cache)\n" : "QTGMC.AutoTune\n") + result.text).c_str(), core);
+        if (!result.error.empty()) {
+            throw VsArgError("QTGMC.AutoTune: " + result.error + " Pass Force=True to deinterlace it anyway.");
         }
 
-        for (const qtgmc::ExportedParam& p : qtgmc::export_params(r.params)) {
+        for (const qtgmc::ExportedParam& p : result.params) {
             const char* key = p.vs.c_str();
             switch (p.type) {
                 case qtgmc::ExportedParam::Type::Flag:
@@ -1263,7 +1347,7 @@ void VS_CC autoTuneCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
 // The QTGMC arguments that the command line has too (see qtgmc::export_params): each one given is kept as is
 constexpr const char* kAutoTuneArgs =
     "clip:vnode;"
-    "Budget:data:opt;Grain:data:opt;ReportPath:data:opt;Force:int:opt;"
+    "Budget:data:opt;Grain:data:opt;ReportPath:data:opt;CachePath:data:opt;Force:int:opt;"
     "TFF:int:opt;Preset:data:opt;FPSDivisor:int:opt;"
     "TR0:int:opt;TR1:int:opt;TR2:int:opt;Rep0:int:opt;Rep2:int:opt;"
     "EdiMode:data:opt;NNSize:int:opt;NNeurons:int:opt;EdiQual:int:opt;NNPscrn:int:opt;NNEtype:int:opt;"
@@ -1274,7 +1358,7 @@ constexpr const char* kAutoTuneArgs =
     "NoiseProcess:int:opt;EZDenoise:float:opt;EZKeepGrain:float:opt;NoisePreset:data:opt;"
     "Denoiser:data:opt;DenoiseMC:int:opt;NoiseTR:int:opt;Sigma:float:opt;ChromaNoise:int:opt;"
     "ShowNoise:float:opt;GrainRestore:float:opt;NoiseRestore:float:opt;StabilizeNoise:int:opt;"
-    "MEFusion:data:opt;FusionMode:data:opt;WeightsPath:data:opt;";
+    "MEFusion:data:opt;FusionMode:data:opt;WeightsPath:data:opt;DeviceId:int:opt;device:int:opt;";
 
 constexpr const char* kArgs =
     "clip:vnode;"

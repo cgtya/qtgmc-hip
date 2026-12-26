@@ -1,6 +1,10 @@
 #pragma once
-// Auto-Tune, stage 1: source analysis (field order, content type, noise) and a rule-based QTGMC
-// recommendation. Plain CPU code on plain host frames: no GPU, driver or device context is needed.
+// Auto-Tune. Stage 1: source analysis (field order, content type, noise) and a rule-based QTGMC
+// recommendation, plain CPU code on plain host frames. Stage 2: short trial runs of a few candidate settings
+// on the GPU, scored against the source itself. Without a usable GPU, or when a trial fails, the stage 1
+// recommendation stands: auto_tune() never needs a GPU, a driver or a device context. With GrainPolicy::Keep or
+// Denoise that recommendation includes noise settings by rule (EZKeepGrain, EZDenoise), while the anchor C0 of the
+// trial runs is always the user's settings without them: only a trial that wins adds them there.
 //
 // The CLI (--auto, --auto-dry-run) and the VapourSynth plugin (core.qtgmc_hip.AutoTune) run the same code
 // on a FrameProvider, so identical frames give an identical result.
@@ -52,6 +56,16 @@ constexpr size_t kAutoTuneMaxBytes = size_t{512} << 20;
 // Opening frames buffered from an input that cannot seek, limited by kAutoTuneMaxBytes
 int auto_prefix_frames(AutoBudget budget, const VideoFormat& fmt);
 
+// Settings the user gave explicitly although their value may equal the default: no candidate changes them
+struct AutoTuneLocks {
+    bool source_match  = false;
+    bool edi           = false;
+    bool refine_motion = false;
+    bool lossless      = false;
+    bool sharpness     = false;
+    bool chroma_noise  = false;
+};
+
 struct AutoTuneOptions {
     AutoBudget  budget = AutoBudget::Balanced;
     GrainPolicy grain  = GrainPolicy::Auto;
@@ -59,6 +73,10 @@ struct AutoTuneOptions {
     // The user's settings as given, before resolve(). field_order != Auto pins the field order.
     QTGMCParams params;
     bool        noise_pinned = false;  // the user set the noise processing mode: leave it alone
+    AutoTuneLocks locks;
+    int         device_id = 0;         // GPU of the trials
+    std::string weights_path;          // nnedi3_weights.bin found by the caller (never part of the result)
+    bool        challenge = false;     // tests only: adds settings that game the score, which the vetoes must stop
 };
 
 // ----------------------------------------------------------------------------
@@ -113,6 +131,55 @@ struct NoiseReport {
     Confidence confidence = Confidence::Low;
 };
 
+// ---- Stage 2 ----
+struct TrialClip {
+    int64_t start = 0;        // first source frame
+    int     frames = 0;       // source frames pushed, including the warm-up
+    int     first_field = 0;  // scored output fields, relative to the start
+    int     fields = 0;
+};
+
+// One candidate on one clip
+struct TrialScore {
+    int    clip = 0;          // index into TrialReport::clips
+    double j = 0.0;           // estimated squared error on the known lines (8-bit code values)
+    double l = 0.0;           // ln(j / j of C0): negative = better than C0
+    double fit = 0.0;         // squared difference to the noisy source on them, and how much of a small change of
+    double response = 0.0;    //   the source comes through: j = fit - sigma^2 + 2 sigma^2 response, plus a floor
+    double shimmer = 0.0;     // RMS field-to-field alternation on static or motion-aligned blocks
+    double comb = 0.0;        // RMS line-to-line alternation on moving blocks
+    double halo = 0.0;        // mean excess over the 3x3 envelope of the source field
+};
+
+struct TrialCandidate {
+    std::string id;           // "C0" is the anchor: the user's settings
+    std::string label;        // what it changes in the anchor
+    QTGMCParams params;       // raw, as AutoTuneResult::params
+    int         cost = 0;     // relative GPU time, C0 = 100 (fixed numbers: measured times would not repeat)
+    std::vector<TrialScore> scores;
+    double      j = 0.0;      // geometric mean over the scored clips
+    double      l = 0.0;      // mean over the scored clips
+    double      support = 0.0;            // share of the block bootstrap samples in which it beats C0
+    std::vector<std::string> vetoes;      // "shimmer", "comb", "halo"; "copy": known lines returned as they are
+    std::string verdict;
+    double      ms = 0.0;     // wall-clock time of its trials
+};
+
+struct TrialReport {
+    enum class Status : int { Skipped = 0, Failed = 1, Scored = 2 };
+    Status      status = Status::Skipped;
+    bool        no_gpu = false;       // skipped for lack of a GPU, or failed by a GPU or memory error
+    std::string reason;               // why it was skipped, failed, or how the winner was chosen
+    std::string winner;               // id, empty unless scored
+    double      noise = 0.0;          // noise level in the clips, measured along the motion
+    double      sigma = 0.0;          // the level the score assumes: 0 when it is low, or when grain is to be kept
+    double      sigma_max = 0.0;      // above sigma when the reading is doubtful: j is the mean (of logs) of both
+    double      corr_h = 0.0, corr_v = 0.0;   // correlation of the noise between neighbouring samples / lines
+    std::vector<TrialClip>      clips;
+    std::vector<TrialCandidate> candidates;
+    double      ms = 0.0;
+};
+
 struct AutoTuneResult {
     // Source
     std::string source_name;             // set by the caller; only printed
@@ -148,11 +215,15 @@ struct AutoTuneResult {
     Confidence  confidence = Confidence::Low;
     bool        wrong_tool = false;      // progressive or telecined with high confidence
     bool        forced     = false;      // ... but AutoTuneOptions::force was given
-    double      suggested_ez_denoise = 0.0;     // > 0: noisy source, denoising was not enabled
+    // > 0: noisy source, denoising was not enabled. From the noise level of the trial runs when there were any
+    double      suggested_ez_denoise = 0.0;
     bool        suggested_chroma_noise = false;
     std::string guidance;                // what to do instead when wrong_tool
     std::vector<std::string> warnings;
     std::vector<std::string> rationale;
+
+    TrialReport trials;
+    double      analysis_ms = 0.0;       // wall-clock time of stage 1
 
     bool stop() const { return wrong_tool && !forced; }
     // 0 = confident recommendation, 2 = low-confidence fallback, 3 = QTGMC is the wrong tool
@@ -164,6 +235,9 @@ AutoTuneResult auto_tune(FrameProvider& src, const AutoTuneOptions& opt);
 // ----------------------------------------------------------------------------
 // Export
 // ----------------------------------------------------------------------------
+// Version of the JSON report and of everything that decides a result: raise it with any change to either
+constexpr int kAutoTuneSchema = 2;
+
 // One setting that both the CLI and the VapourSynth plugin accept
 struct ExportedParam {
     enum class Type { Flag, Int, Float, Text };
@@ -181,11 +255,49 @@ std::vector<ExportedParam> export_params(const QTGMCParams& raw);
 
 std::string to_cli(const QTGMCParams& raw);                 // "--preset Slower --order tff"
 std::string to_vs_call(const QTGMCParams& raw);             // "core.qtgmc_hip.QTGMC(clip, Preset=...)"
-std::string to_json(const AutoTuneResult& r);               // ends with a newline
+// Ends with a newline. All wall-clock times are in the one line that starts with "timing"; everything else is
+// identical whenever the same input is analysed with the same options.
+std::string to_json(const AutoTuneResult& r);
 std::string to_text(const AutoTuneResult& r);               // profile, warnings, rationale (multi-line)
 std::string shell_quote(const std::string& s);              // for the shell of this platform
 
 const char* confidence_name(Confidence c);
 const char* content_name(ContentType t);
+
+// ----------------------------------------------------------------------------
+// Cache file (VapourSynth: CachePath)
+// ----------------------------------------------------------------------------
+// Fast 64-bit hash of frame data; not meant to withstand deliberate collisions
+class FrameHash {
+public:
+    void add(const void* data, size_t bytes);
+    uint64_t value() const;
+
+private:
+    uint64_t lane_[4] = {0x243F6A8885A308D3ull, 0x13198A2E03707344ull, 0xA4093822299F31D0ull, 0x082EFA98EC4E6C89ull};
+    uint64_t bytes_ = 0;
+};
+
+// Frames whose samples and properties identify the source: all of a short clip, of a longer one some in every window
+// that the analysis may read. Ascending
+std::vector<int64_t> auto_key_frames(AutoBudget budget, const VideoFormat& fmt, int64_t frames);
+
+// Everything a result depends on, as text. The weights file counts with its size and time.
+// fingerprint: hash of auto_key_frames()
+std::string auto_cache_key(const VideoFormat& fmt, int64_t frames, const AutoTuneOptions& opt, uint64_t fingerprint);
+
+struct AutoTuneCacheEntry {
+    std::string key;
+    std::string error;                  // guidance, when the clip should not be deinterlaced; then no params
+    std::vector<ExportedParam> params;
+    std::string text;                   // to_text()
+    std::string json;                   // to_json()
+};
+
+// Paths are UTF-8. load: false if there is no such file, or it is damaged, of another version or for another key.
+// save: replaces the file in one step, so another process never reads half of it; throws std::runtime_error. A file
+// that is no cache, or that cannot be read, is never replaced.
+bool load_auto_cache(const std::string& path, const std::string& key, AutoTuneCacheEntry& entry);
+void save_auto_cache(const std::string& path, const AutoTuneCacheEntry& entry);
 
 } // namespace qtgmc

@@ -11,12 +11,14 @@
 // on Windows, the narrow fs::path constructor / path::string() use the ANSI code page (and
 // path::string() can throw for unrepresentable characters). On POSIX both are identity-like.
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace qtgmc {
@@ -56,6 +58,20 @@ std::vector<std::filesystem::path> platform_weights_dirs();
 
 // std::fopen with a UTF-8 path (Windows: _wfopen on the UTF-16 conversion of path and mode).
 std::FILE* fopen_utf8(const std::string& path, const char* mode);
+
+// Reads the first `max_bytes` bytes of a file (UTF-8 path) into `data`. Missing: there is no such file. Failed: there
+// is something at that path, but it cannot be opened or read (permissions, a directory, an I/O error); `why` then says
+// so. Windows: opened with all sharing flags, so that another process can replace the file while it is being read.
+enum class FileRead { Ok, Missing, Failed };
+FileRead read_file_shared(const std::string& path, size_t max_bytes, std::string& data, std::string& why);
+
+// Renames `from` to `to` (UTF-8 paths) in one step and replaces an existing file. Windows: tried again for a short time
+// while another process has the target open. Returns the error, if any.
+std::error_code replace_file(const std::string& from, const std::string& to);
+
+// Whether two paths name the same file. Files that do not exist yet are compared by their absolute, normalized names
+// (existing directories and links resolved; Windows: without regard to case).
+bool same_file(const std::filesystem::path& a, const std::filesystem::path& b);
 
 // Absolute fseek with a 64-bit offset (fseek takes a long, 32 bits on Windows). false on failure.
 bool seek64(std::FILE* fp, int64_t offset);

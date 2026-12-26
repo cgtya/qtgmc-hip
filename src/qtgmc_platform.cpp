@@ -2,10 +2,13 @@
 // <fcntl.h>, <dlfcn.h>, <unistd.h>). See include/qtgmc_platform.hpp for the contract.
 #include "qtgmc_platform.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <memory>
 
 #ifdef _WIN32
 #  ifndef NOMINMAX
@@ -26,6 +29,36 @@
 namespace qtgmc {
 
 namespace fs = std::filesystem;
+
+namespace {
+
+// Absolute and normalized, with every existing directory and link resolved; the file itself may be missing
+fs::path resolved_name(fs::path p) {
+    std::error_code ec;
+    if (const fs::path a = fs::absolute(p, ec); !ec) p = a;
+    for (int i = 0; i < 40 && fs::is_symlink(fs::symlink_status(p, ec)); ++i) {   // also a link to a missing file
+        const fs::path to = fs::read_symlink(p, ec);
+        if (ec) break;
+        p = p.parent_path() / to;   // an absolute target replaces the whole path
+    }
+    const fs::path c = fs::weakly_canonical(p, ec);
+    return (ec ? p : c).lexically_normal();
+}
+
+FileRead read_stream(std::FILE* fp, size_t max_bytes, std::string& data, std::string& why) {
+    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> close(fp, &std::fclose);
+    char buf[16384];
+    while (data.size() < max_bytes) {
+        const size_t n = std::fread(buf, 1, std::min(sizeof(buf), max_bytes - data.size()), fp);
+        data.append(buf, n);
+        if (n == 0) break;
+    }
+    if (!std::ferror(fp)) return FileRead::Ok;
+    why = std::generic_category().message(errno);
+    return FileRead::Failed;
+}
+
+} // namespace
 
 #ifdef _WIN32
 // ============================================================================
@@ -155,6 +188,58 @@ std::FILE* fopen_utf8(const std::string& path, const char* mode) {
     return _wfopen(wpath.c_str(), wmode.c_str());
 }
 
+FileRead read_file_shared(const std::string& path, size_t max_bytes, std::string& data, std::string& why) {
+    data.clear();
+    const std::wstring name = utf8_to_wide(path);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD err = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 10; ++attempt) {   // the file may be locked for the moment in which it is replaced
+        if (attempt > 0) Sleep(10);
+        h = CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        err = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_DELETE_PENDING) break;
+    }
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return FileRead::Missing;
+    if (err != ERROR_SUCCESS) {
+        why = std::system_category().message(static_cast<int>(err));
+        return FileRead::Failed;
+    }
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(h);
+        why = "no free file descriptor";
+        return FileRead::Failed;
+    }
+    std::FILE* fp = _fdopen(fd, "rb");   // owns fd, which owns h
+    if (!fp) {
+        _close(fd);
+        why = "no free file stream";
+        return FileRead::Failed;
+    }
+    return read_stream(fp, max_bytes, data, why);
+}
+
+std::error_code replace_file(const std::string& from, const std::string& to) {
+    const std::wstring a = utf8_to_wide(from), b = utf8_to_wide(to);
+    DWORD err = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 20; ++attempt) {   // up to half a second: readers hold the file only briefly
+        if (attempt > 0) Sleep(25);
+        if (MoveFileExW(a.c_str(), b.c_str(), MOVEFILE_REPLACE_EXISTING)) return {};
+        err = GetLastError();
+        // An open target gives either of these, depending on the file system and on how it was opened
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+    }
+    return {static_cast<int>(err), std::system_category()};
+}
+
+bool same_file(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    if (fs::equivalent(a, b, ec) && !ec) return true;
+    const std::wstring x = resolved_name(a).wstring(), y = resolved_name(b).wstring();
+    return CompareStringOrdinal(x.c_str(), static_cast<int>(x.size()), y.c_str(), static_cast<int>(y.size()), TRUE) == CSTR_EQUAL;
+}
+
 bool seek64(std::FILE* fp, int64_t offset) {
     return fp && _fseeki64(fp, offset, SEEK_SET) == 0;
 }
@@ -227,6 +312,26 @@ std::vector<fs::path> platform_weights_dirs() {
 
 std::FILE* fopen_utf8(const std::string& path, const char* mode) {
     return std::fopen(path.c_str(), mode);
+}
+
+FileRead read_file_shared(const std::string& path, size_t max_bytes, std::string& data, std::string& why) {
+    data.clear();
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (fp) return read_stream(fp, max_bytes, data, why);
+    if (errno == ENOENT) return FileRead::Missing;
+    why = std::generic_category().message(errno);
+    return FileRead::Failed;
+}
+
+std::error_code replace_file(const std::string& from, const std::string& to) {
+    std::error_code ec;
+    fs::rename(utf8_to_path(from), utf8_to_path(to), ec);
+    return ec;
+}
+
+bool same_file(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    return (fs::equivalent(a, b, ec) && !ec) || resolved_name(a) == resolved_name(b);
 }
 
 bool seek64(std::FILE* fp, int64_t offset) {

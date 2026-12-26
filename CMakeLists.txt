@@ -202,7 +202,7 @@ endif()
 
 # FFmpeg-free core host sources (src/qtgmc_io.cpp + FFmpeg belong to the CLI only)
 set(QTGMC_CORE_HOST_SOURCES
-    src/qtgmc_autotune.cpp      # source analysis for --auto / core.qtgmc_hip.AutoTune (CPU only)
+    src/qtgmc_autotune.cpp      # source analysis and trial runs for --auto / core.qtgmc_hip.AutoTune
     src/qtgmc_config.cpp
     src/qtgmc_nnedi3.cpp
     src/qtgmc_pipeline.cpp
@@ -286,6 +286,9 @@ target_include_directories(qtgmc_core PUBLIC
 )
 # dladdr() in src/qtgmc_platform.cpp (empty on Windows / glibc >= 2.34)
 target_link_libraries(qtgmc_core PRIVATE ${CMAKE_DL_LIBS})
+# std::thread in src/qtgmc_autotune.cpp (no extra library on Windows / glibc >= 2.34)
+find_package(Threads REQUIRED)
+target_link_libraries(qtgmc_core PRIVATE Threads::Threads)
 qtgmc_apply_host_flags(qtgmc_core)
 
 if(QTGMC_ACTIVE_BACKEND STREQUAL "ROCM")
