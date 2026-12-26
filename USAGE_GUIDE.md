@@ -1,6 +1,6 @@
 # qtgmc-hip Usage Guide
 
-`qtgmc-hip` is a standalone GPU video deinterlacer for AMD ROCm/HIP and NVIDIA CUDA on Linux and Windows that runs the QTGMC pipeline natively in VRAM from input unpacking to output packing. The same pipeline also ships as a VapourSynth plugin: `libqtgmc_hip.so` on Linux and `qtgmc_hip.dll` on Windows. On Windows the CLI is `qtgmc-hip.exe`. This guide covers build setup, preset selection, every CLI flag, the VapourSynth plugin, key tuning knobs, recipes, benchmarks, and troubleshooting.
+`qtgmc-hip` is a standalone GPU video deinterlacer for AMD ROCm/HIP and NVIDIA CUDA on Linux and Windows that runs the QTGMC pipeline natively in VRAM from input unpacking to output packing. The same pipeline also ships as a VapourSynth plugin: `libqtgmc_hip.so` on Linux and `qtgmc_hip.dll` on Windows. On Windows the CLI is `qtgmc-hip.exe`. This guide covers build setup, preset selection, every CLI flag, the VapourSynth plugin, Auto-Tune, key tuning knobs, recipes, benchmarks, and troubleshooting.
 
 ---
 
@@ -171,6 +171,19 @@ Preset guidance:
 | `--no-stabilize-noise` | Flag | Forces grain stabilization off even if `--noise-preset` enables it. |
 | `--show-noise` | Float `> 0`, default `0.0` | Diagnostic view forcing `NoiseProcess=2` and `noise_restore=1.0`, displaying amplified extracted noise around gray 128. |
 
+### Auto-Tune
+
+| Flag | Values and Default | What It Does |
+| :--- | :--- | :--- |
+| `--auto` | Flag | Analyses the input, then encodes with the recommended settings. Needs a GPU. |
+| `--auto-dry-run` | Flag | Prints the recommended settings and exits. Needs neither `--output` nor a GPU. Wins over `--auto`. |
+| `--auto-json` | Path or `-` | Writes the full report as JSON, with `-` to stdout. |
+| `--auto-budget` | `fast`, `balanced`, `thorough`, default `balanced` | Sets how many frames are read and how many trial clips are run. |
+| `--auto-grain` | `auto`, `keep`, `denoise`, default `auto` | Noise policy: `auto` only suggests denoising, `keep` tries `--ez-keep-grain`, `denoise` tries `--ez-denoise`. |
+| `--auto-force` | Flag | Continues with progressive or telecined input instead of stopping. |
+
+The last four need `--auto` or `--auto-dry-run`, and neither mode can be combined with `--benchmark`. See section 5 for exit codes and behavior.
+
 ### GPU Selection, Profiling, Benchmarking, and Help
 
 | Flag | Values and Default | What It Does |
@@ -186,7 +199,7 @@ Preset guidance:
 
 ## 4. VapourSynth Plugin
 
-`libqtgmc_hip.so` on Linux and `qtgmc_hip.dll` on Windows is a VapourSynth API 4 plugin for VapourSynth R55 or newer. It registers `core.qtgmc_hip.QTGMC`, runs the same GPU pipeline as the CLI, and returns output that is bit-exact with the CLI for the same input and settings.
+`libqtgmc_hip.so` on Linux and `qtgmc_hip.dll` on Windows is a VapourSynth API 4 plugin for VapourSynth R55 or newer. It registers `core.qtgmc_hip.QTGMC`, which runs the same GPU pipeline as the CLI with bit-exact output for the same input and settings, and `core.qtgmc_hip.AutoTune`, described in section 5.
 
 ### Building and Installation
 
@@ -335,7 +348,162 @@ Value notes:
 
 ---
 
-## 5. How Key Setting Groups Work
+## 5. Auto-Tune
+
+Auto-Tune analyses the source, tries a few settings on short parts of it, and returns the field order and settings to use. The CLI flags and `core.qtgmc_hip.AutoTune` run the same code and give the same result for the same frames.
+
+```bash
+# Print the recommended settings, encode nothing
+./build/qtgmc-hip -i input_1080i.mkv --auto-dry-run
+
+# Analyse, then encode with those settings
+./build/qtgmc-hip -i input_1080i.mkv -o output_1080p.mkv --auto
+
+# Keep your own choices and save the full report
+./build/qtgmc-hip -i input_1080i.mkv -o output_1080p.mkv --auto --preset Medium --order bff --auto-json report.json
+```
+
+The report goes to stderr as `[Auto]` lines, followed by a ready-to-use command line and VapourSynth call:
+
+```text
+[Auto] Content: interlaced (high confidence)
+[Auto] Field order: TFF (high confidence, from content; e = 0.35, 100% of 77 frame pairs agree; flagged TFF)
+[Auto] Trial runs: 5 settings on up to 3 clips, noise sigma 0.5, 3.8 s (estimated error against the anchor)
+[Auto]   C0 anchor: anchor
+[Auto]   C1 SourceMatch 1: -1.6 dB, not a finalist
+[Auto]   C2 SourceMatch 2: -3.1 dB, good, but not the best
+[Auto]   C3 EdiMode BWDIF+NNEDI3, RefineMotion, SourceMatch 2, Lossless 2: -5.5 dB, selected
+[Auto]   C4 Sharpness 0.2: +1.2 dB, worse
+[Auto] Confidence: high
+CLI: qtgmc-hip -i input_1080i.mkv -o output.mkv --preset Slower --order tff --edi BWDIF+NNEDI3 --refine-motion --source-match 2 --lossless 2
+VS:  clip = core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=True, EdiMode="BWDIF+NNEDI3", RefineMotion=True, SourceMatch=2, Lossless=2)
+```
+
+### CLI Behavior
+
+The flags are listed in section 3. Exit codes:
+
+| Code | `--auto-dry-run` | `--auto` |
+| ---: | :--- | :--- |
+| `0` | Confident recommendation, `MEDIUM` or `HIGH`. | The encode finished. Check the `[Auto] Confidence` line, since a low-confidence result is encoded too. |
+| `1` | Error, such as an unreadable input or contradicting options. | The same, including a missing GPU. |
+| `2` | Low confidence. The printed settings are a safe fallback. | Not used. |
+| `3` | QTGMC is the wrong tool for this source. | The same. Stops before the output file is opened. |
+
+- Explicit options win. Every QTGMC option you pass is kept, even when its value equals the default, and Auto-Tune only chooses among the rest. With `--order` it keeps your field order and warns when the motion contradicts it.
+- `--preset auto` is rejected. A preset is the quality level Auto-Tune builds on, not something it picks, so `--preset Fast --auto` is a valid combination and `--preset auto` would be ambiguous.
+- Stdin and other inputs that cannot seek: with `-i -`, Auto-Tune buffers the opening 48, 72, or 96 frames for `fast`, `balanced`, or `thorough`, never more than 512 MiB, then replays them into the encode without losing a frame. Since the rest of the input is unknown, confidence never exceeds `MEDIUM`. Exit code `3` needs high confidence, so a piped progressive or telecined source only prints a warning and `--auto` continues.
+- `--auto` needs a GPU and fails before the analysis without one. `--auto-dry-run` works without a GPU and skips the trial runs.
+
+### How the Settings Are Chosen
+
+Stage 1 reads windows spread across the source on the CPU:
+
+- Field order is measured from motion. Clear motion evidence overrides a wrong flag and logs a warning; otherwise the flags decide, then TFF.
+- Content is classified as interlaced, progressive, phase-shifted progressive, 3:2 telecine, or hybrid. Phase-shifted means each frame pairs fields of two neighbouring pictures.
+- Luma noise is measured as `sigma_V` from the vertical second difference of same-parity fields, in 8-bit code values.
+
+Stage 2 deinterlaces a few short clips on the GPU with your settings as the anchor and up to four alternatives built from `SourceMatch`, `EdiMode`, `RefineMotion`, `Lossless`, and `Sharpness`. Denoising or grain candidates join only on request.
+
+- Score: Stein's unbiased risk estimate, SURE, approximates the error against the clean picture from the known source lines and the measured noise. No reference clip is needed.
+- Vetoes: a candidate that adds shimmer, combing, or halos, or that merely copies the source lines, is rejected whatever its score.
+- Selection: a candidate must win clearly and consistently across the clips. Otherwise your settings stay.
+
+Without a usable GPU, after a failed trial, or when the clip is too short, too still, or uncertain in field order, the stage 1 result stands: your preset, `Slower` by default, with the detected field order. Selected settings can cost more GPU time than the plain preset, up to about 1.6 times.
+
+Noise. The default grain policy `auto` never denoises. Fine detail can pass for noise, removed grain cannot be restored, and keeping it is a matter of taste. From a noise sigma of about 2 it prints a suggestion calibrated to the measured level, such as `EZDenoise=1.8`, and leaves the decision to you. `denoise` and `keep` add `EZDenoise` or `EZKeepGrain` candidates. When trial runs take place, these must win like any other candidate; without them, the value follows from the measured noise.
+
+Wrong tool. Progressive, phase-shifted, or 3:2 telecined sources detected with high confidence stop with advice instead of an encode. QTGMC would soften progressive frames for no benefit, and telecined film needs field matching and decimation to recover its original frames. Pass `--auto-force` or `Force=True` to continue anyway. Hybrid sources continue at low confidence with settings for the interlaced sections.
+
+Time for a 1920x1080 source on an RX 9070 XT:
+
+| Budget | Windows and Trial Clips | Time |
+| :--- | :--- | ---: |
+| `fast` | 4 windows of 12 frames, all candidates on 1 clip | 3.0 to 3.4 s |
+| `balanced` | 8 windows of 12 frames, all candidates on 1 clip, finalists on up to 3 | 5.9 to 6.2 s |
+| `thorough` | 8 windows of 24 frames, all candidates on up to 4 clips | 9.6 to 11.5 s |
+
+### VapourSynth `core.qtgmc_hip.AutoTune`
+
+```python
+clip = core.lsmas.LWLibavSource("input_1080i.mkv")
+args = core.qtgmc_hip.AutoTune(clip)
+clip = core.qtgmc_hip.QTGMC(clip, **args)
+clip.set_output()
+```
+
+| Parameter | Values and Default | What It Does |
+| :--- | :--- | :--- |
+| `clip` | Video clip, required | The interlaced source, in any format `QTGMC` accepts. |
+| `Budget` | `fast`, `balanced`, `thorough`, default `balanced` | Same as `--auto-budget`. |
+| `Grain` | `auto`, `keep`, `denoise`, default `auto` | Same as `--auto-grain`. |
+| `ReportPath` | File path | Writes the JSON report, as `--auto-json` does. Also written on a cache hit. |
+| `CachePath` | File path | Stores the result and reuses it while nothing relevant changes. Must differ from `ReportPath`. |
+| `Force` | Bool, default `False` | Same as `--auto-force`. |
+| `DeviceId` or its alias `device` | Integer GPU index, default `0` | GPU for the trial runs. A value other than `0` is also returned, so `QTGMC` uses the same GPU. |
+| `TFF`, `Preset`, `SourceMatch`, and the others | As in `QTGMC` | Locked settings. Accepts every parameter that the mapping table in section 4 pairs with a CLI flag. |
+
+- Return value: a dict for `**args` that always holds `Preset` and `TFF`, plus only those settings that differ from their defaults. Pass your own settings to `AutoTune`, not to `QTGMC` next to `**args`, where Python rejects duplicate keywords.
+- Plugin-only parameters such as `Rep1` or `SLMode`, and `ShowSettings`, are not accepted by `AutoTune`. Add them to the `QTGMC` call.
+- Log: the report and a `clip = core.qtgmc_hip.QTGMC(...)` line to paste are logged as an information message, which `vspipe` prints to stderr. Low confidence does not raise an error.
+- Wrong-tool sources raise a `vs.Error` with advice unless `Force=True`.
+- Analysis runs while the script is evaluated, so every script reload repeats it unless `CachePath` is set.
+
+`CachePath` notes:
+
+- The key covers frame size, format, color range, length, frame rate, budget, grain policy, `Force`, all locked settings, the device, the path, size, and modification time of the weights file, and a sparse fingerprint of source frames. Any change measures again and replaces the entry.
+- One file holds one result. Use a separate file per source.
+- A hit takes about 0.4 to 1.8 ms at 1920x1080 plus the time the source filter needs to decode the fingerprint frames.
+- Results without a GPU or from failed trial runs are not cached, so a later run with a working GPU can improve on them.
+- Only an Auto-Tune cache, an empty file, or a missing file is written. Other files, directories, and devices are left alone with a warning. A symbolic link stays in place and its target is updated.
+
+### StaxRip on Windows with Auto-Tune
+
+Keep the plugin in its own folder, such as `C:\tools\qtgmc-hip\vapoursynth`, with `qtgmc_hip.dll`, its `qtgmc_hip` weights folder, and any HIP runtime DLLs side by side, and load it with `LoadPlugin`. Portable StaxRip loads every DLL in `Settings\Plugins\VapourSynth` as a plugin, so runtime DLLs such as `amdhip64_<N>.dll` placed there break every script.
+
+One-shot workflow, recommended. Settings are measured once and stay fixed for the project:
+
+1. Save this as `tune.vpy` with your source:
+
+```python
+import vapoursynth as vs
+core = vs.core
+core.std.LoadPlugin(r"C:\tools\qtgmc-hip\vapoursynth\qtgmc_hip.dll")
+clip = core.lsmas.LWLibavSource(r"D:\video\input_1080i.mkv")
+core.qtgmc_hip.AutoTune(clip)
+clip.set_output()
+```
+
+2. Run `vspipe --info tune.vpy -` in a terminal and copy the printed `clip = core.qtgmc_hip.QTGMC(...)` line. A CLI built with FFmpeg prints the same line with `--auto-dry-run`.
+3. In StaxRip, switch the project to VapourSynth, right-click the filter list, open `Profiles...`, and add an entry with that line under the existing `[Field]` section. Indent the code by four spaces:
+
+```text
+Deinterlace | QTGMC HIP =
+    core.std.LoadPlugin(r"C:\tools\qtgmc-hip\vapoursynth\qtgmc_hip.dll")
+    clip = core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=True, SourceMatch=2)
+```
+
+Cached workflow. One profile tunes every source by itself. StaxRip evaluates the script again when filters change, for the preview, and for the encode; without `CachePath` each evaluation would repeat the probe of about 6 seconds:
+
+```text
+Deinterlace | QTGMC HIP Auto =
+    core.std.LoadPlugin(r"C:\tools\qtgmc-hip\vapoursynth\qtgmc_hip.dll")
+    args = core.qtgmc_hip.AutoTune(clip, CachePath=r"%source_temp_file%_autotune.cache", ReportPath=r"%source_temp_file%_autotune.json")
+    clip = core.qtgmc_hip.QTGMC(clip, **args)
+```
+
+- StaxRip replaces `%source_temp_file%` with a path in the temp folder of the source, so each source gets its own cache.
+- StaxRip shows script errors but not information messages. Read the chosen settings and warnings in the `ReportPath` file.
+- Changing a filter ahead of this one, such as the crop, changes the clip and triggers one new analysis.
+- Do not resize vertically or change the frame rate before `AutoTune`, since both destroy the field structure.
+
+Dual-GPU systems: device 0 is often the integrated GPU. Pass `DeviceId=1` to `AutoTune`; it comes back in `**args`, so `QTGMC` runs on the same GPU. In the one-shot workflow the printed line already contains it.
+
+Input formats: the Windows CI package ships a Y4M-only CLI, so its `--auto-dry-run` cannot open MKV, TS, or DVD files. `core.qtgmc_hip.AutoTune` works on any clip a VapourSynth source filter can open, so StaxRip needs no FFmpeg build of the CLI.
+
+---
+
+## 6. How Key Setting Groups Work
 
 ### Spatial Interpolation and `--edi`
 
@@ -386,7 +554,13 @@ SourceMatch compares the motion-compensated deinterlaced frame against original 
 
 ---
 
-## 6. Practical Recipes
+## 7. Practical Recipes
+
+Settings chosen from the source itself, see section 5:
+
+```bash
+./build/qtgmc-hip -i input_1080i.mkv -o output_1080p.mkv --auto
+```
 
 Clean broadcast or DVD:
 
@@ -474,7 +648,7 @@ Synthetic GPU benchmark with stage profiling:
 
 ---
 
-## 7. RX 9070 XT Performance and Ring Reference
+## 8. RX 9070 XT Performance and Ring Reference
 
 Measured with `--benchmark --preset Slower` on an AMD Radeon RX 9070 XT. Reference PSNR is measured on the 360p Jellyfish 300-frame clip against progressive ground truth. When `--source-match 0` is used, SourceMatch allocates zero sub-ring VRAM `sm=0/0/0`.
 
@@ -487,10 +661,12 @@ Measured with `--benchmark --preset Slower` on an AMD Radeon RX 9070 XT. Referen
 
 ---
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 - Missing `nnedi3_weights.bin`: omitted `--edi` silently falls back to `EDI`; `--edi EDI --source-match 2` falls back default `MatchEdi2` to `EDI` with a `[Warning]`; explicit `NNEDI3` requests exit with `[Error]` until weights are placed in a searched path or passed via `--nnedi3-weights`.
 - Back-and-forth jerky motion: field order is inverted. Check `[Input]` and rerun with `--order bff` or `--order tff`.
+- Auto-Tune stops with exit code `3` or a `vs.Error`: the source is progressive or telecined. Follow the printed advice, or pass `--auto-force` or `Force=True` if the detection is wrong.
+- Auto-Tune reports low confidence: too little moves, or the evidence is mixed. Check the result for judder and set `--order` yourself, or try `--auto-budget thorough`.
 - Rejected flag combinations: `--source-match >= 1` rejects `--preset Draft`, `--match-preset` slower than `--preset`, and `--me-fusion`. Use `--preset UltraFast` or better for SourceMatch, or pair `--me-fusion` with `--lossless 1`.
 - Rejected values: out-of-range numbers, `nan`, `inf`, and malformed values such as `2abc` exit with `[Error]` instead of being clamped. The VapourSynth plugin raises an error naming the matching argument.
 - Damaged input: corrupt FFmpeg packets are skipped with a `[Warning]` and a total at the end. Each skipped packet shortens the output, so audio remuxed from the source drifts out of sync after the damage. A truncated or corrupt Y4M stream, or an FFmpeg read error, writes every complete frame before the damage, then exits with `[Error]`.

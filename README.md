@@ -3,9 +3,9 @@
 `qtgmc-hip` is a standalone, GPU-accelerated C++ and HIP implementation of the **QTGMC** motion-compensated deinterlacing pipeline for **AMD ROCm/HIP** and **NVIDIA CUDA** on **Linux** and **Windows**. It executes the entire deinterlacing workflow in VRAM from input unpacking to output packing and ships in two forms that share one GPU core:
 
 - **`qtgmc-hip` CLI** (`qtgmc-hip.exe` on Windows): Standalone deinterlacer with native FFmpeg and Y4M I/O that requires no AviSynth or VapourSynth runtime.
-- **VapourSynth plugin** (`libqtgmc_hip.so` on Linux, `qtgmc_hip.dll` on Windows): API 4 plugin (VapourSynth R55+) exposing `core.qtgmc_hip.QTGMC` with `havsfunc.QTGMC`-style PascalCase arguments and output bit-exact to the CLI.
+- **VapourSynth plugin** (`libqtgmc_hip.so` on Linux, `qtgmc_hip.dll` on Windows): API 4 plugin (VapourSynth R55+) exposing `core.qtgmc_hip.QTGMC` with `havsfunc.QTGMC`-style PascalCase arguments and output bit-exact to the CLI, plus `core.qtgmc_hip.AutoTune`.
 
-For the complete CLI flag reference, VapourSynth parameter mapping, preset tables, tuning guidance, practical recipes, and troubleshooting, see [USAGE_GUIDE.md](USAGE_GUIDE.md).
+For the complete CLI flag reference, VapourSynth parameter mapping, Auto-Tune and StaxRip guide, preset tables, tuning guidance, practical recipes, and troubleshooting, see [USAGE_GUIDE.md](USAGE_GUIDE.md).
 
 ## Features
 
@@ -36,6 +36,13 @@ For the complete CLI flag reference, VapourSynth parameter mapping, preset table
 - **Modes and Shortcuts:** `NoiseProcess 1` (denoise the spatially interpolated clip before temporal deinterlacing) and `NoiseProcess 2` (extract noise before temporal deinterlacing, restore after), with `--ez-denoise` and `--ez-keep-grain` shortcuts.
 - **GPU Denoisers:** `fft3d` (3D-FFT Wiener), `dfttest` (3D-DFT), and `nlmeans` (3D spatiotemporal Non-Local Means), supporting temporal radii `T = 1, 3, 5` (`--noise-tr 0|1|2`), `--denoise-mc`, `--chroma-noise`, `--stabilize-noise`, and `--show-noise`.
 - **Clean Source References:** Under `NoiseProcess=1`, both `--source-match` and `--lossless` reference the denoised clip so removed noise is not re-injected.
+
+### Auto-Tune
+
+- **Source Analysis:** `--auto` and `core.qtgmc_hip.AutoTune` measure field order from motion (correcting wrong flags), detect progressive, phase-shifted, 3:2 telecined, and hybrid content, and estimate noise.
+- **Short GPU Trials:** Candidate settings run on short clips of the source and are scored with a reference-free error estimate (SURE). Shimmer, combing, halo, and line-copy vetoes apply, and your settings (`Slower` by default) stay unless a candidate clearly wins.
+- **Conservative by Design:** Options you pass are never changed, denoising is only suggested unless requested, and progressive or telecined sources stop with advice instead of being softened.
+- **Fast:** On a true 1920x1080 source with an RX 9070 XT, `fast` takes about 3.0 to 3.4 s, `balanced` (default) 5.9 to 6.2 s, and `thorough` 9.6 to 11.5 s. A VapourSynth `CachePath` hit takes about 0.4 to 1.8 ms plus source decoding.
 
 ### Presets, Native I/O, and Dual GPU Backends
 
@@ -160,7 +167,11 @@ ffmpeg -i input_1080i.mkv -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe - \
   | ./build/qtgmc-hip -i - -o - --preset Slower \
   | ffmpeg -f yuv4mpegpipe -i - -c:v libx265 -crf 18 output_10bit.mkv
 
-# 5. Synthetic in-memory GPU benchmark with per-stage timing breakdown
+# 5. Auto-Tune: print the recommended settings, or encode with them directly
+./build/qtgmc-hip -i input_1080i.mkv --auto-dry-run
+./build/qtgmc-hip -i input_1080i.mkv -o output_1080p60.mkv --auto
+
+# 6. Synthetic in-memory GPU benchmark with per-stage timing breakdown
 ./build/qtgmc-hip --benchmark --profile --preset Slower --bench-size 1920x1080
 ```
 
@@ -179,13 +190,20 @@ clip = core.qtgmc_hip.QTGMC(clip, Preset="Slower", TFF=True)
 clip.set_output()
 ```
 
+Let Auto-Tune choose the field order and settings; `CachePath` keeps the result for the next script reload:
+
+```python
+args = core.qtgmc_hip.AutoTune(clip, CachePath="input_1080i.autotune")
+clip = core.qtgmc_hip.QTGMC(clip, **args)
+```
+
 ```bash
 vspipe -c y4m script.vpy - | ffmpeg -i - -c:v libx265 -crf 18 output_1080p60.mkv
 ```
 
 Instead of `LoadPlugin`, autoload the plugin: on Linux, install it with `cmake --install` into VapourSynth's plugin directory or set `VAPOURSYNTH_EXTRA_PLUGIN_PATH=/path/to/qtgmc-hip/build`; on Windows, copy `qtgmc_hip.dll` and the `qtgmc_hip` weights folder from `dist\vapoursynth` into the folder printed by `python -m vapoursynth get-plugin-dir` or into `%APPDATA%\VapourSynth\plugins64`.
 
-> **Note:** `--source-match >= 1` cannot be combined with `--me-fusion` or `--preset Draft` (rejected with `[Error]`). See [USAGE_GUIDE.md](USAGE_GUIDE.md) for the complete CLI flag reference, denoiser and grain recipes, preset tables, and troubleshooting.
+> **Note:** `--source-match >= 1` cannot be combined with `--me-fusion` or `--preset Draft` (rejected with `[Error]`). See [USAGE_GUIDE.md](USAGE_GUIDE.md) for the complete CLI flag reference, [Auto-Tune details](USAGE_GUIDE.md#5-auto-tune), denoiser and grain recipes, preset tables, and troubleshooting.
 
 ## Pipeline Overview
 
@@ -214,10 +232,11 @@ qtgmc-hip/
 ├── USAGE_GUIDE.md           # Full CLI reference, preset tables, recipes, and troubleshooting
 ├── .github/workflows/
 │   └── windows-build.yml    # Windows HIP and CUDA CI: build, DLL export/import checks, smoke test, dist package
-├── include/                 # Pipeline, config, I/O, NNEDI3, kernel, and GPU API headers
+├── include/                 # Pipeline, config, I/O, NNEDI3, Auto-Tune, kernel, and GPU API headers
 │   └── qtgmc_platform.hpp   # OS abstraction: UTF-8 paths, module paths, weights dirs, binary stdio
 ├── src/
 │   ├── main.cpp             # CLI entry point, startup summary, benchmark runner, and profiler
+│   ├── qtgmc_autotune.cpp   # Auto-Tune: source analysis, SURE trial runs, report, and cache file
 │   ├── qtgmc_config.cpp     # Preset tables, parameter resolution, and validation rules
 │   ├── qtgmc_io.cpp         # Native FFmpeg (libavformat/libavcodec) and Y4M I/O
 │   ├── qtgmc_nnedi3.cpp     # znedi3 weight loader, search paths, and GPU weight upload
@@ -235,9 +254,12 @@ qtgmc-hip/
 │       ├── denoise.hip          # 3D-FFT Wiener, 3D-DFT, 3D NLMeans, grain/noise stabilization
 │       └── me_fusion.hip        # Multi-branch pixel fusion (mostdiff, median, adaptive)
 └── tests/
-    ├── run_tests.sh         # 47-check CLI regression test suite
+    ├── run_tests.sh         # 52-check CLI regression test suite
+    ├── autotune/
+    │   ├── validate_autotune.py # Auto-Tune accuracy, selection, and latency gates
+    │   └── corpus.py            # Synthetic clips with known field order, content, and noise
     └── vs/
-        ├── test_vs_plugin.py    # 136-check VapourSynth plugin suite (cross-platform entry point)
+        ├── test_vs_plugin.py    # 210-check VapourSynth plugin suite (cross-platform entry point)
         ├── run_vs_tests.sh      # Linux runner
         ├── run_vs_tests.ps1     # Windows PowerShell runner
         ├── ci_smoke.py          # Smoke test for GPU-less CI: load, arguments, UTF-8 paths, teardown
@@ -257,24 +279,31 @@ Representative GPU throughput measured with `--benchmark --preset Slower` on an 
 
 ## Testing
 
-Run the automated regression suite (47 checks total) against either build:
+Run the automated regression suite (52 checks total) against either build:
 
 ```bash
 tests/run_tests.sh                         # Default ROCm build (./build/qtgmc-hip)
 tests/run_tests.sh ./build-cuda/qtgmc-hip  # CUDA build
 ```
 
-- **Standalone and FFmpeg checks (28):** CLI validation, rejection of out-of-range, NaN and malformed values, same-file input/output protection, Y4M `XCOLORRANGE` and 4:2:0 chroma siting round-trip, frame sizes from 1x2 up, odd dimensions with `--border`, `RefineMotion` + QPEL, `ME Fusion`, GPU denoisers (`DenoiseMC`, `EZKeepGrain` + `StabilizeNoise`, 3D `NLMeans`), `[Config]` and `[Ring]` regressions, `SourceMatch` rejections and missing-weights fallback, synthetic `TR0` scene-cut detection, damaged Y4M and FFmpeg inputs (including ProRes and Ut Video packets damaged near the end of the file), and default encoder selection by pixel format.
+- **Standalone and FFmpeg checks (33):** CLI validation, rejection of out-of-range, NaN and malformed values, same-file input/output protection, Y4M `XCOLORRANGE` and 4:2:0 chroma siting round-trip, frame sizes from 1x2 up, odd dimensions with `--border`, `RefineMotion` + QPEL, `ME Fusion`, GPU denoisers (`DenoiseMC`, `EZKeepGrain` + `StabilizeNoise`, 3D `NLMeans`), `[Config]` and `[Ring]` regressions, `SourceMatch` rejections and missing-weights fallback, synthetic `TR0` scene-cut detection, damaged Y4M and FFmpeg inputs (including ProRes and Ut Video packets damaged near the end of the file), default encoder selection by pixel format, and Auto-Tune (dry run without a GPU, JSON report, wrong-tool stop, bit-identical stdin replay, rejected option combinations).
 - **Real-clip checks (19, run automatically when `../testvid_outputs` is present):** PSNR thresholds (including `SourceMatch` 1/2/3 pairwise-distinct outputs above `SM0`), `Lossless=1` bit-exact source scanlines, `NoiseProcess=1` + `Lossless`/`SourceMatch`, `RepYadif` vs `Yadif` luma-only repair, 1- and 3-frame short-clip matrices, metadata preservation, and 10-bit Y4M pipe round-trips.
 
-Run the VapourSynth plugin suite (136 checks; needs `python3` with `numpy` and the `vapoursynth` module, plus `vspipe`):
+Run the VapourSynth plugin suite (210 checks; needs `python3` with `numpy` and the `vapoursynth` module, plus `vspipe`):
 
 ```bash
 tests/vs/run_vs_tests.sh                                                  # ./build/libqtgmc_hip.so vs ./build/qtgmc-hip
 tests/vs/run_vs_tests.sh ./build-cuda/libqtgmc_hip.so ./build-cuda/qtgmc-hip  # CUDA build
 ```
 
-- **Coverage:** CLI-vs-VS bit-exact output, argument range and NaN rejection, `ShowNoise` neutral chroma at every bit depth, random seeks and concurrent async requests matching sequential output, 1- to 3-frame short clips with EOF flush, 8/10/12/16-bit 4:2:0/4:2:2/4:4:4 formats and non-trivial strides, frame properties (`_FieldBased`, `_Range`/`_ColorRange`, durations, color and SAR passthrough), multi-instance concurrency, lifecycle with VRAM and RSS stability over 20 core cycles, and `vspipe` exit codes and throughput.
+- **Coverage:** CLI-vs-VS bit-exact output, argument range and NaN rejection, `ShowNoise` neutral chroma at every bit depth, random seeks and concurrent async requests matching sequential output, 1- to 3-frame short clips with EOF flush, 8/10/12/16-bit 4:2:0/4:2:2/4:4:4 formats and non-trivial strides, frame properties (`_FieldBased`, `_Range`/`_ColorRange`, durations, color and SAR passthrough), multi-instance concurrency, lifecycle with VRAM and RSS stability over 20 core cycles, `vspipe` exit codes and throughput, and `AutoTune` (same report as the CLI, locked arguments, `Force`, `DeviceId`, and `CachePath` invalidation, damage, symbolic links, and non-regular files).
+
+Run the Auto-Tune validation harness after changes to the analysis or the trial scoring. It checks field order, content type, noise, selection quality, and latency on synthetic clips with a known answer; `--only` selects suites and `--help` lists them:
+
+```bash
+python3 tests/autotune/validate_autotune.py --cli build/qtgmc-hip --plugin build/libqtgmc_hip.so
+python3 tests/autotune/validate_autotune.py --only interlaced,content,codec,noise,edge  # source analysis, no GPU needed
+```
 
 On Windows, run the plugin suite through the PowerShell runner (it finds `build\qtgmc_hip.dll` or `build\Release\qtgmc_hip.dll` and the matching `qtgmc-hip.exe`) or call the Python entry point directly:
 

@@ -51,7 +51,6 @@ BudgetPlan plan_for(AutoBudget b) {
 
 // Four or more 3:2 cycles; windows without a clear verdict are extended to this length
 constexpr int kLongWindow = 24;
-constexpr int kMaxSelected = 4;
 constexpr int kShortClip = 12;   // fewer frames than this never give a high-confidence result
 
 int frames_in_budget(const VideoFormat& fmt) {
@@ -2823,10 +2822,17 @@ static uint64_t text_hash(std::string_view s) {
     return h.value();
 }
 
+// There is something at that path, but no file: a directory, a FIFO, a device. Links are followed
+static bool no_regular_file(const std::string& path) {
+    std::error_code ec;
+    const std::filesystem::file_status s = std::filesystem::status(utf8_to_path(path), ec);
+    return std::filesystem::exists(s) && !std::filesystem::is_regular_file(s);
+}
+
 bool load_auto_cache(const std::string& path, const std::string& key, AutoTuneCacheEntry& entry) {
     constexpr size_t kMaxFile = size_t{16} << 20;
     std::string data, why;
-    if (read_file_shared(path, kMaxFile, data, why) != FileRead::Ok) return false;
+    if (no_regular_file(path) || read_file_shared(path, kMaxFile, data, why) != FileRead::Ok) return false;
     const std::string_view title(kCacheTitle);
     if (data.size() < title.size() + 16 || data.compare(0, title.size(), title) != 0) return false;
     const std::string_view body(data.data(), data.size() - 16);
@@ -2877,10 +2883,17 @@ bool load_auto_cache(const std::string& path, const std::string& key, AutoTuneCa
 }
 
 void save_auto_cache(const std::string& path, const AutoTuneCacheEntry& entry) {
+    if (no_regular_file(path)) throw std::runtime_error("'" + path + "' is not a regular file; it is left alone");
+    std::string target = path;   // the file itself, where path is a link to it: the link must stay one
+    std::error_code link_ec;
+    if (const std::filesystem::path p = utf8_to_path(path);
+        std::filesystem::is_symlink(std::filesystem::symlink_status(p, link_ec))) {
+        target = path_to_utf8(resolved_name(p));
+    }
     {
         // A mistyped path must not cost the user a script or a clip. Only a cache or an empty file is replaced
         std::string head, why;
-        const FileRead old = read_file_shared(path, sizeof(kCacheTitle) - 1, head, why);
+        const FileRead old = read_file_shared(target, sizeof(kCacheTitle) - 1, head, why);
         if (old == FileRead::Failed) {
             throw std::runtime_error("'" + path + "' cannot be read (" + why + "); it is left alone");
         }
@@ -2907,13 +2920,13 @@ void save_auto_cache(const std::string& path, const AutoTuneCacheEntry& entry) {
     data += hex64(text_hash(data));
 
     std::random_device random;
-    const std::string temp = path + "." + hex64((static_cast<uint64_t>(random()) << 32) | random()) + ".tmp";
+    const std::string temp = target + "." + hex64((static_cast<uint64_t>(random()) << 32) | random()) + ".tmp";
     std::FILE* fp = fopen_utf8(temp, "wb");
     if (!fp) throw std::runtime_error("cannot write '" + temp + "'");
     const bool written = std::fwrite(data.data(), 1, data.size(), fp) == data.size();
     std::error_code ec;
     if (std::fclose(fp) == 0 && written) {
-        ec = replace_file(temp, path);
+        ec = replace_file(temp, target);
         if (!ec) return;
     }
     std::error_code ignored;

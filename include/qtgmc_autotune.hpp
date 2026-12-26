@@ -296,7 +296,8 @@ struct AutoTuneCacheEntry {
 
 // Paths are UTF-8. load: false if there is no such file, or it is damaged, of another version or for another key.
 // save: replaces the file in one step, so another process never reads half of it; throws std::runtime_error. A file
-// that is no cache, or that cannot be read, is never replaced.
+// that is no cache, or that cannot be read, is never replaced. Of a symbolic link the target is replaced, not the link.
+// Neither function opens anything but a regular file: a FIFO would block, and a device is not ours to replace.
 bool load_auto_cache(const std::string& path, const std::string& key, AutoTuneCacheEntry& entry);
 void save_auto_cache(const std::string& path, const AutoTuneCacheEntry& entry);
 
